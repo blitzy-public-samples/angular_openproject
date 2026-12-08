@@ -1,0 +1,539 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+// What the sprint report's charts are, apart from the series they draw: a payload of time-stamped
+// points over a window the server fixes, styled per series, with the non-working days among them,
+// a legend and a tooltip that read in the same order, and the axes of `options.timeChart`.
+//
+// Shared rather than copied, for the same reason the axis skeleton is: two charts read side by
+// side stop being comparable as soon as one of them orders, rounds or colors a little differently.
+//
+// What is left to a chart is what actually differs: its series keys and their styling, the
+// interaction mode, the y axis title, and which point a tooltip takes its header from.
+//
+// The payload arrives finished from the server, so nothing here computes a value: these are the
+// rendering decisions a series chart makes, as plain functions over that payload.
+
+import {
+  Chart, ChartDataset, ChartOptions, LegendItem, PointStyle, TooltipItem,
+} from 'chart.js';
+import moment from 'moment-timezone';
+import {
+  ChartStep, InstantFormatter, formattedTick, timeChartOptions,
+} from './options.timeChart';
+import { NonWorkingInterval } from './plugins/nonWorkingDays';
+
+export interface SeriesPoint {
+  x:string;
+  y:number;
+}
+
+// The non-working days are a series too, standing in for the bands a plugin paints. It brings no
+// points, so chart.js draws nothing for it, but it earns the legend entry and the visibility that
+// make it behave like the rest. A chart therefore names only its own keys and styles this one
+// alongside them.
+export const NON_WORKING_KEY = 'non-working-days';
+
+export type NonWorkingKey = typeof NON_WORKING_KEY;
+
+export interface ChartSeries<Key extends string> {
+  id:Key;
+  label:string;
+  data:SeriesPoint[];
+}
+
+export interface ChartedRange {
+  from:string;
+  to:string;
+}
+
+export interface SeriesChartData<Key extends string> {
+  step:ChartStep;
+  range:ChartedRange;
+  series:ChartSeries<Key>[];
+  nonWorkingIntervals:NonWorkingInterval[];
+}
+
+export interface SeriesColor {
+  border:string;
+  background?:string;
+}
+
+// Define how to paint the area between this series and another one. Depending on whether which series is ahead,
+// a different color can be chosen. The colors are read on demand for the reason the series colors are.
+export interface SeriesBand<Key extends string> {
+  to:Key;
+  above:() => string;
+  below:() => string;
+}
+
+export interface SeriesStyle<Key extends string = string> {
+  swatch:PointStyle;
+  borderWidth:number;
+  borderDash?:number[];
+  order?:number;
+  stepped?:'after';
+  fill?:boolean;
+  band?:SeriesBand<Key>;
+  pointRadius?:number;
+  pointHitRadius?:number;
+  pointHoverRadius?:number;
+  // Read on demand rather than held as a value: the colors come off the document, which at import
+  // time has no stylesheet resolved yet for them to freeze against. Being a call does not make them
+  // follow a theme switched afterwards -- that waits for the datasets to be built again.
+  color?:() => SeriesColor;
+}
+
+// Keeps the tallest point clear of the top of the plot area.
+export const Y_AXIS_HEADROOM = 1.1;
+
+// Chart.js takes a swatch shape per legend item but the decision to honor it at all is global,
+// hence usePointStyle on the labels.
+export const SWATCH_WIDTH = 24;
+
+// True of every line, and overridable by any of them: the points are never drawn, but they stay
+// wide enough to be found by a cursor that is not exactly on one. Chart.js reads a missing `fill`
+// off the background color, so a line that is not meant to fill has to say so.
+export const SERIES_DEFAULTS:Omit<Partial<SeriesStyle>, 'swatch'|'color'> = {
+  pointRadius: 0,
+  pointHitRadius: 8,
+  fill: false,
+};
+
+// How a chart reads a translation: the shape of the application's `t`, passed in rather than
+// imported, so that this module stays free of the locale seam and of everything that depends on it.
+export type Translator = (key:string, options?:Record<string, string|number>) => string;
+
+// The payload is the server's, so a shape this module cannot draw is reported as such rather than
+// quietly rendered as an empty chart: the caller decides what an undrawable payload looks like,
+// and it is the only place that logs.
+export class MalformedChartDataError extends Error {
+  readonly name = 'MalformedChartDataError';
+
+  constructor(message:string, options:{ cause?:unknown } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    // Keeps `instanceof` working once the class is transpiled to a plain function.
+    Object.setPrototypeOf(this, MalformedChartDataError.prototype);
+  }
+}
+
+// Every field these charts read is checked, because a payload missing one of them fails somewhere
+// deep in chart.js instead, where nothing left can name the field that was wrong.
+export function parseSeriesChartData<Key extends string>(chartData:string):SeriesChartData<Key> {
+  let parsed:unknown;
+
+  try {
+    parsed = JSON.parse(chartData);
+  } catch (error) {
+    throw new MalformedChartDataError('The chart data is not valid JSON.', { cause: error });
+  }
+
+  const record = asRecord(parsed);
+
+  if (record === undefined) {
+    throw new MalformedChartDataError('The chart data is not an object.');
+  }
+
+  return {
+    step: parseStep(record.step),
+    range: parseRange(record.range),
+    series: parseSeries<Key>(record.series),
+    nonWorkingIntervals: parseNonWorkingIntervals(record.nonWorkingIntervals),
+  };
+}
+
+function asRecord(value:unknown):Record<string, unknown>|undefined {
+  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined;
+}
+
+function isUnknownArray(value:unknown):value is unknown[] {
+  return Array.isArray(value);
+}
+
+function parseStep(value:unknown):ChartStep {
+  if (value !== 'day' && value !== 'hour') {
+    throw new MalformedChartDataError('The chart data has no step of "day" or "hour".');
+  }
+
+  return value;
+}
+
+function parseRange(value:unknown):ChartedRange {
+  const record = asRecord(value);
+  const from = record?.from;
+  const to = record?.to;
+
+  if (typeof from !== 'string'
+    || typeof to !== 'string'
+    || Number.isNaN(Date.parse(from))
+    || Number.isNaN(Date.parse(to))) {
+    throw new MalformedChartDataError('The chart data has no range with a parseable "from" and "to".');
+  }
+
+  return { from, to };
+}
+
+function parseSeries<Key extends string>(value:unknown):ChartSeries<Key>[] {
+  if (!isUnknownArray(value)) {
+    throw new MalformedChartDataError('The chart data has no series array.');
+  }
+
+  return value.map((entry, index) => {
+    const { id, label, data } = asRecord(entry) ?? {};
+
+    if (typeof id !== 'string') {
+      throw new MalformedChartDataError(`Series ${index} names no id.`);
+    }
+
+    if (typeof label !== 'string') {
+      throw new MalformedChartDataError(`The series "${id}" names no label.`);
+    }
+
+    return { id: id as Key, label, data: parsePoints(id, data) };
+  });
+}
+
+function parsePoints(id:string, value:unknown):SeriesPoint[] {
+  if (!isUnknownArray(value)) {
+    throw new MalformedChartDataError(`The series "${id}" holds no data array.`);
+  }
+
+  return value.map((point, index) => {
+    const { x, y } = asRecord(point) ?? {};
+
+    if (typeof x !== 'string' || typeof y !== 'number') {
+      throw new MalformedChartDataError(`The series "${id}" holds no x and y at point ${index}.`);
+    }
+
+    return { x, y };
+  });
+}
+
+function parseNonWorkingIntervals(value:unknown):NonWorkingInterval[] {
+  if (!isUnknownArray(value)) {
+    throw new MalformedChartDataError('The chart data holds no nonWorkingIntervals array.');
+  }
+
+  return value.map((interval, index) => {
+    const { from, to } = asRecord(interval) ?? {};
+
+    if (typeof from !== 'string' || typeof to !== 'string') {
+      throw new MalformedChartDataError(`The non-working interval ${index} holds no from and to dates.`);
+    }
+
+    return { from, to };
+  });
+}
+
+// The non-working days join the series they are drawn among, without data points but present, so
+// that the legend and its toggle reach them through chart.js. Their label is the caller's, it being
+// the one thing here that is translated.
+export function seriesWithNonWorkingDays<Key extends string>(
+  data:SeriesChartData<Key>,
+  nonWorkingLabel:string,
+):ChartSeries<Key|NonWorkingKey>[] {
+  const { series, nonWorkingIntervals } = data;
+
+  if (nonWorkingIntervals.length === 0) {
+    return series;
+  }
+
+  return [...series, { id: NON_WORKING_KEY, label: nonWorkingLabel, data: [] }];
+}
+
+export function nonWorkingDatasetIndex<Key extends string>(
+  series:ChartSeries<Key|NonWorkingKey>[],
+):number|undefined {
+  const index = series.findIndex((entry) => entry.id === NON_WORKING_KEY);
+
+  return index === -1 ? undefined : index;
+}
+
+export function seriesHasData<Key extends string>(series:ChartSeries<Key|NonWorkingKey>[]):boolean {
+  return series.some((entry) => entry.data.length > 0);
+}
+
+// The window the server charted, which the series need not fill: the burndown's guideline reaches
+// the planned finish while counts stop at the present moment. Taken from the data instead, two
+// charts of the same sprint would span different intervals.
+export function chartedRange<Key extends string>(data:SeriesChartData<Key>):{ min:number, max:number } {
+  const { from, to } = data.range;
+
+  return { min: Date.parse(from), max: Date.parse(to) };
+}
+
+export function yAxisMaximum<Key extends string>(series:ChartSeries<Key|NonWorkingKey>[]):number|undefined {
+  const values = series.flatMap((entry) => entry.data.map((point) => point.y));
+
+  return values.length === 0 ? undefined : Math.max(...values) * Y_AXIS_HEADROOM;
+}
+
+// Everything the style holds but the swatch, which belongs to the legend, is already a dataset
+// property under its own name. The colors are the style's own thunk, called here rather than at
+// declaration, so that a document whose stylesheets have since resolved is read as it stands.
+export function buildDatasets<Key extends string>(
+  series:ChartSeries<Key|NonWorkingKey>[],
+  style:Record<Key|NonWorkingKey, SeriesStyle<Key>>,
+):ChartDataset<'line', SeriesPoint[]>[] {
+  return series.map((entry) => {
+    const {
+      swatch: _swatch, color, band, ...dataset
+    } = style[entry.id];
+    const datasetColor = color?.();
+
+    return {
+      label: entry.label,
+      data: entry.data,
+      ...SERIES_DEFAULTS,
+      ...dataset,
+      ...bandFill(series, band),
+      borderColor: datasetColor?.border,
+      backgroundColor: datasetColor?.background,
+    };
+  });
+}
+
+// The band is painted towards another series, and chart.js addresses a dataset by its index among
+// them. The target is therefore resolved here, against the series as they are passed in, rather
+// than where the style is written: the band still reaches `resolved` once the non-working stand-in
+// has joined the series behind it. A band naming a series that is not drawn is not filled at all,
+// rather than filled towards whichever dataset happens to occupy the target's place.
+function bandFill<Key extends string>(
+  series:ChartSeries<Key|NonWorkingKey>[],
+  band:SeriesBand<Key>|undefined,
+):Pick<ChartDataset<'line'>, 'fill'>|undefined {
+  if (band === undefined) {
+    return undefined;
+  }
+
+  const target = series.findIndex((entry) => entry.id === band.to);
+
+  return { fill: target === -1 ? false : { target, above: band.above(), below: band.below() } };
+}
+
+export interface LineChartOptionsArgs<Key extends string> {
+  data:SeriesChartData<Key>;
+  series:ChartSeries<Key|NonWorkingKey>[];
+  style:Record<Key|NonWorkingKey, SeriesStyle<Key>>;
+  yAxisTitle:string;
+  interaction:ChartOptions<'line'>['interaction'];
+  // The zone the axis places instants in, which the bands plugin must be told as well, or the two
+  // disagree about where a day ends.
+  zone:string;
+  // Given an ISO instant, the date as the reader's OpenProject settings spell it. It is what the
+  // axis ticks read, and what a daily tooltip header reads.
+  formatDate:(iso:string) => string;
+  // Optional, and the reason a payload sampled hourly keeps naming the hour it closes: both forms
+  // of the instant formatter, where `formatDate` carries the date alone. Without it the header
+  // reads the date, and a chart that needs the finer reading passes `tooltipTitle` instead.
+  formatInstant?:InstantFormatter;
+  // Takes over the header of the tooltip entirely, for a chart that takes it from one series in
+  // preference to the others.
+  tooltipTitle?:(items:TooltipItem<'line'>[]) => string;
+}
+
+export function buildLineChartOptions<Key extends string>({
+  data,
+  series,
+  style,
+  yAxisTitle,
+  interaction,
+  zone,
+  formatDate,
+  formatInstant,
+  tooltipTitle,
+}:LineChartOptionsArgs<Key>):ChartOptions<'line'> {
+  const formatter:InstantFormatter = formatInstant
+    ?? { formattedDatetimeAsDate: formatDate, formattedDatetime: formatDate };
+
+  return {
+    ...timeChartOptions({
+      zone,
+      range: chartedRange(data),
+      yTitle: yAxisTitle,
+      suggestedMax: yAxisMaximum(series),
+      formatDate,
+    }),
+    interaction,
+    plugins: {
+      // Registered globally by the other charts, it would otherwise reassign the colors
+      // these charts set deliberately, on every layout.
+      'primer-colors': { enabled: false },
+      'non-working-days': {
+        intervals: data.nonWorkingIntervals,
+        zone,
+        datasetIndex: nonWorkingDatasetIndex(series),
+      },
+      legend: {
+        position: 'bottom',
+        labels: {
+          usePointStyle: true,
+          pointStyleWidth: SWATCH_WIDTH,
+          generateLabels: (chart) => legendLabels(chart, series, style),
+        },
+      },
+      tooltip: {
+        itemSort: (a, b) => datasetRank(series, style, a.datasetIndex) - datasetRank(series, style, b.datasetIndex),
+        callbacks: {
+          title: tooltipTitle ?? ((items) => defaultTooltipTitle(items.at(0), data.step, formatter)),
+          label: tooltipLabel,
+        },
+      },
+    },
+  };
+}
+
+// Each swatch keeps the colors chart.js derived for it, which is why only the shape, the dash and
+// the width come from the style: a swatch painted in its band's color would name a series the
+// reader is not looking at. The order is the reading order, whatever order chart.js lists them in.
+export function legendLabels<Key extends string>(
+  chart:Chart,
+  series:ChartSeries<Key|NonWorkingKey>[],
+  style:Record<Key|NonWorkingKey, SeriesStyle<Key>>,
+):LegendItem[] {
+  return Chart.defaults.plugins.legend.labels.generateLabels(chart)
+    .map((label) => ({ ...label, ...legendStyle(series, style, label.datasetIndex) }))
+    .sort((a, b) => datasetRank(series, style, a.datasetIndex) - datasetRank(series, style, b.datasetIndex));
+}
+
+function legendStyle<Key extends string>(
+  series:ChartSeries<Key|NonWorkingKey>[],
+  style:Record<Key|NonWorkingKey, SeriesStyle<Key>>,
+  datasetIndex:number|undefined,
+):Partial<LegendItem> {
+  const key = seriesId(series, datasetIndex);
+
+  if (key === undefined) {
+    return {};
+  }
+
+  const { swatch, borderDash, borderWidth } = style[key];
+
+  return { pointStyle: swatch, lineDash: borderDash ?? [], lineWidth: borderWidth };
+}
+
+// The order the styles are declared in is the order the legend and the tooltip read the series in,
+// which is not the order they are drawn in -- `order` decides that. A dataset with no series of
+// ours behind it sinks to the bottom rather than jumping to the front.
+export function datasetRank<Key extends string>(
+  series:ChartSeries<Key|NonWorkingKey>[],
+  style:Record<Key|NonWorkingKey, SeriesStyle<Key>>,
+  datasetIndex:number|undefined,
+):number {
+  const readingOrder = Object.keys(style);
+  const rank = readingOrder.indexOf(seriesId(series, datasetIndex) ?? '');
+
+  return rank === -1 ? readingOrder.length : rank;
+}
+
+export function tooltipLabel(item:TooltipItem<'line'>):string {
+  // Values divided across working days carry a fraction; counts and story points do not, and are
+  // left as they are.
+  const value = (item.parsed.y ?? 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+
+  return `${item.dataset.label ?? ''}: ${value}`;
+}
+
+export function defaultTooltipTitle(
+  item:TooltipItem<'line'>|undefined,
+  step:ChartStep,
+  formatter:InstantFormatter,
+):string {
+  return item ? formattedTick(Number(item.parsed.x), step, formatter) : '';
+}
+
+function seriesId<Key extends string>(
+  series:ChartSeries<Key|NonWorkingKey>[],
+  datasetIndex:number|undefined,
+):Key|NonWorkingKey|undefined {
+  return datasetIndex === undefined ? undefined : series[datasetIndex]?.id;
+}
+
+// What one series closed each day at, keyed by the day in the viewer's zone: the zone the axis
+// places the points in, so that a day here is the day the reader sees them under.
+export interface SeriesClosingValues {
+  label:string;
+  byDay:Map<string, number>;
+}
+
+// The series run ascending in x, so writing each point under its day leaves the last one written
+// -- the value the day closed at -- as the one that stands for it.
+export function closingValuesPerDay<Key extends string>(
+  series:ChartSeries<Key|NonWorkingKey>[],
+  zone:string,
+):SeriesClosingValues[] {
+  return series
+    .filter((entry) => entry.data.length > 0)
+    .map((entry) => {
+      const byDay = new Map<string, number>();
+
+      entry.data.forEach((point) => byDay.set(moment.tz(point.x, zone).format('YYYY-MM-DD'), point.y));
+
+      return { label: entry.label, byDay };
+    });
+}
+
+// Spoken a day at a time, however finely the series are sampled: an hourly series says what the day
+// ended on rather than reading out two dozen numbers, and a series sampled daily already has only
+// that one. The days are the union of the series' own, so a day none of them reached is not
+// announced at all.
+export function spokenDays(
+  closing:SeriesClosingValues[],
+  t:Translator,
+  locale:string,
+):string {
+  const days = [...new Set(closing.flatMap(({ byDay }) => [...byDay.keys()]))].sort();
+
+  return days.map((day, index) => {
+    const values = closing.flatMap(({ label, byDay }) => {
+      const value = byDay.get(day);
+
+      return value === undefined
+        ? []
+        : [t('js.burndown_chart.chart_value', { label, value: formatValue(value, locale) })];
+    });
+
+    return t('js.burndown_chart.chart_day', { day: index + 1, values: values.join(', ') });
+  }).join('; ');
+}
+
+export function spokenSummary(
+  closing:SeriesClosingValues[],
+  t:Translator,
+  locale:string,
+):string {
+  return t('js.burndown_chart.chart_summary', { days: spokenDays(closing, t, locale) });
+}
+
+export function formatValue(value:number, locale:string):string {
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value);
+}
+
+// The one definition of it stays in the leaf module the axes are drawn from; it is re-exported here
+// so that a chart imports a single module for its colors.
+export { getCSSVariable } from './options.timeChart';
+

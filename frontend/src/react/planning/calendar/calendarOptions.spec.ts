@@ -114,6 +114,15 @@ describe('calendarOptions', () => {
       expect(utcDayKey(new Date('2024-01-07T00:00:00+02:00'))).toBe('2024-01-06');
     });
 
+    it('formats a Date as a zero-padded UTC day', () => {
+      expect(utcDayKey(new Date(Date.UTC(2024, 0, 5, 12)))).toBe('2024-01-05');
+    });
+
+    it('accepts an ISO string and returns the day it names', () => {
+      expect(utcDayKey('2024-01-05')).toBe('2024-01-05');
+      expect(utcDayKey('2024-01-05T12:00:00Z')).toBe('2024-01-05');
+    });
+
     it('returns an empty key for a value that cannot be parsed', () => {
       expect(utcDayKey('not-a-date')).toBe('');
     });
@@ -128,6 +137,13 @@ describe('calendarOptions', () => {
     ])('maps %s to ISO weekday %i', (date, expected) => {
       expect(utcIsoWeekday(date)).toBe(expected);
     });
+
+    it('agrees with the day key of a date at UTC midnight', () => {
+      const midnight = new Date('2024-01-05T00:00:00Z');
+
+      expect(utcDayKey(midnight)).toBe('2024-01-05');
+      expect(utcIsoWeekday(midnight)).toBe(5);
+    });
   });
 
   describe('isNonWorkingDayDate', () => {
@@ -137,6 +153,10 @@ describe('calendarOptions', () => {
 
     it('is true for a date listed as a non-working day', () => {
       expect(isNonWorkingDayDate(TUESDAY, [{ day: 2, working: true }], [{ date: TUESDAY }])).toBe(true);
+    });
+
+    it('is false for a weekday configured as working', () => {
+      expect(isNonWorkingDayDate(SATURDAY, [{ day: 6, working: true }], [])).toBe(false);
     });
 
     it('is false when neither the weekday nor the date is non-working', () => {
@@ -153,7 +173,11 @@ describe('calendarOptions', () => {
     const weekdays = [{ day: 6, working: false }];
 
     it('returns the non-working class for a non-working day', () => {
-      expect(nonWorkingDayClassNames({ date: new Date(`${SATURDAY}T00:00:00Z`) }, weekdays, [])).toEqual([NON_WORKING_DAY_CLASS]);
+      const classNames = nonWorkingDayClassNames({ date: new Date(`${SATURDAY}T00:00:00Z`) }, weekdays, []);
+
+      expect(classNames).toEqual([NON_WORKING_DAY_CLASS]);
+      // FullCalendar appends this list to the cell's existing classes, so exactly one entry.
+      expect(classNames).toHaveLength(1);
     });
 
     it('returns no class for a working day', () => {
@@ -161,6 +185,7 @@ describe('calendarOptions', () => {
     });
 
     it('returns no class when the argument carries no date', () => {
+      expect(() => nonWorkingDayClassNames({ date: undefined }, weekdays, [])).not.toThrow();
       expect(nonWorkingDayClassNames({ date: undefined }, weekdays, [])).toEqual([]);
       expect(nonWorkingDayClassNames({}, weekdays, [])).toEqual([]);
     });
@@ -176,6 +201,13 @@ describe('calendarOptions', () => {
       expect(eventClassName()).toBe('fc-event-clickable');
       expect(eventClassName(undefined)).toBe('fc-event-clickable');
       expect(eventClassName(null)).toBe('fc-event-clickable');
+    });
+
+    it('carries no colour, leaving the type colour to the theme', () => {
+      const className = eventClassName(5);
+
+      expect(className).not.toMatch(/#[0-9a-f]{3}/i);
+      expect(className).not.toContain('rgb(');
     });
   });
 
@@ -207,6 +239,20 @@ describe('calendarOptions', () => {
         endDate: '2024-02-29',
       });
     });
+
+    it('crosses a month boundary whose last day is the 30th', () => {
+      expect(datesFromCalendarEvent({ startStr: '2024-06-30', endStr: '2024-07-01' })).toEqual({
+        startDate: '2024-06-30',
+        endDate: '2024-06-30',
+      });
+    });
+
+    it('crosses a year boundary', () => {
+      expect(datesFromCalendarEvent({ startStr: '2024-12-31', endStr: '2025-01-01' })).toEqual({
+        startDate: '2024-12-31',
+        endDate: '2024-12-31',
+      });
+    });
   });
 
   describe('isDropRejectedOnNonWorkingDay', () => {
@@ -235,6 +281,7 @@ describe('calendarOptions', () => {
   describe('calendarViewOrUndefined', () => {
     it('rejects a view this calendar does not register', () => {
       expect(calendarViewOrUndefined('resourceTimelineWorkWeek')).toBeUndefined();
+      expect(calendarViewOrUndefined('timeGridWeek')).toBeUndefined();
       expect(calendarViewOrUndefined('')).toBeUndefined();
       expect(calendarViewOrUndefined(null)).toBeUndefined();
       expect(calendarViewOrUndefined()).toBeUndefined();
@@ -276,6 +323,11 @@ describe('calendarOptions', () => {
       expect(options.locale).toBe('de');
       expect(options.height).toBe('100%');
       expect(options.headerToolbar).toBe(CALENDAR_HEADER_TOOLBAR);
+      expect(options.headerToolbar).toEqual({
+        left: 'prev,next today',
+        center: 'title',
+        right: 'dayGridMonth,dayGridWeek',
+      });
       expect(options.initialDate).toBe('2024-01-15');
       expect(options.initialView).toBe('dayGridWeek');
       expect(options.firstDay).toBe(1);
@@ -318,6 +370,9 @@ describe('calendarOptions', () => {
       expect('initialView' in options).toBe(false);
     });
 
+    // Absent by design: both options would read the configured time zone and the configured date
+    // format from `GET /api/v3/configuration`, which is not one of the endpoints these views may
+    // call, so FullCalendar's own defaults apply instead.
     it('leaves the time zone and the day header content to FullCalendar', () => {
       const options = buildCalendarOptions(buildInput());
 
@@ -349,6 +404,32 @@ describe('calendarOptions', () => {
         expect(generator(monday)).toEqual([]);
         expect(generator({})).toEqual([]);
       }
+    });
+  });
+
+  describe('purity', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    // The module is imported into a page holding a CSRF token, and it reaches no endpoint of its
+    // own, so building the options must neither call the network nor persist anything.
+    it('calls no endpoint and writes nothing to storage', () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      // `setItem` on the prototype is the one write path every web storage instance shares, so
+      // spying there covers both of them without either being named in this tree.
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+
+      const options = buildCalendarOptions(buildInput({
+        initialDate: MONDAY,
+        initialView: 'dayGridMonth',
+        weekdays: SATURDAY_AND_SUNDAY_OFF,
+        nonWorkingDays: [{ date: TUESDAY }],
+      }));
+
+      expect(options.locale).toBe('en');
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(setItemSpy).not.toHaveBeenCalled();
     });
   });
 });

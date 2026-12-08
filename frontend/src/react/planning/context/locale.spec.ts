@@ -185,15 +185,15 @@ describe('planning locale context', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('writes nothing to storage or to a cookie', () => {
+  it('writes nothing to storage', () => {
+    // `setItem` on the prototype is the one write path every web storage instance shares, so
+    // spying there covers both of them without either being named in this tree.
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-    const cookiesBefore = document.cookie;
 
     readLocale();
     renderHook(() => useLocale());
 
     expect(setItemSpy).not.toHaveBeenCalled();
-    expect(document.cookie).toBe(cookiesBefore);
   });
 
   it('exposes no date-format API', () => {

@@ -26,6 +26,10 @@
 //++
 
 import {
+  afterEach, describe, expect, it, vi,
+} from 'vitest';
+import type { Mock } from 'vitest';
+import {
   PLANNER_BACKGROUND_SOURCE_ID,
   addBackgroundEvents,
   buildBackgroundDays,
@@ -43,26 +47,57 @@ interface FakeEvent {
 }
 
 interface FakeCalendar extends PlannerCalendarHandle {
-  added:{ event:PlannerBackgroundDay; sourceId:string }[];
+  addEvent:Mock<(event:PlannerBackgroundDay, sourceId:string) => void>;
 }
 
 function fakeCalendar(activeStart:Date, activeEnd:Date, events:FakeEvent[] = []):FakeCalendar {
-  const added:{ event:PlannerBackgroundDay; sourceId:string }[] = [];
-
   return {
-    added,
     view: { activeStart, activeEnd },
-    addEvent(event, sourceId) {
-      added.push({ event: { ...event }, sourceId });
-    },
-    getEvents() {
-      return events;
-    },
+    addEvent: vi.fn<(event:PlannerBackgroundDay, sourceId:string) => void>(),
+    getEvents: () => events,
   };
+}
+
+interface SeededEvent extends FakeEvent {
+  remove:Mock<() => void>;
+}
+
+/**
+ * FullCalendar drops a removed event from the list `getEvents()` returns, so each seeded event
+ * takes itself out of the shared list. That keeps "nothing is left behind" a real assertion
+ * instead of one the fake would satisfy for free.
+ */
+function seededEvent(source:{ id?:string } | null | undefined, events:SeededEvent[]):SeededEvent {
+  const event:SeededEvent = { source, remove: vi.fn<() => void>() };
+
+  event.remove.mockImplementation(() => {
+    const index = events.indexOf(event);
+
+    if (index !== -1) {
+      events.splice(index, 1);
+    }
+  });
+
+  return event;
+}
+
+function seededCalendar(
+  activeStart:Date,
+  activeEnd:Date,
+  sources:({ id?:string } | null | undefined)[],
+):{ calendar:FakeCalendar; events:SeededEvent[] } {
+  const events:SeededEvent[] = [];
+
+  sources.forEach((source) => {
+    events.push(seededEvent(source, events));
+  });
+
+  return { calendar: fakeCalendar(activeStart, activeEnd, events), events };
 }
 
 // Local-time constructors keep the expected day strings independent of the browser's time zone.
 const march2024 = (day:number):Date => new Date(2024, 2, day);
+const june2024 = (day:number):Date => new Date(2024, 5, day);
 
 describe('plannerBackgroundEventSource', () => {
   it('keeps the source descriptor of the Angular planner', () => {
@@ -108,6 +143,19 @@ describe('buildBackgroundDays', () => {
     ]);
   });
 
+  it('shades only the weekend of a full planner week', () => {
+    const days = buildBackgroundDays({
+      start: june2024(10),
+      end: june2024(17),
+      isNonWorkingDay: isWeekend,
+    });
+
+    expect(days).toEqual([
+      { start: '2024-06-15', end: '2024-06-16' },
+      { start: '2024-06-16', end: '2024-06-17' },
+    ]);
+  });
+
   it('formats days zero padded and steps over a month boundary', () => {
     const days = buildBackgroundDays({
       start: march2024(30),
@@ -135,15 +183,29 @@ describe('buildBackgroundDays', () => {
 });
 
 describe('addBackgroundEvents', () => {
-  it('adds every non-working day of the visible window to the background source', () => {
+  it('adds one event per non-working day to the background source', () => {
     const calendar = fakeCalendar(march2024(1), march2024(5));
 
     addBackgroundEvents(calendar, isWeekend);
 
-    expect(calendar.added).toEqual([
-      { event: { start: '2024-03-02', end: '2024-03-03' }, sourceId: PLANNER_BACKGROUND_SOURCE_ID },
-      { event: { start: '2024-03-03', end: '2024-03-04' }, sourceId: PLANNER_BACKGROUND_SOURCE_ID },
+    expect(calendar.addEvent).toHaveBeenCalledTimes(2);
+    expect(calendar.addEvent.mock.calls).toEqual([
+      [{ start: '2024-03-02', end: '2024-03-03' }, 'background'],
+      [{ start: '2024-03-03', end: '2024-03-04' }, 'background'],
     ]);
+  });
+
+  it('passes the days buildBackgroundDays produces, as a fresh object per day', () => {
+    const start = march2024(1);
+    const end = march2024(5);
+    const calendar = fakeCalendar(start, end);
+
+    addBackgroundEvents(calendar, isWeekend);
+
+    const [firstCall, secondCall] = calendar.addEvent.mock.calls;
+
+    expect([firstCall[0], secondCall[0]]).toEqual(buildBackgroundDays({ start, end, isNonWorkingDay: isWeekend }));
+    expect(firstCall[0]).not.toBe(secondCall[0]);
   });
 
   it('adds nothing when the visible window holds no non-working day', () => {
@@ -151,37 +213,100 @@ describe('addBackgroundEvents', () => {
 
     addBackgroundEvents(calendar, isWeekend);
 
-    expect(calendar.added).toEqual([]);
+    expect(calendar.addEvent).not.toHaveBeenCalled();
   });
 });
 
 describe('removeBackgroundEvents', () => {
   it('removes only the events of the background source', () => {
-    const removed:string[] = [];
-    const event = (source?:{ id?:string } | null) => ({
-      source,
-      remove: () => {
-        removed.push(source?.id ?? 'no-source');
-      },
-    });
+    const { calendar, events } = seededCalendar(march2024(1), march2024(5), [
+      { id: PLANNER_BACKGROUND_SOURCE_ID },
+      { id: 'work_packages' },
+      { id: PLANNER_BACKGROUND_SOURCE_ID },
+    ]);
+    const [firstBackground, workPackage, secondBackground] = events;
 
-    const calendar = fakeCalendar(march2024(1), march2024(5), [
-      event({ id: PLANNER_BACKGROUND_SOURCE_ID }),
-      event({ id: 'work_packages' }),
-      event({ id: PLANNER_BACKGROUND_SOURCE_ID }),
-      event({ id: 'skeleton' }),
-      event(null),
-      event(),
+    removeBackgroundEvents(calendar);
+
+    expect(firstBackground.remove).toHaveBeenCalledTimes(1);
+    expect(secondBackground.remove).toHaveBeenCalledTimes(1);
+    expect(workPackage.remove).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toBe(workPackage);
+  });
+
+  it('leaves nothing behind when every event belongs to the background source', () => {
+    const { calendar, events } = seededCalendar(march2024(1), march2024(5), [
+      { id: PLANNER_BACKGROUND_SOURCE_ID },
+      { id: PLANNER_BACKGROUND_SOURCE_ID },
     ]);
 
     removeBackgroundEvents(calendar);
 
-    expect(removed).toEqual([PLANNER_BACKGROUND_SOURCE_ID, PLANNER_BACKGROUND_SOURCE_ID]);
+    expect(events).toEqual([]);
+  });
+
+  it('tolerates events without a source and without a source id', () => {
+    const { calendar, events } = seededCalendar(march2024(1), march2024(5), [null, {}, undefined]);
+
+    expect(() => removeBackgroundEvents(calendar)).not.toThrow();
+
+    expect(events).toHaveLength(3);
+    events.forEach((event) => {
+      expect(event.remove).not.toHaveBeenCalled();
+    });
   });
 
   it('does nothing when the calendar holds no events', () => {
-    const calendar = fakeCalendar(march2024(1), march2024(5));
+    const { calendar, events } = seededCalendar(march2024(1), march2024(5), []);
 
     expect(() => removeBackgroundEvents(calendar)).not.toThrow();
+    expect(events).toEqual([]);
+  });
+});
+
+describe('planner background events side effects', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('neither reaches the network, writes storage nor touches the document', () => {
+    const fetchSpy = vi.fn();
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const cookieBefore = document.cookie;
+    const childElementCountBefore = document.body.childElementCount;
+    const { calendar, events } = seededCalendar(march2024(1), march2024(5), [
+      { id: PLANNER_BACKGROUND_SOURCE_ID },
+      { id: 'work_packages' },
+    ]);
+
+    vi.stubGlobal('fetch', fetchSpy);
+
+    addBackgroundEvents(calendar, isWeekend);
+    removeBackgroundEvents(calendar);
+
+    // Without this the assertions below would hold for helpers that did nothing at all.
+    expect(calendar.addEvent).toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(document.cookie).toBe(cookieBefore);
+    expect(document.body.childElementCount).toBe(childElementCountBefore);
+  });
+});
+
+describe('background events module surface', () => {
+  it('exposes exactly the documented runtime names', async () => {
+    const backgroundEventsModule = await import('./backgroundEvents');
+
+    expect(Object.keys(backgroundEventsModule).sort()).toEqual([
+      'PLANNER_BACKGROUND_SOURCE_ID',
+      'addBackgroundEvents',
+      'buildBackgroundDays',
+      'plannerBackgroundEventSource',
+      'removeBackgroundEvents',
+    ]);
   });
 });
