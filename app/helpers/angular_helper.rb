@@ -45,4 +45,26 @@ module AngularHelper
 
     content_tag(component, "", options)
   end
+
+  ##
+  # Create a component element tag for a React custom element that is loaded lazily
+  # through a Stimulus controller.
+  #
+  # The Stimulus controller identifier is given as controls: and rendered as the data-controller
+  # attribute. Inputs are JSON-encoded into data attributes exactly as angular_component_tag does,
+  # so an element parses them with JSON.parse(getAttribute('data-...'))
+  def react_component_tag(component, options = {}) # rubocop:disable Metrics/AbcSize
+    inputs = (options.delete(:inputs) || {})
+               .transform_keys { |k| k.to_s.underscore.dasherize }
+               .transform_values(&:to_json)
+
+    controls = options.delete(:controls)
+    data = options.fetch(:data, {})
+    data = data.merge(controller: controls) if controls.present?
+
+    options[:data] = data.merge(inputs)
+    options[:class] = [options[:class], "op-react-component"].compact.join(" ")
+
+    content_tag(component, "", options)
+  end
 end

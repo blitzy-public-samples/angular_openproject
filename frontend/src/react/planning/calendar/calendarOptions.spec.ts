@@ -1,0 +1,354 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+import allLocales from '@fullcalendar/core/locales-all';
+import dayGridPlugin from '@fullcalendar/daygrid';
+import interactionPlugin from '@fullcalendar/interaction';
+import timeGridPlugin from '@fullcalendar/timegrid';
+import {
+  BACKGROUND_EVENT_SOURCE,
+  CALENDAR_HEADER_TOOLBAR,
+  CALENDAR_PLUGINS,
+  CALENDAR_VIEW_NAMES,
+  DEFAULT_CALENDAR_VIEW,
+  EVENT_TIME_FORMAT,
+  MAX_DISPLAYED,
+  NON_WORKING_DAY_CLASS,
+  buildCalendarOptions,
+  calendarViewOrUndefined,
+  datesFromCalendarEvent,
+  eventClassName,
+  isDropRejectedOnNonWorkingDay,
+  isNonWorkingDayDate,
+  nonWorkingDayClassNames,
+  utcDayKey,
+  utcIsoWeekday,
+} from './calendarOptions';
+
+type CalendarOptionsInput = Parameters<typeof buildCalendarOptions>[0];
+
+interface ClassNameArg {
+  date?:Date;
+}
+
+// 2024-01-01 is a Monday, 2024-01-06 a Saturday and 2024-01-07 a Sunday.
+const MONDAY = '2024-01-01';
+const TUESDAY = '2024-01-02';
+const SATURDAY = '2024-01-06';
+const SUNDAY = '2024-01-07';
+
+const SATURDAY_AND_SUNDAY_OFF = [
+  { day: 6, working: false },
+  { day: 7, working: false },
+];
+
+function buildInput(overrides:Partial<CalendarOptionsInput> = {}):CalendarOptionsInput {
+  return {
+    locale: 'en',
+    firstDayOfWeek: 1,
+    weekdays: [],
+    nonWorkingDays: [],
+    eventSources: [],
+    handlers: {},
+    ...overrides,
+  };
+}
+
+describe('calendarOptions', () => {
+  describe('constants', () => {
+    it('keeps the values other modules and the feature specs rely on', () => {
+      expect(NON_WORKING_DAY_CLASS).toBe('fc-non-working-day');
+      expect(DEFAULT_CALENDAR_VIEW).toBe('dayGridMonth');
+      expect(MAX_DISPLAYED).toBe(500);
+      expect([...CALENDAR_VIEW_NAMES]).toEqual(['dayGridMonth', 'dayGridWeek']);
+      expect(CALENDAR_HEADER_TOOLBAR).toEqual({
+        left: 'prev,next today',
+        center: 'title',
+        right: 'dayGridMonth,dayGridWeek',
+      });
+      expect(CALENDAR_PLUGINS).toEqual([dayGridPlugin, timeGridPlugin, interactionPlugin]);
+      expect(EVENT_TIME_FORMAT).toEqual({ hour: 'numeric', minute: '2-digit', meridiem: 'short' });
+    });
+
+    it('ports the background event source unchanged', () => {
+      expect(BACKGROUND_EVENT_SOURCE).toEqual({
+        id: 'background',
+        color: 'red',
+        background: 'red',
+        textColor: 'white',
+        display: 'background',
+        editable: false,
+        events: [],
+      });
+    });
+  });
+
+  describe('utcDayKey', () => {
+    it('keys a date string and a Date by their UTC day', () => {
+      expect(utcDayKey(SUNDAY)).toBe('2024-01-07');
+      expect(utcDayKey(new Date('2024-01-07T23:30:00Z'))).toBe('2024-01-07');
+      expect(utcDayKey(new Date('2024-01-07T00:00:00+02:00'))).toBe('2024-01-06');
+    });
+
+    it('returns an empty key for a value that cannot be parsed', () => {
+      expect(utcDayKey('not-a-date')).toBe('');
+    });
+  });
+
+  describe('utcIsoWeekday', () => {
+    it.each<[string|Date, number]>([
+      [MONDAY, 1],
+      [SATURDAY, 6],
+      [SUNDAY, 7],
+      [new Date('2024-01-07T00:00:00Z'), 7],
+    ])('maps %s to ISO weekday %i', (date, expected) => {
+      expect(utcIsoWeekday(date)).toBe(expected);
+    });
+  });
+
+  describe('isNonWorkingDayDate', () => {
+    it('is true for a weekday configured as non-working', () => {
+      expect(isNonWorkingDayDate(SATURDAY, SATURDAY_AND_SUNDAY_OFF, [])).toBe(true);
+    });
+
+    it('is true for a date listed as a non-working day', () => {
+      expect(isNonWorkingDayDate(TUESDAY, [{ day: 2, working: true }], [{ date: TUESDAY }])).toBe(true);
+    });
+
+    it('is false when neither the weekday nor the date is non-working', () => {
+      expect(isNonWorkingDayDate(MONDAY, SATURDAY_AND_SUNDAY_OFF, [{ date: TUESDAY }])).toBe(false);
+    });
+
+    it('treats empty lists as nothing known', () => {
+      expect(() => isNonWorkingDayDate(MONDAY, [], [])).not.toThrow();
+      expect(isNonWorkingDayDate(MONDAY, [], [])).toBe(false);
+    });
+  });
+
+  describe('nonWorkingDayClassNames', () => {
+    const weekdays = [{ day: 6, working: false }];
+
+    it('returns the non-working class for a non-working day', () => {
+      expect(nonWorkingDayClassNames({ date: new Date(`${SATURDAY}T00:00:00Z`) }, weekdays, [])).toEqual([NON_WORKING_DAY_CLASS]);
+    });
+
+    it('returns no class for a working day', () => {
+      expect(nonWorkingDayClassNames({ date: new Date(`${MONDAY}T00:00:00Z`) }, weekdays, [])).toEqual([]);
+    });
+
+    it('returns no class when the argument carries no date', () => {
+      expect(nonWorkingDayClassNames({ date: undefined }, weekdays, [])).toEqual([]);
+      expect(nonWorkingDayClassNames({}, weekdays, [])).toEqual([]);
+    });
+  });
+
+  describe('eventClassName', () => {
+    it('adds the type highlight pair when a type id is present', () => {
+      expect(eventClassName(5)).toBe('fc-event-clickable __hl_background __hl_type_5');
+      expect(eventClassName('7')).toBe('fc-event-clickable __hl_background __hl_type_7');
+    });
+
+    it('returns only the clickable class without a type id', () => {
+      expect(eventClassName()).toBe('fc-event-clickable');
+      expect(eventClassName(undefined)).toBe('fc-event-clickable');
+      expect(eventClassName(null)).toBe('fc-event-clickable');
+    });
+  });
+
+  describe('datesFromCalendarEvent', () => {
+    it('subtracts one day from the exclusive end', () => {
+      expect(datesFromCalendarEvent({ startStr: '2024-01-01', endStr: '2024-01-04' })).toEqual({
+        startDate: '2024-01-01',
+        endDate: '2024-01-03',
+      });
+    });
+
+    it('keeps the start date as the end when there is no end', () => {
+      expect(datesFromCalendarEvent({ startStr: '2024-01-01', endStr: null })).toEqual({
+        startDate: '2024-01-01',
+        endDate: '2024-01-01',
+      });
+    });
+
+    it('ignores a time or offset component', () => {
+      expect(datesFromCalendarEvent({
+        startStr: '2024-01-01T00:00:00+02:00',
+        endStr: '2024-01-02T00:00:00+02:00',
+      })).toEqual({ startDate: '2024-01-01', endDate: '2024-01-01' });
+    });
+
+    it('crosses a month and a leap-day boundary', () => {
+      expect(datesFromCalendarEvent({ startStr: '2024-02-01', endStr: '2024-03-01' })).toEqual({
+        startDate: '2024-02-01',
+        endDate: '2024-02-29',
+      });
+    });
+  });
+
+  describe('isDropRejectedOnNonWorkingDay', () => {
+    const isWeekend = (date:Date|string) => utcIsoWeekday(date) >= 6;
+
+    it('does not consult the predicate for a work package ignoring non-working days', () => {
+      let called = 0;
+      const isNonWorkingDay = () => {
+        called += 1;
+        return true;
+      };
+
+      expect(isDropRejectedOnNonWorkingDay({ start: SATURDAY, ignoreNonWorkingDays: true, isNonWorkingDay })).toBe(false);
+      expect(called).toBe(0);
+    });
+
+    it('rejects a drop onto a non-working day', () => {
+      expect(isDropRejectedOnNonWorkingDay({ start: SATURDAY, isNonWorkingDay: isWeekend })).toBe(true);
+    });
+
+    it('allows a drop onto a working day', () => {
+      expect(isDropRejectedOnNonWorkingDay({ start: '2024-01-08', isNonWorkingDay: isWeekend })).toBe(false);
+    });
+  });
+
+  describe('calendarViewOrUndefined', () => {
+    it('rejects a view this calendar does not register', () => {
+      expect(calendarViewOrUndefined('resourceTimelineWorkWeek')).toBeUndefined();
+      expect(calendarViewOrUndefined('')).toBeUndefined();
+      expect(calendarViewOrUndefined(null)).toBeUndefined();
+      expect(calendarViewOrUndefined()).toBeUndefined();
+    });
+
+    it('accepts the two registered views', () => {
+      expect(calendarViewOrUndefined('dayGridMonth')).toBe('dayGridMonth');
+      expect(calendarViewOrUndefined('dayGridWeek')).toBe('dayGridWeek');
+    });
+  });
+
+  describe('buildCalendarOptions', () => {
+    const handlers = {
+      datesSet: vi.fn(),
+      select: vi.fn(),
+      eventDidMount: vi.fn(),
+      eventDrop: vi.fn(),
+      eventResize: vi.fn(),
+      eventDragStart: vi.fn(),
+      eventDragStop: vi.fn(),
+      eventResizeStart: vi.fn(),
+      eventResizeStop: vi.fn(),
+      eventClick: vi.fn(),
+    };
+    const eventSources = [{ id: 'work_packages', events: [] }];
+
+    it('reproduces the options the Angular calendar builds', () => {
+      const options = buildCalendarOptions(buildInput({
+        initialDate: '2024-01-15',
+        initialView: 'dayGridWeek',
+        locale: 'de',
+        firstDayOfWeek: 1,
+        eventSources,
+        handlers,
+      }));
+
+      expect(options.plugins).toBe(CALENDAR_PLUGINS);
+      expect(options.locales).toBe(allLocales);
+      expect(options.locale).toBe('de');
+      expect(options.height).toBe('100%');
+      expect(options.headerToolbar).toBe(CALENDAR_HEADER_TOOLBAR);
+      expect(options.initialDate).toBe('2024-01-15');
+      expect(options.initialView).toBe('dayGridWeek');
+      expect(options.firstDay).toBe(1);
+      expect(options.fixedWeekCount).toBe(false);
+      expect(options.editable).toBe(true);
+      expect(options.selectable).toBe(true);
+      expect(options.eventResizableFromStart).toBe(true);
+      expect(options.displayEventTime).toBe(true);
+      expect(options.displayEventEnd).toBe(true);
+      expect(options.eventTimeFormat).toBe(EVENT_TIME_FORMAT);
+      expect(options.eventSources).toBe(eventSources);
+    });
+
+    it('places every handler on the option object unchanged', () => {
+      const options = buildCalendarOptions(buildInput({ handlers }));
+
+      expect(options.datesSet).toBe(handlers.datesSet);
+      expect(options.select).toBe(handlers.select);
+      expect(options.eventDidMount).toBe(handlers.eventDidMount);
+      expect(options.eventDrop).toBe(handlers.eventDrop);
+      expect(options.eventResize).toBe(handlers.eventResize);
+      expect(options.eventDragStart).toBe(handlers.eventDragStart);
+      expect(options.eventDragStop).toBe(handlers.eventDragStop);
+      expect(options.eventResizeStart).toBe(handlers.eventResizeStart);
+      expect(options.eventResizeStop).toBe(handlers.eventResizeStop);
+      expect(options.eventClick).toBe(handlers.eventClick);
+    });
+
+    it('omits the initial date and view when they are unknown', () => {
+      const options = buildCalendarOptions(buildInput());
+
+      expect('initialDate' in options).toBe(false);
+      expect('initialView' in options).toBe(false);
+    });
+
+    it('omits the initial view when the URL names an unregistered one', () => {
+      const options = buildCalendarOptions(buildInput({ initialDate: '2024-01-15', initialView: 'resourceTimelineWorkWeek' }));
+
+      expect(options.initialDate).toBe('2024-01-15');
+      expect('initialView' in options).toBe(false);
+    });
+
+    it('leaves the time zone and the day header content to FullCalendar', () => {
+      const options = buildCalendarOptions(buildInput());
+
+      expect('timeZone' in options).toBe(false);
+      expect('dayHeaderContent' in options).toBe(false);
+    });
+
+    it('marks day cells, headers and slots of non-working days', () => {
+      const options = buildCalendarOptions(buildInput({
+        weekdays: SATURDAY_AND_SUNDAY_OFF,
+        nonWorkingDays: [{ date: TUESDAY }],
+      }));
+      const saturday:ClassNameArg = { date: new Date(`${SATURDAY}T00:00:00Z`) };
+      const tuesday:ClassNameArg = { date: new Date(`${TUESDAY}T00:00:00Z`) };
+      const monday:ClassNameArg = { date: new Date(`${MONDAY}T00:00:00Z`) };
+      const classNames = [
+        'dayCellClassNames',
+        'dayHeaderClassNames',
+        'slotLaneClassNames',
+        'slotLabelClassNames',
+      ] as const;
+
+      for (const name of classNames) {
+        const generator = options[name] as unknown as (arg:ClassNameArg) => string[];
+
+        expect(typeof options[name]).toBe('function');
+        expect(generator(saturday)).toEqual([NON_WORKING_DAY_CLASS]);
+        expect(generator(tuesday)).toEqual([NON_WORKING_DAY_CLASS]);
+        expect(generator(monday)).toEqual([]);
+        expect(generator({})).toEqual([]);
+      }
+    });
+  });
+});
