@@ -55,27 +55,26 @@ export interface TurboVisitOptions {
 
 export interface NavigationPort {
   visit(location:string, options?:TurboVisitOptions):void;
-  navigate(location:string):void;
 }
 
 export type PopStateListener = (state:UrlState) => void;
 
 /*
- * Every navigation the planning views issue goes through this port.
+ * Every navigation the planning views issue goes through this port, and every
+ * one of them is a Turbo visit — the full view included, which the Angular
+ * service opens with a frameless `Turbo.visit` as well.
  *
  * It exists so a spec can assert on the visit without mocking a module. The
  * browser-mode runner this repository uses does not apply `vi.mock()`, and
  * `@hotwired/turbo` is a frozen ESM namespace whose `visit` cannot be redefined
  * by `vi.spyOn`. The default port delegates to the real Turbo; a spec passes a
- * stub port instead. `turbo-angular-wrapper.ts` injects `visit` for the same
- * reason.
+ * stub port instead, except the one case that drives this default port and
+ * catches its `turbo:before-visit` event. `turbo-angular-wrapper.ts` injects
+ * `visit` for the same reason.
  */
 export const turboNavigation:NavigationPort = {
   visit: (location, options) => {
     Turbo.visit(location, options);
-  },
-  navigate: (location) => {
-    window.location.href = location;
   },
 };
 
@@ -187,9 +186,15 @@ export function visitSplitCreate(
 
 /**
  * Opens a work package in the full view, which Rails renders as its own page.
+ *
+ * Frameless, like `WorkPackagesCalendarService.openFullView`: Turbo replaces the
+ * whole document body through its visit pipeline, so the `turbo:before-visit`
+ * hooks and the snapshot cache behave exactly as they do on any other visit. A
+ * plain `window.location.href` assignment would reload the document instead and
+ * bypass that pipeline.
  */
 export function openFullView(id:string|number, navigation:NavigationPort = turboNavigation):void {
-  navigation.navigate(workPackageFullPath(id));
+  navigation.visit(workPackageFullPath(id));
 }
 
 function workPackageFullPath(id:string|number):string {

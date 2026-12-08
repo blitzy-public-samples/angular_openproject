@@ -25,7 +25,7 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { HalClientError, halApiErrorFromResponse } from './errors';
+import { HalApiError, HalClientError, halApiErrorFromResponse } from './errors';
 
 /**
  * The single HTTP entry point of the React planning tree: this is the only
@@ -37,6 +37,10 @@ import { HalClientError, halApiErrorFromResponse } from './errors';
  * not cached, stored or logged, so a Turbo visit that re-renders the meta tag
  * cannot leave a stale token behind for the next write, and no token value ever
  * outlives the request it belongs to.
+ *
+ * Every request also carries a deadline of its own, so a request whose caller
+ * forwards no abort signal still ends instead of staying pending for the
+ * lifetime of the page.
  */
 
 export type ApiMethod = 'GET'|'POST'|'PATCH'|'DELETE';
@@ -44,6 +48,14 @@ export type ApiMethod = 'GET'|'POST'|'PATCH'|'DELETE';
 export interface ApiRequestOptions {
   method?:ApiMethod;
   body?:unknown;
+  /**
+   * The caller's cancellation. The query layer must forward the signal TanStack
+   * Query hands its query or mutation function —
+   * `({ signal }) => apiGet(url, { signal })` — because that signal is what
+   * cancels the request when the view unmounts or the query is superseded. A
+   * request that arrives without one still cannot hang: the transport stops it
+   * at its own deadline.
+   */
   signal?:AbortSignal;
 }
 
@@ -51,6 +63,17 @@ const HAL_ACCEPT = 'application/hal+json';
 const CSRF_TOKEN_SELECTOR = 'meta[name="csrf-token"]';
 const NO_CONTENT = 204;
 const RESET_CONTENT = 205;
+
+/**
+ * How long one request, body read included, may take before the transport stops
+ * waiting for it. Generous on purpose: it bounds a hang, it does not police a
+ * slow answer, and how often a failure is retried stays the query layer's
+ * decision.
+ */
+const REQUEST_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_REASON = 'The request took too long.';
+const REQUEST_TIMEOUT_MESSAGE = 'The request took too long and was stopped.';
+const REQUEST_FAILURE_MESSAGE = 'The request could not be completed.';
 
 /**
  * Issue one API v3 request and resolve with its parsed body.
@@ -68,28 +91,51 @@ export async function apiFetch<T>(url:string, options:ApiRequestOptions = {}):Pr
     'X-CSRF-Token': csrfToken,
   };
 
+  const deadline = startDeadline(options.signal);
+
   const init:RequestInit = {
     method: options.method ?? 'GET',
     credentials: 'same-origin',
     headers,
-    signal: options.signal,
+    signal: deadline.signal,
   };
 
-  if (options.body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(options.body);
+  try {
+    // Serialised inside the guarded block: a body that cannot be encoded fails
+    // this request as a typed error rather than escaping as a raw `TypeError`,
+    // and the deadline armed above is always released.
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(options.body);
+    }
+
+    const response = await fetch(url, init);
+
+    if (!response.ok) {
+      throw halApiErrorFromResponse(response.status, await readFailureBody(response), url);
+    }
+
+    // Awaited inside the guarded block so the deadline covers the body read,
+    // which can stall on its own after the response headers have arrived.
+    return await readSuccessBody<T>(response);
+  } catch (error) {
+    // The status mapping and both body reads reject inside this block, so they
+    // are classified with the transport's own failures instead of escaping raw.
+    throw classifyFailure(error, deadline.expired());
+  } finally {
+    // No timer and no listener outlives the request that armed them.
+    deadline.release();
   }
-
-  const response = await send(url, init);
-
-  if (!response.ok) {
-    throw halApiErrorFromResponse(response.status, await readFailureBody(response), url);
-  }
-
-  return readSuccessBody<T>(response);
 }
 
-/** Read a resource. */
+/**
+ * Read a resource.
+ *
+ * Forward the signal TanStack Query hands the query function
+ * (`({ signal }) => apiGet(url, { signal })`) so a superseded query or an
+ * unmounted view cancels the request; without it the transport's own deadline
+ * is what stops a stalled request.
+ */
 export function apiGet<T>(url:string, options?:{ signal?:AbortSignal }):Promise<T> {
   return apiFetch<T>(url, { method: 'GET', signal: options?.signal });
 }
@@ -98,12 +144,24 @@ export function apiGet<T>(url:string, options?:{ signal?:AbortSignal }):Promise<
  * Replace a resource. The body is sent as given: acceptance of the change is
  * the work package form endpoint's decision, taken before this is called, and
  * the client never re-validates or retries it.
+ *
+ * Forward the signal TanStack Query hands the mutation function
+ * (`({ signal }) => apiPatch(url, body, { signal })`) so a cancelled mutation
+ * stops the request; without it the transport's own deadline is what stops a
+ * stalled request.
  */
 export function apiPatch<T>(url:string, body:unknown, options?:{ signal?:AbortSignal }):Promise<T> {
   return apiFetch<T>(url, { method: 'PATCH', body, signal: options?.signal });
 }
 
-/** Create a resource. */
+/**
+ * Create a resource.
+ *
+ * Forward the signal TanStack Query hands the mutation function
+ * (`({ signal }) => apiPost(url, body, { signal })`) so a cancelled mutation
+ * stops the request; without it the transport's own deadline is what stops a
+ * stalled request.
+ */
 export function apiPost<T>(url:string, body:unknown, options?:{ signal?:AbortSignal }):Promise<T> {
   return apiFetch<T>(url, { method: 'POST', body, signal: options?.signal });
 }
@@ -125,22 +183,23 @@ function readCsrfToken():string {
 }
 
 /**
- * Issue the request, keeping cancellation recognisable.
+ * Give every rejection of a request one type, in one place.
  *
- * A cancelled request is rethrown untouched, because TanStack Query and the
- * drag handlers tell cancellation from failure by that name alone; every other
- * rejection becomes a `HalClientError`, so no raw `TypeError` escapes here.
+ * A request the caller cancelled is rethrown untouched, because TanStack Query
+ * and the drag handlers tell cancellation from failure by that name alone. An
+ * error a helper already typed — the status mapping's `HalApiError`, the body
+ * reader's `HalClientError` — passes through as it is. Everything else, the
+ * transport's own `TypeError` and a body stream that failed mid-read alike,
+ * becomes a `HalClientError`, so no raw `TypeError` escapes this module.
  */
-async function send(url:string, init:RequestInit):Promise<Response> {
-  try {
-    return await fetch(url, init);
-  } catch (error) {
-    if (isAbortError(error)) {
-      throw error;
-    }
-
-    throw new HalClientError('The request could not be completed.', { cause: error });
+function classifyFailure(error:unknown, deadlineExpired:boolean):unknown {
+  if (isAbortError(error) || error instanceof HalApiError || error instanceof HalClientError) {
+    return error;
   }
+
+  const message = deadlineExpired ? REQUEST_TIMEOUT_MESSAGE : REQUEST_FAILURE_MESSAGE;
+
+  return new HalClientError(message, { cause: error });
 }
 
 /**
@@ -186,6 +245,55 @@ async function readSuccessBody<T>(response:Response):Promise<T> {
  */
 function absentBody<T>():T {
   return undefined as unknown as T;
+}
+
+/**
+ * One request's cancellation and deadline, composed into a single signal.
+ *
+ * `fetch` is handed this signal rather than the caller's, so the transport can
+ * stop a request its caller never cancels. The caller's cancellation is
+ * forwarded onto it carrying the caller's own reason, so a cancellation still
+ * arrives named `AbortError`.
+ */
+interface RequestDeadline {
+  /** The signal handed to `fetch`. */
+  signal:AbortSignal;
+  /** Whether the deadline, rather than the caller, stopped the request. */
+  expired:() => boolean;
+  /** Drop the timer and the caller's listener: nothing outlives the request. */
+  release:() => void;
+}
+
+function startDeadline(callerSignal?:AbortSignal):RequestDeadline {
+  const controller = new AbortController();
+  let expired = false;
+
+  const timer = window.setTimeout(() => {
+    expired = true;
+    controller.abort(new DOMException(REQUEST_TIMEOUT_REASON, 'TimeoutError'));
+  }, REQUEST_TIMEOUT_MS);
+
+  const forwardCancellation = () => {
+    // The caller's reason travels with the abort; a signal aborted without one
+    // supplies its own `AbortError` from `DOMException`.
+    controller.abort(callerSignal?.reason as unknown);
+  };
+
+  if (callerSignal?.aborted === true) {
+    // A signal aborted before it arrived has no later event to wait for.
+    forwardCancellation();
+  } else {
+    callerSignal?.addEventListener('abort', forwardCancellation, { once: true });
+  }
+
+  return {
+    signal: controller.signal,
+    expired: () => expired,
+    release: () => {
+      window.clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', forwardCancellation);
+    },
+  };
 }
 
 function isAbortError(error:unknown):boolean {

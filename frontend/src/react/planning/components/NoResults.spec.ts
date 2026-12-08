@@ -96,6 +96,23 @@ describe('NoResults', () => {
     expect(childTagNames()).toEqual(['svg', 'h3']);
   });
 
+  it('draws the 24px graph glyph in a 32px box, as the Angular blankslate does', () => {
+    const { container } = render(createElement(NoResults));
+    const icon = container.querySelector('.blankslate svg');
+    const paths = Array.from(icon?.children ?? []);
+
+    // The Angular blankslate leaves the octicon at its `medium` size, which
+    // resolves to 32 and takes the tallest glyph fitting it: the 24px variant,
+    // drawn in a 0 0 24 24 box. Pinning the box alone would not prove that, so
+    // the artwork is pinned too - the 24px glyph opens with this subpath and
+    // the 16px one with `M1.5 1.75`.
+    expect(icon?.getAttribute('viewBox')).toBe('0 0 24 24');
+    expect(icon?.getAttribute('width')).toBe('32');
+    expect(icon?.getAttribute('height')).toBe('32');
+    expect(paths).toHaveLength(2);
+    expect(paths[0].getAttribute('d')?.startsWith('M2.5 2.75')).toBe(true);
+  });
+
   it('renders no chart surface and no action control', () => {
     const { container } = render(createElement(NoResults, { message: 'Nothing here' }));
 

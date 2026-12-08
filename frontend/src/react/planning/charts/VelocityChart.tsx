@@ -25,7 +25,7 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { Bar } from 'react-chartjs-2';
 import {
   Chart, ChartData, ChartOptions, LegendItem, Plugin, registerables,
@@ -332,12 +332,17 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
   const barChartData = useMemo(() => buildChartData(ready), [ready]);
   const barChartOptions = useMemo(() => buildChartOptions(ready, locale), [ready, locale]);
 
-  // A re-render of the same undrawable payload must not pile up diagnostics, so the reason logged
-  // is remembered; a different payload earns its own line.
-  if (parsed.state === 'malformed' && loggedReason.current !== parsed.reason) {
-    loggedReason.current = parsed.reason;
-    console.error(`The velocity chart cannot be drawn: ${parsed.reason}.`);
-  }
+  // Reported after the render commits rather than in the render body: a render React discards under
+  // concurrent rendering would otherwise log for a payload the reader never saw, and the guard
+  // would then swallow the genuine report of the same payload. A re-render of a payload already
+  // reported must not pile up diagnostics either, so the reason logged is remembered; a different
+  // payload earns its own line.
+  useEffect(() => {
+    if (parsed.state === 'malformed' && loggedReason.current !== parsed.reason) {
+      loggedReason.current = parsed.reason;
+      console.error(`The velocity chart cannot be drawn: ${parsed.reason}.`);
+    }
+  }, [parsed]);
 
   if (parsed.state !== 'ready') {
     return <NoResults />;

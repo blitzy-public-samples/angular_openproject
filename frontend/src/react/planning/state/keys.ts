@@ -61,6 +61,9 @@
  * - `nonWorkingDays()` — row 10, the non-working days.
  * - `principals(term)` — row 11, the principal results for an autocomplete
  *   term.
+ * - `users(term)` — row 11's user variant, the user-autocomplete results for
+ *   a term; kept apart from `principals(term)` because the two autocomplete
+ *   endpoints must never share one cache entry.
  * - `statuses()` — row 12, the status list.
  * - `meetings(interval)` — row 13, the meetings of a date interval.
  * - Row 14, creating an iCal sharing token, gets no key of its own: it is an
@@ -169,6 +172,8 @@ export const queryKeys = {
   nonWorkingDays: () => [planningQueryKeyRoot, 'non-working-days'] as const,
 
   principals: (term:string) => [planningQueryKeyRoot, 'principals', term] as const,
+
+  users: (term:string) => [planningQueryKeyRoot, 'users', term] as const,
 
   statuses: () => [planningQueryKeyRoot, 'statuses'] as const,
 

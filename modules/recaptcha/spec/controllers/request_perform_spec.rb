@@ -59,6 +59,7 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
     # Scoped to #login-form on purpose: the layout emits its own nonced inline scripts
     # (app/views/layouts/base.html.erb), which no captcha variant is responsible for.
     let(:inline_scripts) { page_html.all("#login-form script:not([src])", visible: :all) }
+    let(:request_nonce) { response.request.content_security_policy_nonce }
 
     # The recaptcha gem omits the widget script and its data attributes when the environment is
     # listed in its skip_verify_env (%w[test cucumber] by default). Rendering with that skip
@@ -73,9 +74,14 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
         expect(page_html).to have_css(
           "form#submit_captcha input[type='hidden'][name='g-recaptcha-response']", visible: :all
         )
-        expect(page_html).to have_css("[data-sitekey='A']")
-        expect(page_html).to have_css("[data-callback='submitRecaptchaForm']")
+        expect(page_html).to have_css(
+          "form#submit_captcha .g-recaptcha[data-sitekey='A'][data-callback='submitRecaptchaForm']"
+        )
         expect(page_html).to have_css("script[src*='recaptcha/api.js']", visible: :all)
+
+        # recaptcha.net is added to frame-src only, so the nonce is the sole thing admitting this script.
+        script = page_html.find("script[src*='recaptcha/api.js']", visible: :all)
+        expect(script[:nonce]).to eq(request_nonce)
       end
 
       it "wires the recaptcha perform controller" do
@@ -106,6 +112,9 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
           "form#submit_captcha input[type='hidden'][name^='g-recaptcha-response-data']", visible: :all
         )
         expect(page_html).to have_css("#submit_captcha p", text: I18n.t("recaptcha.button_please_wait"))
+
+        script = page_html.find("script[src*='render=A']", visible: :all)
+        expect(script[:nonce]).to eq(request_nonce)
       end
 
       it "wires the recaptcha perform controller" do
@@ -125,6 +134,7 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
         # which is why recaptcha_v3 keeps its nonce. A blanket "no src-less script" assertion would fail
         # for that legitimate reason and invite removing the nonce.
         expect(inline_scripts.size).to eq(1)
+        expect(inline_scripts.first[:nonce]).to eq(request_nonce)
         expect(inline_scripts.map(&:text)).to all(include("executeRecaptchaForLogin"))
       end
     end
@@ -139,8 +149,9 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
         expect(page_html).to have_css(
           "form#submit_captcha input[type='hidden'][name='g-recaptcha-response']", visible: :all
         )
-        expect(page_html).to have_css("[data-sitekey='A']")
-        expect(page_html).to have_css("[data-callback='submitRecaptchaForm']")
+        expect(page_html).to have_css(
+          "form#submit_captcha .g-recaptcha[data-sitekey='A'][data-callback='submitRecaptchaForm']"
+        )
         expect(page_html).to have_css("script[src*='hcaptcha.com']", visible: :all)
       end
 

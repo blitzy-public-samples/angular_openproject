@@ -38,7 +38,8 @@ export interface ErrorBoundaryProps {
 }
 
 interface ErrorBoundaryState {
-  error:Error | null;
+  error:unknown;
+  hasError:boolean;
 }
 
 /**
@@ -49,10 +50,13 @@ interface ErrorBoundaryState {
  * view's toast and empty states, so a network problem never blanks the view.
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state:ErrorBoundaryState = { error: null };
+  state:ErrorBoundaryState = { error: null, hasError: false };
 
   static getDerivedStateFromError(error:Error):ErrorBoundaryState {
-    return { error };
+    // A component can throw any value, `null` included, so the state records
+    // that something was thrown beside the value itself: the value alone cannot
+    // tell a thrown `null` from nothing having been thrown at all.
+    return { error, hasError: true };
   }
 
   componentDidCatch(error:Error, _errorInfo:ErrorInfo):void {
@@ -65,16 +69,16 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   render():ReactNode {
-    const { error } = this.state;
+    const { error, hasError } = this.state;
 
-    if (error !== null) {
+    if (hasError) {
       return this.props.fallback ?? this.renderDefaultFallback(error);
     }
 
     return this.props.children;
   }
 
-  private renderDefaultFallback(error:Error):ReactNode {
+  private renderDefaultFallback(error:unknown):ReactNode {
     // A component can throw any value, so the message is read only when the
     // caught value really carries a non-empty string one.
     const rawMessage:unknown = error instanceof Error ? error.message : '';

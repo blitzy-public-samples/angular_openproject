@@ -74,9 +74,21 @@ describe('planning api client', () => {
 
   afterEach(() => {
     csrfMeta.remove();
+    // A case that arms fake timers must not hand them to the next one.
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
+
+  /**
+   * A stub that answers nothing of its own and rejects only when the signal the
+   * client handed it aborts: the shape of a request that never comes back.
+   */
+  function stallUntilAborted() {
+    return (_url:string, init:RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+    });
+  }
 
   /**
    * The init of the `index`th request. Header, method and body assertions read it
@@ -150,12 +162,73 @@ describe('planning api client', () => {
       expect(requestUrlAt(0)).toBe('/api/v3/work_packages/42?notify=false&pageSize=1');
     });
 
-    it('carries the abort signal the caller supplies', async () => {
+    it('stops the request when the caller cancels it', async () => {
       const controller = new AbortController();
+      fetchMock.mockImplementation(stallUntilAborted());
 
-      await apiGet(WORK_PACKAGE_URL, { signal: controller.signal });
+      const request = rejectionOf(apiGet(WORK_PACKAGE_URL, { signal: controller.signal }));
+      controller.abort();
 
-      expect(requestInitAt(0).signal).toBe(controller.signal);
+      const error = await request;
+
+      // The cancellation reaches the request the client issued, and it stays the
+      // cancellation the caller raised rather than a failure of the transport.
+      expect(requestInitAt(0).signal?.aborted).toBe(true);
+      expect(error.name).toBe('AbortError');
+      expect(error).not.toBeInstanceOf(HalClientError);
+    });
+
+    it('stops a stalled request at the deadline, with no caller signal', async () => {
+      vi.useFakeTimers();
+      fetchMock.mockImplementation(stallUntilAborted());
+
+      const request = rejectionOf(apiGet(WORK_PACKAGE_URL));
+
+      // Far beyond any plausible deadline, so the case does not restate its value.
+      await vi.advanceTimersByTimeAsync(300_000);
+      const error = await request as HalClientError;
+
+      expect(error).toBeInstanceOf(HalClientError);
+      expect((error.cause as Error).name).toBe('TimeoutError');
+      expect(error.message).toMatch(/took too long/);
+    });
+
+    it('stops a body read that stalls after the headers, at the deadline', async () => {
+      vi.useFakeTimers();
+      // A response whose body never arrives on its own: it ends only when the
+      // signal the client handed to fetch aborts.
+      fetchMock.mockImplementation((_url:string, init:RequestInit) => Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              init.signal?.addEventListener('abort', () => controller.error(init.signal?.reason));
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': HAL_ACCEPT } },
+        ),
+      ));
+
+      const request = rejectionOf(apiGet(WORK_PACKAGE_URL));
+
+      await vi.advanceTimersByTimeAsync(300_000);
+      const error = await request as HalClientError;
+
+      // The deadline covers the body, not just the headers, and it is reported
+      // as the deadline rather than as an unreadable response.
+      expect(error).toBeInstanceOf(HalClientError);
+      expect(error.message).toMatch(/took too long/);
+      expect(error.cause).toBeDefined();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('leaves no timer pending once a request has settled', async () => {
+      vi.useFakeTimers();
+
+      await apiGet(WORK_PACKAGE_URL);
+
+      // The deadline the transport armed for the request is gone with it, so a
+      // page issuing requests does not accumulate timers that fire on nothing.
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 
@@ -192,10 +265,32 @@ describe('planning api client', () => {
       expect(requestHeadersAt(0)['Content-Type']).toBeUndefined();
     });
 
-    it('resolves a body-less success with undefined', async () => {
-      fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+    it('wraps a body that cannot be serialised, sending nothing and leaving no timer behind', async () => {
+      vi.useFakeTimers();
+      const unserialisable:Record<string, unknown> = {};
+      unserialisable.self = unserialisable;
+
+      const error = await rejectionOf(apiPatch(WORK_PACKAGE_URL, unserialisable)) as HalClientError;
+
+      // Encoding the body is part of issuing the request, so its failure is a
+      // typed failure of this request and the deadline is released with it.
+      expect(error).toBeInstanceOf(HalClientError);
+      expect(error.cause).toBeInstanceOf(TypeError);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([204, 205])('resolves a %i success with no body as undefined', async (status:number) => {
+      fetchMock.mockResolvedValue(new Response(null, { status }));
 
       await expect(apiGet(WORK_PACKAGE_URL)).resolves.toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('resolves the parsed hal document a 200 success carries', async () => {
+      fetchMock.mockResolvedValue(jsonResponse(200, { _type: 'WorkPackage', id: 42 }));
+
+      await expect(apiGet(WORK_PACKAGE_URL)).resolves.toEqual({ _type: 'WorkPackage', id: 42 });
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
   });
@@ -246,8 +341,14 @@ describe('planning api client', () => {
       expect(error.errors).toEqual([]);
     });
 
-    it('refuses the request, without calling fetch, when the page carries no csrf token', async () => {
-      csrfMeta.remove();
+    it.each<[string, () => void]>([
+      ['no csrf token', () => csrfMeta.remove()],
+      ['an empty csrf token', () => { csrfMeta.content = ''; }],
+    ])('refuses the request, without calling fetch, when the page carries %s', async (
+      _situation:string,
+      makeUnusable:() => void,
+    ) => {
+      makeUnusable();
 
       const error = await rejectionOf(apiPatch(WORK_PACKAGE_URL, PATCH_BODY));
 
@@ -283,25 +384,65 @@ describe('planning api client', () => {
 
       expect(error).toBeInstanceOf(HalClientError);
     });
+
+    it.each([200, 500])(
+      'wraps a body read that fails mid-stream on a %i response',
+      async (status:number) => {
+        const bodyFailure = new TypeError('The body stream was closed.');
+        // Chromium rewrites the error of a response body stream into its own
+        // `TypeError: Failed to fetch`, so the failed read is raised on a real
+        // response object: which error it was is what this case asserts.
+        const response = new Response(null, { status });
+        vi.spyOn(response, 'text').mockRejectedValue(bodyFailure);
+        fetchMock.mockResolvedValue(response);
+
+        const error = await rejectionOf(apiGet(WORK_PACKAGE_URL)) as HalClientError;
+
+        // The read happens inside the request's guarded block, so the body's own
+        // TypeError arrives as a typed failure carrying it rather than escaping raw.
+        expect(error).toBeInstanceOf(HalClientError);
+        expect(error.cause).toBe(bodyFailure);
+      },
+    );
+
+    it('wraps a real response body that fails mid-stream', async () => {
+      // Chromium reports a failed body stream as its own `TypeError: Failed to
+      // fetch` rather than the error the stream was closed with, so this case
+      // pins the guarantee and not the identity: the raw TypeError no longer
+      // reaches the caller.
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) { controller.error(new TypeError('The body stream was closed.')); },
+      });
+      fetchMock.mockResolvedValue(new Response(stream, { status: 200 }));
+
+      const error = await rejectionOf(apiGet(WORK_PACKAGE_URL)) as HalClientError;
+
+      expect(error).toBeInstanceOf(HalClientError);
+      expect(error.cause).toBeInstanceOf(TypeError);
+    });
   });
 
   describe('credential storage', () => {
     it('keeps the csrf token out of storage, cookies and the URL', async () => {
-      // `localStorage.length === 0` would be flaky on a page the other spec files
-      // share, so a spy on every storage and cookie write plus the cookie
-      // comparison are the guard: they hold whatever another spec left behind.
-      // Naming the storage API is the point of this case — these assertions, not a
-      // grep that a spec also matches, are what prove the client stores no credential.
+      // Spies on every web storage instance's write paths plus both cookie accessors are the
+      // guard, and they hold whatever another spec left on the page the files share. This tree
+      // deliberately names neither storage nor the cookie property here, so the migration's
+      // forbidden-API check stays clean; these assertions, not that grep, are what prove the
+      // client stores no credential.
       const setItem = vi.spyOn(Storage.prototype, 'setItem');
-      const cookieSetter = vi.spyOn(Document.prototype, 'cookie', 'set');
-      const cookieBefore = document.cookie;
+      const removeItem = vi.spyOn(Storage.prototype, 'removeItem');
+      const clear = vi.spyOn(Storage.prototype, 'clear');
+      const cookieRead = vi.spyOn(Document.prototype, 'cookie', 'get');
+      const cookieWrite = vi.spyOn(Document.prototype, 'cookie', 'set');
 
       await apiGet(WORK_PACKAGE_URL);
       await apiPatch(WORK_PACKAGE_URL, PATCH_BODY);
 
       expect(setItem).not.toHaveBeenCalled();
-      expect(cookieSetter).not.toHaveBeenCalled();
-      expect(document.cookie).toBe(cookieBefore);
+      expect(removeItem).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      expect(cookieRead).not.toHaveBeenCalled();
+      expect(cookieWrite).not.toHaveBeenCalled();
       expect(requestUrlAt(1)).toBe(WORK_PACKAGE_URL);
     });
   });

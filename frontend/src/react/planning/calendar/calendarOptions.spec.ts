@@ -25,10 +25,10 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
+import type { DayHeaderContentArg } from '@fullcalendar/core';
 import allLocales from '@fullcalendar/core/locales-all';
 import dayGridPlugin from '@fullcalendar/daygrid';
 import interactionPlugin from '@fullcalendar/interaction';
-import timeGridPlugin from '@fullcalendar/timegrid';
 import {
   BACKGROUND_EVENT_SOURCE,
   CALENDAR_HEADER_TOOLBAR,
@@ -90,7 +90,8 @@ describe('calendarOptions', () => {
         center: 'title',
         right: 'dayGridMonth,dayGridWeek',
       });
-      expect(CALENDAR_PLUGINS).toEqual([dayGridPlugin, timeGridPlugin, interactionPlugin]);
+      // Only the plugins the Angular calendar registers: no reachable view renders a time grid.
+      expect(CALENDAR_PLUGINS).toEqual([dayGridPlugin, interactionPlugin]);
       expect(EVENT_TIME_FORMAT).toEqual({ hour: 'numeric', minute: '2-digit', meridiem: 'short' });
     });
 
@@ -266,15 +267,48 @@ describe('calendarOptions', () => {
       };
 
       expect(isDropRejectedOnNonWorkingDay({ start: SATURDAY, ignoreNonWorkingDays: true, isNonWorkingDay })).toBe(false);
+      expect(isDropRejectedOnNonWorkingDay({
+        start: SATURDAY,
+        end: TUESDAY,
+        ignoreNonWorkingDays: true,
+        isNonWorkingDay,
+      })).toBe(false);
       expect(called).toBe(0);
     });
 
-    it('rejects a drop onto a non-working day', () => {
-      expect(isDropRejectedOnNonWorkingDay({ start: SATURDAY, isNonWorkingDay: isWeekend })).toBe(true);
+    // 2024-01-08 is the Monday after the weekend the constants name and 2024-01-12 the Friday
+    // before the next one, so the pair brackets a non-working weekend.
+    it.each<[string, { start:string; end?:string }, boolean]>([
+      ['a drop whose start is a non-working day', { start: SATURDAY }, true],
+      ['a drop whose start is a working day', { start: '2024-01-08' }, false],
+      ['a resize starting on a non-working day', { start: SATURDAY, end: '2024-01-08' }, true],
+      ['a resize ending on a non-working day', { start: '2024-01-08', end: SUNDAY }, true],
+      ['a resize whose ends are both working days', { start: '2024-01-08', end: '2024-01-12' }, false],
+      ['a one-day resize on a non-working day', { start: SATURDAY, end: SATURDAY }, true],
+    ])('decides %s by both of its ends', (_label, ends, expected) => {
+      expect(isDropRejectedOnNonWorkingDay({ ...ends, isNonWorkingDay: isWeekend })).toBe(expected);
     });
 
-    it('allows a drop onto a working day', () => {
-      expect(isDropRejectedOnNonWorkingDay({ start: '2024-01-08', isNonWorkingDay: isWeekend })).toBe(false);
+    it('consults the predicate for the start alone when no end is given', () => {
+      const consulted:string[] = [];
+      const isNonWorkingDay = (date:Date|string) => {
+        consulted.push(utcDayKey(date));
+        return false;
+      };
+
+      expect(isDropRejectedOnNonWorkingDay({ start: '2024-01-08', isNonWorkingDay })).toBe(false);
+      expect(consulted).toEqual(['2024-01-08']);
+    });
+
+    it('consults the predicate for both ends when an end is given', () => {
+      const consulted:string[] = [];
+      const isNonWorkingDay = (date:Date|string) => {
+        consulted.push(utcDayKey(date));
+        return false;
+      };
+
+      expect(isDropRejectedOnNonWorkingDay({ start: '2024-01-08', end: '2024-01-12', isNonWorkingDay })).toBe(false);
+      expect(consulted).toEqual(['2024-01-08', '2024-01-12']);
     });
   });
 
@@ -319,6 +353,7 @@ describe('calendarOptions', () => {
       }));
 
       expect(options.plugins).toBe(CALENDAR_PLUGINS);
+      expect(options.plugins).toEqual([dayGridPlugin, interactionPlugin]);
       expect(options.locales).toBe(allLocales);
       expect(options.locale).toBe('de');
       expect(options.height).toBe('100%');
@@ -339,6 +374,29 @@ describe('calendarOptions', () => {
       expect(options.displayEventEnd).toBe(true);
       expect(options.eventTimeFormat).toBe(EVENT_TIME_FORMAT);
       expect(options.eventSources).toBe(eventSources);
+    });
+
+    it.each<[number, number]>([
+      [0, 0],
+      [6, 6],
+    ])('passes a first day of week of %i through as firstDay %i', (firstDayOfWeek, expected) => {
+      expect(buildCalendarOptions(buildInput({ firstDayOfWeek })).firstDay).toBe(expected);
+    });
+
+    // 7 is Sunday in OpenProject's own start-of-week numbering and lies outside FullCalendar's
+    // 0..6, where the same option would silently shift the week instead of failing.
+    it.each<[string, number]>([
+      ["OpenProject's Sunday, numbered 7", 7],
+      ['one below the range', -1],
+      ['a non-integer', 2.5],
+      ['not a number at all', Number.NaN],
+    ])('rejects a first day of week that is %s', (_label, firstDayOfWeek) => {
+      expect(() => buildCalendarOptions(buildInput({ firstDayOfWeek }))).toThrow(RangeError);
+    });
+
+    it('names the accepted range and both week-start conventions when it rejects a value', () => {
+      expect(() => buildCalendarOptions(buildInput({ firstDayOfWeek: 7 })))
+        .toThrow(/0 \(Sunday\) to 6 \(Saturday\)[\s\S]*1 \(Monday\) to 7 \(Sunday\)/);
     });
 
     it('places every handler on the option object unchanged', () => {
@@ -370,14 +428,24 @@ describe('calendarOptions', () => {
       expect('initialView' in options).toBe(false);
     });
 
-    // Absent by design: both options would read the configured time zone and the configured date
-    // format from `GET /api/v3/configuration`, which is not one of the endpoints these views may
-    // call, so FullCalendar's own defaults apply instead.
-    it('leaves the time zone and the day header content to FullCalendar', () => {
+    // Both options read the configured time zone and the configured date format from
+    // `GET /api/v3/configuration` (through `configurationPath()`), so they reach FullCalendar only when
+    // the caller resolved that configuration and handed the values on.
+    it('omits the time zone and the day header content when the configuration supplies neither', () => {
       const options = buildCalendarOptions(buildInput());
 
       expect('timeZone' in options).toBe(false);
       expect('dayHeaderContent' in options).toBe(false);
+    });
+
+    it('carries the configured time zone and day header renderer unchanged', () => {
+      const dayHeader = (arg:DayHeaderContentArg) => `header:${arg.text}`;
+      const options = buildCalendarOptions(buildInput({ timeZone: 'Europe/Berlin', dayHeaderContent: dayHeader }));
+      const renderer = options.dayHeaderContent as (arg:DayHeaderContentArg) => string;
+
+      expect(options.timeZone).toBe('Europe/Berlin');
+      expect(options.dayHeaderContent).toBe(dayHeader);
+      expect(renderer({ text: 'Mon 01/01' } as DayHeaderContentArg)).toBe('header:Mon 01/01');
     });
 
     it('marks day cells, headers and slots of non-working days', () => {

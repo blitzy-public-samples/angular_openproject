@@ -58,7 +58,6 @@ declare module 'react' {
       'opce-autocompleter':AngularCustomElementProps;
       'opce-range-date-picker':AngularCustomElementProps;
       'opce-basic-single-date-picker':AngularCustomElementProps;
-      'full-calendar':AngularCustomElementProps;
     }
   }
 }

@@ -66,10 +66,11 @@ export function LoadingSkeleton({
   }
 
   return (
-    <div className={className}>
+    <div className={className} aria-busy="true">
       {Array.from({ length: rows }, (_, index) => (
         <div className="mb-3" key={index}>
-          <div className="SkeletonBox" style={STYLE_BY_VARIANT[variant]} />
+          {/* Decorative: the busy root is what assistive technology announces. */}
+          <div className="SkeletonBox" style={STYLE_BY_VARIANT[variant]} aria-hidden="true" />
         </div>
       ))}
     </div>

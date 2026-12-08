@@ -30,6 +30,7 @@ import allLocales from '@fullcalendar/core/locales-all';
 import interactionPlugin from '@fullcalendar/interaction';
 import resourceTimelinePlugin from '@fullcalendar/resource-timeline';
 
+import { NON_WORKING_DAY_CLASS } from '../calendar/calendarOptions';
 import * as plannerOptionsModule from './plannerOptions';
 import {
   DEFAULT_PLANNER_VIEW,
@@ -41,6 +42,7 @@ import {
   toFullCalendarHiddenDays,
   type PlannerOptionsInput,
   type PlannerTranslator,
+  type PlannerViewDefinition,
   type TeamPlannerViewKey,
 } from './plannerOptions';
 
@@ -105,6 +107,27 @@ const EXPECTED_VIEWS:ExpectedView[] = [
 
 const SATURDAY_AND_SUNDAY_OFF = [6, 7];
 
+// 2024-01-15 is a Monday, 2024-01-16 a Tuesday and 2024-01-20 a Saturday.
+const MONDAY = '2024-01-15';
+const TUESDAY = '2024-01-16';
+const SATURDAY = '2024-01-20';
+
+/** The key the assignee column's header label is read through. */
+const ASSIGNEE_LABEL_KEY = 'js.label_assignee';
+
+const CLASS_NAME_HOOKS = [
+  'dayCellClassNames',
+  'dayHeaderClassNames',
+  'slotLaneClassNames',
+  'slotLabelClassNames',
+] as const;
+
+type ClassNameHookName = (typeof CLASS_NAME_HOOKS)[number];
+
+interface ClassNameArg {
+  date?:Date;
+}
+
 function buildInput(overrides:Partial<PlannerOptionsInput> = {}):PlannerOptionsInput {
   return {
     views: createPlannerViewOptions(recordingTranslator().t, toFullCalendarHiddenDays(SATURDAY_AND_SUNDAY_OFF)),
@@ -123,6 +146,31 @@ function viewsOf(options:CalendarOptions):NonNullable<CalendarOptions['views']> 
   }
 
   return views;
+}
+
+/**
+ * One of the four class-name generators, which the library types as a generator or a fixed set of
+ * class names. This spec only builds, so every one of them is the generator here.
+ */
+function classNamesOf(options:CalendarOptions, name:ClassNameHookName):(arg:ClassNameArg) => string[] {
+  const generator = options[name];
+
+  if (typeof generator !== 'function') {
+    throw new Error(`${name} is not a class-name generator`);
+  }
+
+  return generator as unknown as (arg:ClassNameArg) => string[];
+}
+
+/** The wrapper the assignee column's header content carries. */
+function headerOf(columns:PlannerViewDefinition['resourceAreaColumns']):HTMLElement {
+  const [wrapper] = columns[0].headerContent.domNodes;
+
+  if (!(wrapper instanceof HTMLElement)) {
+    throw new Error('the assignee column header is not an element');
+  }
+
+  return wrapper;
 }
 
 describe('plannerOptions', () => {
@@ -204,20 +252,23 @@ describe('plannerOptions', () => {
       expect(keys).toContain(expected.labelKey);
     });
 
-    it('asks for the five label keys in the view order and for no other key', () => {
+    it('asks for the assignee label once, then the five view labels in the view order, and for no other key', () => {
       const t = vi.fn((key:string) => key);
 
       createPlannerViewOptions(t);
 
       expect(t.mock.calls.map(([key]) => key)).toEqual([
+        ASSIGNEE_LABEL_KEY,
         'js.team_planner.work_week',
         'js.team_planner.one_week',
         'js.team_planner.two_weeks',
         'js.team_planner.four_weeks',
         'js.team_planner.eight_weeks',
       ]);
+      // No key outside the documented set is read: the assignee column header is a `js.` key of
+      // its own, and every other key is one of the five `js.team_planner.*` view labels.
       t.mock.calls.forEach(([key]) => {
-        expect(key.startsWith('js.team_planner.')).toBe(true);
+        expect(key === ASSIGNEE_LABEL_KEY || key.startsWith('js.team_planner.')).toBe(true);
       });
     });
 
@@ -244,6 +295,47 @@ describe('plannerOptions', () => {
       PLANNER_VIEW_KEYS.forEach((key) => {
         expect(views[key]).not.toHaveProperty('hiddenDays');
       });
+    });
+
+    it.each(PLANNER_VIEW_KEYS)('gives %s the one assignee column of the Angular planner', (key) => {
+      const { t } = recordingTranslator();
+      const columns = createPlannerViewOptions(t)[key].resourceAreaColumns;
+
+      expect(columns).toHaveLength(1);
+      expect(columns[0].field).toBe('title');
+
+      const header = headerOf(columns);
+      expect(header.classList.contains('spot-link')).toBe(true);
+      expect(header.classList.contains('spot-link_inactive')).toBe(true);
+
+      const icon = header.querySelector('svg');
+      expect(icon).toBeInstanceOf(SVGElement);
+      expect(icon?.getAttribute('viewBox')).toBe('0 0 16 16');
+      expect(icon?.getAttribute('style')).toContain('height: 16px');
+      expect(icon?.getAttribute('style')).toContain('width: 16px');
+      expect(icon?.getAttribute('aria-hidden')).toBe('true');
+      expect(icon?.classList.contains('op-team-planner--add-existing-icon')).toBe(true);
+      expect(icon?.querySelector('path')?.getAttribute('d')).toBeTruthy();
+
+      const label = header.querySelector('.hidden-for-mobile');
+      expect(label?.textContent).toBe(`translated:${ASSIGNEE_LABEL_KEY}`);
+    });
+
+    it('builds one column spec per call and shares it with the five views', () => {
+      const views = createPlannerViewOptions(recordingTranslator().t);
+      const shared = views.resourceTimelineWorkWeek.resourceAreaColumns;
+
+      PLANNER_VIEW_KEYS.forEach((key) => {
+        expect(views[key].resourceAreaColumns).toBe(shared);
+      });
+    });
+
+    it('puts the assignee label in as text, so a hostile translation creates no element', () => {
+      const views = createPlannerViewOptions(() => '<b>bold</b>');
+      const label = headerOf(views.resourceTimelineWeek.resourceAreaColumns).querySelector('.hidden-for-mobile');
+
+      expect(label?.textContent).toBe('<b>bold</b>');
+      expect(label?.querySelector('b')).toBeNull();
     });
 
     it('translates through the application translator when none is supplied', () => {
@@ -315,6 +407,49 @@ describe('plannerOptions', () => {
       expect(createPlannerCalendarOptions(buildInput()).initialView).toBe(DEFAULT_PLANNER_VIEW);
     });
 
+    it('starts on the cdate the planner mounted with', () => {
+      const options = createPlannerCalendarOptions(buildInput({ initialDate: MONDAY }));
+
+      expect(options.initialDate).toBe(MONDAY);
+    });
+
+    it('leaves the calendar on today when the URL carried no cdate', () => {
+      const absent = createPlannerCalendarOptions(buildInput());
+      const empty = createPlannerCalendarOptions(buildInput({ initialDate: '' }));
+
+      expect('initialDate' in absent).toBe(false);
+      expect('initialDate' in empty).toBe(false);
+    });
+
+    it('places the datesSet write-back on the option object by reference', () => {
+      const datesSet = vi.fn();
+      const options = createPlannerCalendarOptions(buildInput({ datesSet }));
+
+      expect(options.datesSet).toBe(datesSet);
+      expect(datesSet).not.toHaveBeenCalled();
+    });
+
+    it('places no write-back when the planner supplies none', () => {
+      expect('datesSet' in createPlannerCalendarOptions(buildInput())).toBe(false);
+    });
+
+    it.each(CLASS_NAME_HOOKS)('marks the non-working days and only them through %s', (name) => {
+      const options = createPlannerCalendarOptions(buildInput({ nonWorkingDayDates: [{ date: TUESDAY }] }));
+      const classNames = classNamesOf(options, name);
+
+      expect(classNames({ date: new Date(`${SATURDAY}T00:00:00Z`) })).toEqual([NON_WORKING_DAY_CLASS]);
+      expect(classNames({ date: new Date(`${TUESDAY}T00:00:00Z`) })).toEqual([NON_WORKING_DAY_CLASS]);
+      expect(classNames({ date: new Date(`${MONDAY}T00:00:00Z`) })).toEqual([]);
+      expect(classNames({})).toEqual([]);
+    });
+
+    it('marks nothing beyond the weekdays when no non-working day is known yet', () => {
+      const classNames = classNamesOf(createPlannerCalendarOptions(buildInput()), 'dayCellClassNames');
+
+      expect(classNames({ date: new Date(`${TUESDAY}T00:00:00Z`) })).toEqual([]);
+      expect(classNames({ date: new Date(`${SATURDAY}T00:00:00Z`) })).toEqual([NON_WORKING_DAY_CLASS]);
+    });
+
     it('narrows the resource area on a small screen', () => {
       expect(createPlannerCalendarOptions(buildInput({ isMobile: true })).resourceAreaWidth).toBe('60px');
     });
@@ -330,6 +465,25 @@ describe('plannerOptions', () => {
           duration: expected.duration,
           slotLabelFormat: expected.slotLabelFormat,
         });
+      });
+    });
+
+    it('hands every view the assignee column', () => {
+      const views = viewsOf(createPlannerCalendarOptions(buildInput()));
+
+      PLANNER_VIEW_KEYS.forEach((key) => {
+        expect(views[key]).toMatchObject({ resourceAreaColumns: [{ field: 'title' }] });
+      });
+    });
+
+    // `key` is this module's own label for a definition and no FullCalendar view option; letting it
+    // through makes the library warn "Unknown option 'key'" on render.
+    it('hands FullCalendar view options without this module label', () => {
+      const views = viewsOf(createPlannerCalendarOptions(buildInput()));
+
+      PLANNER_VIEW_KEYS.forEach((key) => {
+        expect(views[key]).not.toHaveProperty('key');
+        expect(views[key]).toMatchObject({ type: 'resourceTimeline' });
       });
     });
 
@@ -358,12 +512,21 @@ describe('plannerOptions', () => {
       expect(views.resourceTimelineWorkWeek).not.toHaveProperty('hiddenDays');
     });
 
-    it('sets no option the configuration endpoint would supply', () => {
+    it('omits the time zone and the week start when the configuration supplies neither', () => {
       const options = createPlannerCalendarOptions(buildInput());
 
       expect(options).not.toHaveProperty('timeZone');
       expect(options).not.toHaveProperty('firstDay');
       expect(options).not.toHaveProperty('dayHeaderContent');
+    });
+
+    // `0` is Sunday: a week start the configuration can set, and the value a truthiness check would
+    // drop from the option object.
+    it('carries the configured time zone and week start', () => {
+      const options = createPlannerCalendarOptions(buildInput({ timeZone: 'Europe/Berlin', firstDay: 0 }));
+
+      expect(options.timeZone).toBe('Europe/Berlin');
+      expect(options.firstDay).toBe(0);
     });
   });
 
@@ -374,32 +537,48 @@ describe('plannerOptions', () => {
     });
 
     it('reaches no network, storage or cookie while it builds the planner options', () => {
+      // Spies on the prototype write paths cover every web storage instance without either being
+      // named in this tree, and both cookie accessors cover the cookie jar the same way.
       const setItem = vi.spyOn(Storage.prototype, 'setItem');
+      const removeItem = vi.spyOn(Storage.prototype, 'removeItem');
+      const clear = vi.spyOn(Storage.prototype, 'clear');
+      const cookieRead = vi.spyOn(Document.prototype, 'cookie', 'get');
+      const cookieWrite = vi.spyOn(Document.prototype, 'cookie', 'set');
       // A spy rather than a stub: the real fetch stays installed, so this only observes it.
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
-      const cookieBefore = document.cookie;
       const bodyChildrenBefore = document.body.childElementCount;
       const t = vi.fn((key:string) => key);
+      const datesSet = vi.fn();
 
       const views = createPlannerViewOptions(t, toFullCalendarHiddenDays(SATURDAY_AND_SUNDAY_OFF));
       const options = createPlannerCalendarOptions({
         views,
         initialView: 'resourceTimelineWeek',
+        initialDate: MONDAY,
+        datesSet,
         locale: 'en',
         locales: [],
         nonWorkingDays: SATURDAY_AND_SUNDAY_OFF,
+        nonWorkingDayDates: [{ date: TUESDAY }],
       });
       plannerViewLabel(t, 'resourceTimelineTwoWeeks');
 
       // Without these the assertions below would also hold for functions that did nothing at all.
       expect(Object.keys(views)).toHaveLength(PLANNER_VIEW_KEYS.length);
       expect(options.schedulerLicenseKey).toBe(PLANNER_LICENSE_KEY);
-      expect(t).toHaveBeenCalledTimes(PLANNER_VIEW_KEYS.length + 1);
+      expect(options.initialDate).toBe(MONDAY);
+      // The five view labels and the assignee label, then the one the menu asks for.
+      expect(t).toHaveBeenCalledTimes(PLANNER_VIEW_KEYS.length + 2);
 
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(setItem).not.toHaveBeenCalled();
-      expect(document.cookie).toBe(cookieBefore);
+      expect(removeItem).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      expect(cookieRead).not.toHaveBeenCalled();
+      expect(cookieWrite).not.toHaveBeenCalled();
       expect(document.body.childElementCount).toBe(bodyChildrenBefore);
+      // The one column header it builds is handed to FullCalendar unmounted, never attached here.
+      expect(headerOf(views.resourceTimelineWorkWeek.resourceAreaColumns).isConnected).toBe(false);
     });
 
     it('exposes exactly the documented runtime surface', () => {

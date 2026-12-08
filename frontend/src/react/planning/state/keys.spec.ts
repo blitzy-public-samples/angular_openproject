@@ -88,6 +88,7 @@ const resourceKeys:NamedKey[] = [
   { name: 'weekDays', key: queryKeys.weekDays() },
   { name: 'nonWorkingDays', key: queryKeys.nonWorkingDays() },
   { name: 'principals', key: queryKeys.principals('ann') },
+  { name: 'users', key: queryKeys.users('ann') },
   { name: 'statuses', key: queryKeys.statuses() },
   { name: 'meetings', key: queryKeys.meetings({ from: '2026-01-01', to: '2026-01-08' }) },
 ];
@@ -113,6 +114,7 @@ const repeatedKeys:RepeatedKey[] = [
   { name: 'weekDays', build: () => queryKeys.weekDays() },
   { name: 'nonWorkingDays', build: () => queryKeys.nonWorkingDays() },
   { name: 'principals', build: () => queryKeys.principals('ann') },
+  { name: 'users', build: () => queryKeys.users('ann') },
   { name: 'statuses', build: () => queryKeys.statuses() },
   { name: 'meetings', build: () => queryKeys.meetings({ from: '2026-01-01', to: '2026-01-08' }) },
 ];
@@ -279,8 +281,13 @@ describe('queryKeys', () => {
     it('keys principals by their search term', () => {
       expect(queryKeys.principals('ann')).not.toEqual(queryKeys.principals('bob'));
       expect(queryKeys.principals('ann')).not.toEqual(queryKeys.principals('ann '));
-      expect(queryKeys.principals('')).toEqual(queryKeys.principals(''));
       expect(queryKeys.principals('')).not.toEqual(queryKeys.principals('a'));
+    });
+
+    it('keys users by their search term', () => {
+      expect(queryKeys.users('ann')).not.toEqual(queryKeys.users('bob'));
+      expect(queryKeys.users('')).not.toEqual(queryKeys.users('a'));
+      expect(queryKeys.users('ann')).not.toEqual(queryKeys.principals('ann'));
     });
 
     it('keys the default query by both URL parameters', () => {

@@ -254,8 +254,13 @@ describe('Team planner loading skeleton data', () => {
 
     it('reaches no network, storage or cookie while producing the placeholder', () => {
       const fetchSpy = vi.fn();
+      // Spies on the prototype write paths cover every web storage instance without either being
+      // named in this tree, and both cookie accessors cover the cookie jar the same way.
       const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-      const cookies = document.cookie;
+      const removeItemSpy = vi.spyOn(Storage.prototype, 'removeItem');
+      const clearSpy = vi.spyOn(Storage.prototype, 'clear');
+      const cookieReadSpy = vi.spyOn(Document.prototype, 'cookie', 'get');
+      const cookieWriteSpy = vi.spyOn(Document.prototype, 'cookie', 'set');
 
       vi.stubGlobal('fetch', fetchSpy);
 
@@ -265,7 +270,10 @@ describe('Team planner loading skeleton data', () => {
       expect(skeletonResources.every((resource) => isSkeletonResourceId(resource.id))).toBe(true);
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(setItemSpy).not.toHaveBeenCalled();
-      expect(document.cookie).toBe(cookies);
+      expect(removeItemSpy).not.toHaveBeenCalled();
+      expect(clearSpy).not.toHaveBeenCalled();
+      expect(cookieReadSpy).not.toHaveBeenCalled();
+      expect(cookieWriteSpy).not.toHaveBeenCalled();
     });
 
     it('exposes exactly the documented runtime surface', () => {

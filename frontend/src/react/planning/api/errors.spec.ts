@@ -116,6 +116,25 @@ describe('errors', () => {
       expect(error.message).toBe('Request failed with status 400');
     });
 
+    it('reports a malformed nested error list as no field messages', () => {
+      const error = halApiErrorFromResponse(422, {
+        _type: 'Error',
+        _embedded: { errors: [[{ message: 'nested' }]] },
+      });
+
+      expect(error.status).toBe(422);
+      expect(error.errors).toEqual([]);
+      expect(error.message).toBe('Validation failed (422)');
+    });
+
+    it('does not read an array body as an error document', () => {
+      const error = halApiErrorFromResponse(422, [{ message: 'not a document' }]);
+
+      expect(error).toBeInstanceOf(HalApiError);
+      expect(error.errors).toEqual([]);
+      expect(error.message).toBe('Validation failed (422)');
+    });
+
     it('exposes every field message of a multiple-error response, in order', () => {
       const error = halApiErrorFromResponse(422, multipleErrorsBody);
 

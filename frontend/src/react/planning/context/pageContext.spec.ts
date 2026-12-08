@@ -293,12 +293,12 @@ describe('page context', () => {
   it('carries identity without writing storage or cookies', () => {
     renderProjectPage();
 
-    const cookieBefore = document.cookie;
-    // `setItem` on the prototype is the one write path every web storage instance shares, so spying
-    // there covers both of them without either being named in this tree.
+    // Spies on the prototype write paths cover every web storage instance without either being
+    // named in this tree, and both cookie accessors cover the cookie jar the same way.
     const setItem = vi.spyOn(Storage.prototype, 'setItem');
     const removeItem = vi.spyOn(Storage.prototype, 'removeItem');
     const clear = vi.spyOn(Storage.prototype, 'clear');
+    const cookieRead = vi.spyOn(Document.prototype, 'cookie', 'get');
     const cookieWrite = vi.spyOn(Document.prototype, 'cookie', 'set');
 
     const seen:PageContext[] = [];
@@ -313,8 +313,8 @@ describe('page context', () => {
     expect(setItem).not.toHaveBeenCalled();
     expect(removeItem).not.toHaveBeenCalled();
     expect(clear).not.toHaveBeenCalled();
+    expect(cookieRead).not.toHaveBeenCalled();
     expect(cookieWrite).not.toHaveBeenCalled();
-    expect(document.cookie).toBe(cookieBefore);
 
     unmount();
   });

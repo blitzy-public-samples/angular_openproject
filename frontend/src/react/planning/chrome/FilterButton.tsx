@@ -57,13 +57,21 @@ export function FilterButton({ count, active, onClick, disabled }:FilterButtonPr
   // 0 keeps that out of the badge instead of rendering `NaN` or `undefined` as text.
   const badgeCount = Number.isFinite(count) ? count : 0;
 
+  // The Angular filter button this one replaces prefixes its label with the
+  // activation or deactivation verb, so the accessible name tells the user whether
+  // pressing the button opens or closes the filter container. The bare label drops
+  // that half of the announcement, so the prefix stays part of the name.
+  const ariaLabel = active
+    ? `${t('js.label_deactivate')} ${t('js.button_filter')}`
+    : `${t('js.label_activate')} ${t('js.button_filter')}`;
+
   return (
     <button
       type="button"
       id="work-packages-filter-toggle-button"
       className={active ? ACTIVE_BUTTON_CLASSES : BUTTON_CLASSES}
       title={t('js.work_packages.filters.title')}
-      aria-label={t('js.button_filter')}
+      aria-label={ariaLabel}
       aria-expanded={active}
       disabled={disabled}
       onClick={onClick}

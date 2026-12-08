@@ -103,6 +103,9 @@ const notResources:{ shape:string; resource:unknown }[] = [
   { shape: 'an empty embedded map', resource: { _embedded: {} } },
   { shape: 'a string', resource: { _embedded: { schema: 'nope' } } },
   { shape: 'a number', resource: { _embedded: { schema: 9 } } },
+  // An array carries no fields to read by name, so it is not a resource however
+  // many entries it holds.
+  { shape: 'an array', resource: { _embedded: { schema: [] } } },
 ];
 
 /** The Error a throwing call raised, so a spec can assert on its class and message. */

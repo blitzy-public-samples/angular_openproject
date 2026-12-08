@@ -37,6 +37,11 @@ import type { ErrorBoundaryProps } from './ErrorBoundary';
 import type { MockInstance } from 'vitest';
 import type { ReactNode } from 'react';
 
+// `.ts`, not the `.spec.tsx` the migration plan's §0.9.2 test 10 names: `tsconfig.spec.json`
+// includes `src/**/*.spec.ts` only, so a `.tsx` spec would fall outside the program the §0.9.5
+// `typecheck:spec` gate covers. This spec builds elements with `createElement` rather than JSX,
+// so the `.ts` form keeps it inside that program at no cost.
+
 /**
  * The fixed first argument `ErrorBoundary#componentDidCatch` passes to
  * `console.error`. React 19 reports a caught render error by itself as well, so
@@ -197,5 +202,36 @@ describe('ErrorBoundary', () => {
     expect(healthy.getByText(CHILD_TEXT)).toBeInTheDocument();
     expect(healthy.container.querySelector('.op-planning-error')).toBeNull();
     expect(boundaryLogCalls()).toHaveLength(1);
+  });
+
+  /**
+   * A component can throw any value, `null` included, and the boundary must
+   * contain every one of them. The object case carries a `message` property
+   * without being an `Error`, so a fallback reading `error.message` blindly
+   * would render that text where nothing is expected.
+   */
+  it.each<[string, unknown]>([
+    ['a thrown string', 'boom'],
+    ['a thrown null', null],
+    ['a thrown undefined', undefined],
+    ['a thrown number', 42],
+    ['a thrown plain object with a message property', { message: 'not an error' }],
+  ])('contains %s and renders the empty default fallback', (_thrownKind, thrownValue) => {
+    const ThrowingView = ():ReactNode => {
+      throw thrownValue;
+    };
+
+    const { container, queryByText } = mountBoundary(createElement(ThrowingView));
+
+    const fallback = container.querySelector('[role="alert"]');
+
+    expect(fallback).toHaveClass('op-planning-error');
+    expect(fallback?.textContent).toBe('');
+    expect(queryByText(CHILD_TEXT)).toBeNull();
+
+    const boundaryLogs = boundaryLogCalls();
+
+    expect(boundaryLogs).toHaveLength(1);
+    expect(boundaryLogs[0][1]).toBe(thrownValue);
   });
 });

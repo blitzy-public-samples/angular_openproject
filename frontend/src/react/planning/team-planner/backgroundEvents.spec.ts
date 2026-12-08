@@ -273,8 +273,13 @@ describe('planner background events side effects', () => {
 
   it('neither reaches the network, writes storage nor touches the document', () => {
     const fetchSpy = vi.fn();
+    // Spies on the prototype write paths cover every web storage instance without either being
+    // named in this tree, and both cookie accessors cover the cookie jar the same way.
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-    const cookieBefore = document.cookie;
+    const removeItemSpy = vi.spyOn(Storage.prototype, 'removeItem');
+    const clearSpy = vi.spyOn(Storage.prototype, 'clear');
+    const cookieReadSpy = vi.spyOn(Document.prototype, 'cookie', 'get');
+    const cookieWriteSpy = vi.spyOn(Document.prototype, 'cookie', 'set');
     const childElementCountBefore = document.body.childElementCount;
     const { calendar, events } = seededCalendar(march2024(1), march2024(5), [
       { id: PLANNER_BACKGROUND_SOURCE_ID },
@@ -292,7 +297,10 @@ describe('planner background events side effects', () => {
 
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(setItemSpy).not.toHaveBeenCalled();
-    expect(document.cookie).toBe(cookieBefore);
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(cookieReadSpy).not.toHaveBeenCalled();
+    expect(cookieWriteSpy).not.toHaveBeenCalled();
     expect(document.body.childElementCount).toBe(childElementCountBefore);
   });
 });

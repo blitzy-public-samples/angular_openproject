@@ -140,7 +140,13 @@ export function defaultQueryPath(params?:QueryParams, projectId?:string|number|n
   return buildPath(base, params);
 }
 
-/** `GET /api/v3/queries/form` — the form the save-query actions are built from. */
+/**
+ * `POST /api/v3/queries/form` — the form the save-query actions are built from.
+ *
+ * The route answers `post` only, so the save-query action posts its form payload
+ * here; this builder stays a pure path function and leaves the method and the
+ * body to the caller.
+ */
 export function queryFormPath():string {
   return `${API_V3_BASE}/queries/form`;
 }
@@ -197,7 +203,15 @@ export function workPackagesPath(params?:QueryParams, projectId?:string|number|n
   return buildPath(base, params);
 }
 
-/** `GET /api/v3/work_packages/:id/form` — read before every date change. */
+/**
+ * `POST /api/v3/work_packages/:id/form` — the validation call every date change
+ * makes before its `PATCH`.
+ *
+ * The route answers `post` only, and the work package form payload is the body it
+ * reads. Every drag, resize and drop posts the change here and patches only once
+ * this call has accepted it, so a `get` would break the write path; this builder
+ * stays a pure path function and leaves the method and the body to the caller.
+ */
 export function workPackageFormPath(workPackageId:string|number):string {
   return `${workPackagePath(workPackageId)}/form`;
 }
@@ -215,6 +229,19 @@ export function workPackagePath(workPackageId:string|number):string {
  */
 export function workPackageSchemaPath(schemaId:string|number):string {
   return `${API_V3_BASE}/work_packages/schemas/${encodeURIComponent(String(schemaId))}`;
+}
+
+/**
+ * `GET /api/v3/configuration` — the application configuration the calendar and planner read.
+ *
+ * The Angular chrome reaches the same resource through `ApiV3Service#configuration`, and the React
+ * views take three values from it: the configured date format the calendar renders its day headers
+ * with, the user's time zone, and the week start (`startOfWeek`). The option builders receive those
+ * values through their inputs, so this builder is the address they are read from and the only place
+ * that address is spelled.
+ */
+export function configurationPath():string {
+  return `${API_V3_BASE}/configuration`;
 }
 
 /** `GET /api/v3/days/week` — the working week the views shade by. */
@@ -278,29 +305,60 @@ export function meetingsPath(options:MeetingsPathOptions):string {
 }
 
 /**
- * The address of a query's iCal sharing action, with the token name applied.
- *
- * The relation is a HAL action taken from the query document, so it is expanded
- * and then validated rather than rebuilt. The API publishes this href without
- * placeholders today, which leaves it unchanged; a templated href expands
- * through the same call.
+ * A request to a query's iCal sharing action: the address it travels to, the
+ * method it uses and the token name it carries.
  */
-export function icalUrlPath(link:HalLink|string|null|undefined, params:{ token_name:string }):string {
+export interface IcalUrlRequest {
+  path:string;
+  method:'post';
+  body:{ token_name:string };
+}
+
+/**
+ * The request that creates a query's iCal sharing token.
+ *
+ * The API publishes this action as an untemplated `post` link and requires the
+ * token name in the request body, so `token_name` travels in `body` and never in
+ * the URL: the Angular implementation this module replaces sends the same body
+ * through the link's `$fetch`. A templated href is expanded only when one
+ * actually arrives, which is when the link declares `templated: true` or its href
+ * holds a `{…}` expression, and expansion happens only after every variable the
+ * template names has been supplied — `url-template` drops an unsupplied variable
+ * without raising, which would send the request to a different address than the
+ * one the API published.
+ *
+ * The href is validated as the API's own address rather than rebuilt, so it must
+ * stay on this page's origin. Every message names the relation and carries no
+ * token name or other parameter value.
+ *
+ * Throws `HalLinkError` when the link has no href, when a templated href is
+ * malformed or names a variable `params` does not supply, or when the href
+ * leaves this origin.
+ */
+export function icalUrlRequest(
+  link:HalLink|string|null|undefined,
+  params:{ token_name:string },
+):IcalUrlRequest {
   const href = typeof link === 'string' ? link : link?.href;
 
   if (typeof href !== 'string' || href.trim() === '') {
     throw new HalLinkError('HAL link "icalUrl" has no href');
   }
 
-  let expanded:string;
+  const templated = (typeof link === 'string' ? false : link?.templated === true)
+    || href.includes('{')
+    || href.includes('}');
 
-  try {
-    expanded = parseTemplate(href).expand(params);
-  } catch (error) {
-    throw new HalLinkError('HAL link "icalUrl" could not be expanded', { cause: error });
+  let path:string;
+
+  if (templated) {
+    requireTemplateParameters(href, params);
+    path = sameOriginHref(parseTemplate(href).expand(params), 'icalUrl');
+  } else {
+    path = sameOriginHref(href, 'icalUrl');
   }
 
-  return sameOriginHref(expanded, 'icalUrl');
+  return { path, method: 'post', body: { token_name: params.token_name } };
 }
 
 /**
@@ -361,4 +419,117 @@ function appendPairs(pairs:string[], key:string, value:PresentParamValue):void {
  */
 function isPresent<T>(value:T|null|undefined):value is T {
   return value !== null && value !== undefined;
+}
+
+/** The operators RFC 6570 lets open a `{…}` expression. */
+const TEMPLATE_OPERATORS = '+#./;?&=,!@|';
+
+/** The message every refusal of an unreadable iCal template carries. */
+const TEMPLATE_REFUSED = 'HAL link "icalUrl" is not a usable URL template';
+
+/**
+ * Refuse a template that names a variable the caller did not supply.
+ *
+ * `url-template` answers a variable it was not given by leaving it out of the
+ * result — `{?token_name}` with no `token_name` expands as if the expression were
+ * not there — so a missing value would turn into a request to an address the API
+ * never published, with nothing raised anywhere. Checking the names first is what
+ * turns that silence into a refusal.
+ *
+ * The message names the relation and the variable, never a value the caller
+ * passed.
+ */
+function requireTemplateParameters(href:string, params:Record<string, unknown>):void {
+  templateVariables(href).forEach((name) => {
+    if (!isPresent(params[name])) {
+      throw new HalLinkError(`HAL link "icalUrl" needs a value for "${name}"`);
+    }
+  });
+}
+
+/**
+ * The variable names a template's expressions name, in the order they appear.
+ *
+ * Read by hand because `url-template` offers no way to ask a template what it
+ * needs, and without that list a missing value cannot be told apart from an href
+ * that never carried a placeholder. An unbalanced brace, a brace inside an
+ * expression or an expression naming no variable is refused here rather than
+ * handed to the parser, which would expand around it.
+ */
+function templateVariables(href:string):string[] {
+  const names:string[] = [];
+  let index = 0;
+
+  while (index < href.length) {
+    const char = href.charAt(index);
+
+    if (char === '}') {
+      throw new HalLinkError(TEMPLATE_REFUSED);
+    }
+
+    if (char !== '{') {
+      index += 1;
+      continue;
+    }
+
+    const closing = href.indexOf('}', index + 1);
+
+    if (closing === -1) {
+      throw new HalLinkError(TEMPLATE_REFUSED);
+    }
+
+    const expression = href.slice(index + 1, closing);
+
+    if (expression.includes('{')) {
+      throw new HalLinkError(TEMPLATE_REFUSED);
+    }
+
+    names.push(...expressionVariables(expression));
+    index = closing + 1;
+  }
+
+  return names;
+}
+
+/**
+ * The variable names of one `{…}` expression, with its operator stripped.
+ *
+ * An expression with no variable at all is refused: `{}` and a bare `{+}` name
+ * nothing to expand, and leaving them in the href would send the request with the
+ * braces still in it.
+ */
+function expressionVariables(expression:string):string[] {
+  const body = stripOperator(expression);
+
+  if (body === '') {
+    throw new HalLinkError(TEMPLATE_REFUSED);
+  }
+
+  const names = body.split(',').map(variableName);
+
+  if (names.some((name) => name === '')) {
+    throw new HalLinkError(TEMPLATE_REFUSED);
+  }
+
+  return names;
+}
+
+/**
+ * An expression without the operator that may open it.
+ *
+ * An empty expression has none, and stays empty so that the caller refuses it.
+ */
+function stripOperator(expression:string):string {
+  if (expression === '') {
+    return '';
+  }
+
+  return TEMPLATE_OPERATORS.includes(expression.charAt(0)) ? expression.slice(1) : expression;
+}
+
+/** One varspec's name, without its `:length` prefix or `*` explode modifier. */
+function variableName(varspec:string):string {
+  const [name] = varspec.split(/[:*]/, 1);
+
+  return name.trim();
 }

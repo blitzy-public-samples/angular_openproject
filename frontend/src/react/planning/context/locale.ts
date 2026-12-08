@@ -107,12 +107,11 @@ function i18nLocale():string|undefined {
  * `data-firstDayOfWeek`, which the HTML parser lowercases to `data-firstdayofweek`, while the
  * dashed `data-first-day-of-week` is the documented form a fixture may carry.
  *
- * No date format is exposed here, by design. The Angular calendar formats day headers through
- * `ConfigurationService.dateFormat()`, backed by `GET /api/v3/configuration` — an endpoint
- * outside the closed list this migration may call, and adding a meta tag of our own is likewise
- * forbidden. The React calendar therefore renders FullCalendar's default day header, exactly
- * what the Angular view renders when `dateFormatPresent()` is false; reproducing a configured
- * date format is a change to that endpoint list, not a fetch to add here.
+ * No date format is exposed here, by design: it is not part of the initializer meta Rails emits,
+ * and adding a meta tag of our own is likewise forbidden. The configured format is published by
+ * `GET /api/v3/configuration` (see `configurationPath()` in the api module), which the calendar
+ * view reads and hands to `buildCalendarOptions` as its day-header renderer; a page that configures
+ * no date format therefore keeps FullCalendar's own header text.
  */
 export function readLocale():LocaleInfo {
   const meta = initializerMeta();

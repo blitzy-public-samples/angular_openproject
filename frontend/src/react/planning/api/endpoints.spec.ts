@@ -34,11 +34,12 @@ import type { HalLink } from './hal';
  * The endpoint module is the only producer of URLs in the React planning tree,
  * so this spec is the executable record of the closed set it covers: an exported
  * builder cannot be added, renamed or re-encoded without a failure here. The
- * fourteen endpoints the Angular views call are exactly the fourteen rows the
+ * fifteen endpoints the Angular views call are exactly the fifteen rows the
  * module answers — the saved query and the default query, the two query paths
  * that carry a HAL action (the save form and the iCal action), the work package
  * collection, form, resource and schema, the working week and non-working days,
- * the principal and user autocompletes, the status list and the meetings.
+ * the principal and user autocompletes, the status list, the application
+ * configuration and the meetings.
  *
  * Nothing here issues a request: every case is a pure string function or a call
  * that is expected to be refused.
@@ -56,26 +57,39 @@ const QUERY_PROPS = '{"f":[]}';
 /** A placeholder token name: no real sharing token reaches a fixture. */
 const TOKEN_NAME = 'demo-token-name';
 
-/** The action link the API publishes for a query's iCal sharing. */
-const ICAL_TEMPLATE = '/projects/demo/queries/1/ical{?token_name}';
+/** The query the iCal fixtures address. */
+const ICAL_QUERY_ID = 5;
 
-/** The same link as an API that publishes it without a placeholder. */
-const ICAL_PLAIN = '/projects/demo/queries/1/ical';
+/**
+ * The iCal sharing action exactly as the API publishes it: one fixed address for
+ * the query, with the token name carried in the request body rather than in the
+ * URL. `lib/api/v3/queries/query_representer.rb` renders this href with `post`
+ * and no `templated` flag, and `lib/api/v3/queries/ical_url/query_ical_url_api.rb`
+ * requires `token_name` in that body.
+ */
+const ICAL_HREF = `/api/v3/queries/${ICAL_QUERY_ID}/ical_url`;
+
+/**
+ * The same address as a template. The API publishes the untemplated form above
+ * today; this one exists only so that the expansion branch stays covered.
+ */
+const ICAL_TEMPLATE = `${ICAL_HREF}{?token_name}`;
 
 /** One produced path, what it addresses, and the exact string a request travels to. */
 type PathCase = [label:string, actual:string, expected:string];
 
 /**
- * Everything the module exports at runtime, and nothing else: the thirteen API
+ * Everything the module exports at runtime, and nothing else: the fourteen API
  * builders and the base they are rooted at, the filter and query-string
  * encoders, and the two functions that hand a HAL href back or expand it.
  */
 const EXPORTED_NAMES:string[] = [
   'API_V3_BASE',
   'buildQueryString',
+  'configurationPath',
   'defaultQueryPath',
   'encodeFilters',
-  'icalUrlPath',
+  'icalUrlRequest',
   'meetingsPath',
   'nonWorkingDaysPath',
   'principalsPath',
@@ -120,7 +134,9 @@ function errorFrom(call:() => unknown):Error {
 /**
  * Every API address these views travel to, built once so that the exact-string
  * cases, the base-path assertion and the origin assertion all read the same list
- * and a builder cannot be checked by one of them and skipped by another.
+ * and a builder cannot be checked by one of them and skipped by another. The iCal
+ * action appears in both the shapes a request can travel through: the href the
+ * API publishes and the same href with its template expanded.
  */
 const API_PATH_CASES:PathCase[] = [
   [
@@ -147,6 +163,16 @@ const API_PATH_CASES:PathCase[] = [
     'the query form the save actions are built from',
     endpoints.queryFormPath(),
     '/api/v3/queries/form',
+  ],
+  [
+    'the iCal sharing action as the API publishes it',
+    endpoints.icalUrlRequest(ICAL_HREF, { token_name: TOKEN_NAME }).path,
+    ICAL_HREF,
+  ],
+  [
+    'the iCal sharing action with its template expanded',
+    endpoints.icalUrlRequest(ICAL_TEMPLATE, { token_name: TOKEN_NAME }).path,
+    `${ICAL_HREF}?token_name=${TOKEN_NAME}`,
   ],
   [
     'the work package collection',
@@ -192,6 +218,11 @@ const API_PATH_CASES:PathCase[] = [
     'the status list',
     endpoints.statusesPath(),
     '/api/v3/statuses',
+  ],
+  [
+    'the application configuration',
+    endpoints.configurationPath(),
+    '/api/v3/configuration',
   ],
 ];
 
@@ -332,6 +363,10 @@ describe('the planning api endpoints', () => {
       expect(() => endpoints.sameOriginHref('javascript:alert(1)', 'self')).toThrow(HalLinkError);
     });
 
+    it('refuses a data: href', () => {
+      expect(() => endpoints.sameOriginHref('data:text/html,<script>alert(1)</script>', 'self')).toThrow(HalLinkError);
+    });
+
     it('refuses an href the API left empty', () => {
       const error = errorFrom(() => endpoints.sameOriginHref('', 'queries:form'));
 
@@ -345,41 +380,164 @@ describe('the planning api endpoints', () => {
     });
   });
 
-  describe('icalUrlPath', () => {
-    it('expands the templated action link with the token name', () => {
-      const url = parse(endpoints.icalUrlPath(ICAL_TEMPLATE, { token_name: TOKEN_NAME }));
+  describe('icalUrlRequest', () => {
+    it('posts the token name to the href the API publishes, leaving the address as it arrived', () => {
+      const request = endpoints.icalUrlRequest(ICAL_HREF, { token_name: TOKEN_NAME });
+      const url = parse(request.path);
 
-      expect(url.origin).toBe(PAGE_ORIGIN);
-      expect(url.pathname).toBe('/projects/demo/queries/1/ical');
+      expect(request.path).toBe(ICAL_HREF);
+      expect(request.method).toBe('post');
+      expect(request.body).toEqual({ token_name: TOKEN_NAME });
+
+      // The token travels in the body: the published address carries no parameter at all.
+      expect(url.pathname).toBe(ICAL_HREF);
+      expect(url.searchParams.has('token_name')).toBe(false);
+      expect(url.search).toBe('');
+    });
+
+    it('posts the token name to the href a HAL link object carries', () => {
+      const link:HalLink = { href: ICAL_HREF, method: 'post' };
+      const request = endpoints.icalUrlRequest(link, { token_name: TOKEN_NAME });
+      const url = parse(request.path);
+
+      expect(request.path).toBe(ICAL_HREF);
+      expect(request.method).toBe('post');
+      expect(request.body).toEqual({ token_name: TOKEN_NAME });
+      expect(url.searchParams.has('token_name')).toBe(false);
+    });
+
+    it('expands a genuinely templated href into the path, carrying the same token in the body', () => {
+      const request = endpoints.icalUrlRequest(ICAL_TEMPLATE, { token_name: TOKEN_NAME });
+      const url = parse(request.path);
+
+      expect(request.path).toBe(`${ICAL_HREF}?token_name=${TOKEN_NAME}`);
+      expect(url.pathname).toBe(ICAL_HREF);
       expect(url.searchParams.get('token_name')).toBe(TOKEN_NAME);
+      expect(request.method).toBe('post');
+      expect(request.body).toEqual({ token_name: TOKEN_NAME });
     });
 
-    it('expands a HAL link object the same way', () => {
+    it('expands a HAL link that declares itself templated', () => {
       const link:HalLink = { href: ICAL_TEMPLATE, templated: true, method: 'post' };
+      const request = endpoints.icalUrlRequest(link, { token_name: TOKEN_NAME });
 
-      expect(endpoints.icalUrlPath(link, { token_name: TOKEN_NAME }))
-        .toBe(`${ICAL_PLAIN}?token_name=${TOKEN_NAME}`);
+      expect(request.path).toBe(`${ICAL_HREF}?token_name=${TOKEN_NAME}`);
+      expect(request.method).toBe('post');
+      expect(request.body).toEqual({ token_name: TOKEN_NAME });
     });
 
-    it('hands a non-templated href back unchanged', () => {
-      expect(endpoints.icalUrlPath(ICAL_PLAIN, { token_name: TOKEN_NAME })).toBe(ICAL_PLAIN);
-      expect(endpoints.icalUrlPath({ href: ICAL_PLAIN }, { token_name: TOKEN_NAME })).toBe(ICAL_PLAIN);
+    it('leaves the href alone when the link is flagged as templated but names no variable', () => {
+      const link:HalLink = { href: ICAL_HREF, templated: true, method: 'post' };
+      const request = endpoints.icalUrlRequest(link, { token_name: TOKEN_NAME });
+
+      // The flag marks the href as expandable; it must not invent a placeholder in it.
+      expect(request.path).toBe(ICAL_HREF);
+      expect(request.body).toEqual({ token_name: TOKEN_NAME });
     });
 
-    it('refuses a link the API left without an href', () => {
-      const error = errorFrom(() => endpoints.icalUrlPath({ href: null, templated: true }, { token_name: TOKEN_NAME }));
+    it('returns a body of its own, leaving the params the caller handed in untouched', () => {
+      const params = { token_name: TOKEN_NAME };
+      const request = endpoints.icalUrlRequest(ICAL_HREF, params);
+
+      expect(request.body).not.toBe(params);
+
+      request.body.token_name = 'another-token-name';
+
+      expect(params.token_name).toBe(TOKEN_NAME);
+    });
+
+    it('refuses a template the API left malformed', () => {
+      const error = errorFrom(() => endpoints.icalUrlRequest(`${ICAL_HREF}{?token_name`, { token_name: TOKEN_NAME }));
 
       expect(error).toBeInstanceOf(HalLinkError);
       expect(error.message).toContain('icalUrl');
+      expect(error.message).not.toContain(TOKEN_NAME);
     });
 
-    it('refuses a template on another origin', () => {
-      expect(() => endpoints.icalUrlPath('https://example.com/ical{?token_name}', { token_name: TOKEN_NAME }))
-        .toThrow(HalLinkError);
+    it('refuses a template that names a variable the caller did not supply', () => {
+      const error = errorFrom(() => endpoints.icalUrlRequest(`${ICAL_HREF}{?ical_token}`, { token_name: TOKEN_NAME }));
+
+      expect(error).toBeInstanceOf(HalLinkError);
+      expect(error.message).toContain('icalUrl');
+      expect(error.message).toContain('ical_token');
+      expect(error.message).not.toContain(TOKEN_NAME);
+    });
+
+    it('refuses an href the API left blank', () => {
+      const refused = ['', '   '].map((href) => {
+        const error = errorFrom(() => endpoints.icalUrlRequest(href, { token_name: TOKEN_NAME }));
+
+        return {
+          href,
+          isHalLinkError: error instanceof HalLinkError,
+          namesRelation: error.message.includes('icalUrl'),
+          leaksToken: error.message.includes(TOKEN_NAME),
+        };
+      });
+
+      expect(refused).toEqual([
+        { href: '', isHalLinkError: true, namesRelation: true, leaksToken: false },
+        { href: '   ', isHalLinkError: true, namesRelation: true, leaksToken: false },
+      ]);
+    });
+
+    it('refuses a link the API left without an href', () => {
+      const error = errorFrom(() => endpoints.icalUrlRequest({ href: null, templated: true }, { token_name: TOKEN_NAME }));
+
+      expect(error).toBeInstanceOf(HalLinkError);
+      expect(error.message).toContain('icalUrl');
+      expect(error.message).not.toContain(TOKEN_NAME);
     });
 
     it('refuses an absent link', () => {
-      expect(() => endpoints.icalUrlPath(undefined, { token_name: TOKEN_NAME })).toThrow(HalLinkError);
+      const refused = [undefined, null].map((link) => {
+        const error = errorFrom(() => endpoints.icalUrlRequest(link, { token_name: TOKEN_NAME }));
+
+        return {
+          link,
+          isHalLinkError: error instanceof HalLinkError,
+          namesRelation: error.message.includes('icalUrl'),
+          leaksToken: error.message.includes(TOKEN_NAME),
+        };
+      });
+
+      expect(refused).toEqual([
+        { link: undefined, isHalLinkError: true, namesRelation: true, leaksToken: false },
+        { link: null, isHalLinkError: true, namesRelation: true, leaksToken: false },
+      ]);
+    });
+
+    it('refuses an href on another origin, templated or not', () => {
+      const hrefs = [
+        'https://example.com/api/v3/queries/5/ical_url',
+        'https://example.com/ical{?token_name}',
+      ];
+
+      const refused = hrefs.map((href) => {
+        const error = errorFrom(() => endpoints.icalUrlRequest(href, { token_name: TOKEN_NAME }));
+
+        return {
+          href,
+          isHalLinkError: error instanceof HalLinkError,
+          namesRelation: error.message.includes('icalUrl'),
+          leaksToken: error.message.includes(TOKEN_NAME),
+        };
+      });
+
+      expect(refused).toEqual([
+        {
+          href: 'https://example.com/api/v3/queries/5/ical_url',
+          isHalLinkError: true,
+          namesRelation: true,
+          leaksToken: false,
+        },
+        {
+          href: 'https://example.com/ical{?token_name}',
+          isHalLinkError: true,
+          namesRelation: true,
+          leaksToken: false,
+        },
+      ]);
     });
   });
 
@@ -398,11 +556,7 @@ describe('the planning api endpoints', () => {
     });
 
     it('keeps every produced path on the page origin', () => {
-      const produced = [
-        ...API_PATH_CASES.map(([, actual]) => actual),
-        endpoints.icalUrlPath(ICAL_TEMPLATE, { token_name: TOKEN_NAME }),
-        endpoints.icalUrlPath(ICAL_PLAIN, { token_name: TOKEN_NAME }),
-      ];
+      const produced = API_PATH_CASES.map(([, actual]) => actual);
 
       for (const path of produced) {
         expect({ path, origin: parse(path).origin }).toEqual({ path, origin: PAGE_ORIGIN });

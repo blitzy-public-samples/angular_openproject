@@ -44,12 +44,15 @@ const BUTTON_ID = 'work-packages-filter-toggle-button';
  */
 const TITLE_KEY = 'js.work_packages.filters.title';
 const LABEL_KEY = 'js.button_filter';
+/** The prefix the Angular button puts before the label while its filters are closed. */
+const ACTIVATE_KEY = 'js.label_activate';
+/** The prefix the Angular button puts before the label while its filters are open. */
+const DEACTIVATE_KEY = 'js.label_deactivate';
 const TEXT_KEY = 'js.toolbar.filter';
-const REQUESTED_KEYS = [TITLE_KEY, LABEL_KEY, TEXT_KEY];
 
 /**
  * Echoes the key back instead of translating it: every assertion can then name a
- * key and still tell the three translated strings apart.
+ * key and still tell the translated strings apart.
  */
 function echoKey(key:string):string {
   return `i18n:${key}`;
@@ -172,15 +175,26 @@ describe('FilterButton', () => {
     expect(onClick).not.toHaveBeenCalled();
   });
 
-  it('takes its title, its aria-label and its text from the global translator', () => {
+  it.each([
+    { active: false, prefixKey: ACTIVATE_KEY, otherPrefixKey: DEACTIVATE_KEY },
+    { active: true, prefixKey: DEACTIVATE_KEY, otherPrefixKey: ACTIVATE_KEY },
+  ])('names itself $prefixKey and the filter label while active is $active, so it says whether pressing it opens or closes the filters', ({ active, prefixKey, otherPrefixKey }) => {
+    const { button } = mountFilterButton({ active });
+
+    // One space joins the prefix and the label, as in the Angular button's own
+    // `prefix + text.label`, so only the prefix changes with the toggle state.
+    expect(button.getAttribute('aria-label')).toBe(`${echoKey(prefixKey)} ${echoKey(LABEL_KEY)}`);
+
+    // Exactly the title, that state's prefix, the label and the visible text, no more.
+    expect(requestedKeys()).toEqual(expect.arrayContaining([TITLE_KEY, prefixKey, LABEL_KEY, TEXT_KEY]));
+    expect(requestedKeys()).toHaveLength(4);
+    expect(requestedKeys()).not.toContain(otherPrefixKey);
+  });
+
+  it('takes its title and its text from the global translator', () => {
     const { button } = mountFilterButton();
 
     expect(button.getAttribute('title')).toBe(echoKey(TITLE_KEY));
-    expect(button.getAttribute('aria-label')).toBe(echoKey(LABEL_KEY));
     expect(button.querySelector<HTMLElement>('.button--text')?.textContent).toContain(echoKey(TEXT_KEY));
-
-    // Exactly the three keys the toolbar needs, and no more.
-    expect(requestedKeys()).toEqual(expect.arrayContaining(REQUESTED_KEYS));
-    expect(requestedKeys()).toHaveLength(REQUESTED_KEYS.length);
   });
 });

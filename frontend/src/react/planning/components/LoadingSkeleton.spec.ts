@@ -112,4 +112,18 @@ describe('LoadingSkeleton', () => {
 
     expect(container.textContent).toBe('');
   });
+
+  it('marks the root busy and keeps the decorative placeholders out of the accessibility tree', () => {
+    const { container } = render(createElement(LoadingSkeleton, { loading: true, rows: 3 }));
+
+    const root = container.firstElementChild;
+    const boxes = Array.from(container.querySelectorAll<HTMLElement>('.SkeletonBox'));
+
+    expect(root).not.toBeNull();
+    expect(root?.getAttribute('aria-busy')).toBe('true');
+    expect(root?.hasAttribute('aria-hidden')).toBe(false);
+    expect(boxes).toHaveLength(3);
+    expect(boxes.map((box) => box.getAttribute('aria-hidden'))).toEqual(['true', 'true', 'true']);
+    expect(container.textContent).toBe('');
+  });
 });

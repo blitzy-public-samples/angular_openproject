@@ -110,8 +110,6 @@ export function subscribeToTeamPlannerSelectDate(
       startDate: detail.start,
       dueDate: detail.end,
       assignee_href: detail.assignee,
-      // A query-string flag, so it stays the string the Rails split create reads.
-      ignoreNonWorkingDays: 'true',
     }, navigation);
 
     handler(detail);

@@ -225,8 +225,10 @@ function diagnosticForStatus(status:number):string {
   return `Request failed with status ${status}`;
 }
 
+// A body to read by key. An array is a list of values with no named fields, so
+// it is not a record even though `typeof` reports it as an object.
 function isRecord(value:unknown):value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isRecordArray(value:unknown):value is Record<string, unknown>[] {

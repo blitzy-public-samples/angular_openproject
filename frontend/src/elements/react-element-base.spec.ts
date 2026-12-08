@@ -421,6 +421,24 @@ describe('react element host', () => {
       expect(queryClientOf(second)).toBe(secondMount.context.queryClient);
       expect(second).toHaveTextContent('Second');
     });
+
+    it('keeps a body class until the last element holding it disconnects', () => {
+      const first = createHost(BODY_CLASS_TAG, { 'data-label': 'First' });
+      const second = createHost(BODY_CLASS_TAG, { 'data-label': 'Second' });
+
+      connect(first, second);
+
+      expect(document.body).toHaveClass('router--calendar');
+
+      disconnect(first);
+
+      expect(document.body).toHaveClass('router--calendar');
+      expect(second).toHaveTextContent('Second');
+
+      disconnect(second);
+
+      expect(document.body).not.toHaveClass('router--calendar');
+    });
   });
 
   describe('failure containment', () => {

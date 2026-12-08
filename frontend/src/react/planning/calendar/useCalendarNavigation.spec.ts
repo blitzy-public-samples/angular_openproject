@@ -243,10 +243,11 @@ describe('calendar navigation', () => {
     it('reaches no network, storage or cookie while mounting and navigating', () => {
       goTo(`${CALENDAR_PATH}?cdate=2024-06-10&cview=dayGridWeek`);
       const fetchSpy = vi.fn();
-      // `setItem` on the prototype is the one write path every web storage instance shares, so it
-      // covers both of them without either being named in this tree.
+      // Spies on the prototype write paths cover every web storage instance without either being
+      // named in this tree, and the two cookie accessors do the same for the cookie jar.
       const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-      const cookies = document.cookie;
+      const cookieReadSpy = vi.spyOn(Document.prototype, 'cookie', 'get');
+      const cookieWriteSpy = vi.spyOn(Document.prototype, 'cookie', 'set');
 
       vi.stubGlobal('fetch', fetchSpy);
       // The stub has to be in place while the hook runs, otherwise the assertion below would hold
@@ -258,7 +259,8 @@ describe('calendar navigation', () => {
 
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(setItemSpy).not.toHaveBeenCalled();
-      expect(document.cookie).toBe(cookies);
+      expect(cookieReadSpy).not.toHaveBeenCalled();
+      expect(cookieWriteSpy).not.toHaveBeenCalled();
     });
   });
 });

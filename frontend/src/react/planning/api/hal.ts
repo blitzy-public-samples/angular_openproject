@@ -131,9 +131,11 @@ export function extractCollection<T>(resource:unknown, rel = 'elements'):T[] {
 /**
  * The single resource embedded under `rel`, such as a work package's `schema`.
  *
- * Throws `HalLinkError` when the relation is absent or holds something other
- * than a non-null object; there is no default relation because callers name what
- * they need. The shape is the caller's declaration: this reader cannot verify it.
+ * Throws `HalLinkError` when the relation is absent or holds anything but an
+ * object to read by key: a primitive, `null` and an array each fail here instead
+ * of being handed back for the caller to read fields off. There is no default
+ * relation because callers name what they need. The shape is the caller's
+ * declaration: this reader cannot verify it.
  */
 export function extractEmbedded<T>(resource:unknown, rel:string):T {
   const embedded = embeddedOf(resource);
@@ -148,8 +150,8 @@ export function extractEmbedded<T>(resource:unknown, rel:string):T {
     throw new HalLinkError(`Missing HAL embedded relation "${rel}"`);
   }
 
-  if (!isNonNullObject(value)) {
-    throw new HalLinkError(`HAL embedded relation "${rel}" is not an object`);
+  if (!isRecord(value)) {
+    throw new HalLinkError(`HAL embedded relation "${rel}" is not an object to read by key`);
   }
 
   return value as T;
@@ -182,10 +184,6 @@ function isLinkObject(value:unknown):value is HalLink {
 
 function isRecord(value:unknown):value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNonNullObject(value:unknown):value is object {
-  return typeof value === 'object' && value !== null;
 }
 
 function isUnknownArray(value:unknown):value is unknown[] {

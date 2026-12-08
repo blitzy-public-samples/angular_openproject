@@ -50,15 +50,14 @@ const DETAIL:TeamPlannerSelectDateDetail = {
 const SPLIT_CREATE_OPTIONS:TurboVisitOptions = { frame: 'content-bodyRight', action: 'advance' };
 
 /**
- * The parameters the planner's slot selection sends on, with `ignoreNonWorkingDays` kept the
- * string the Rails endpoint reads rather than a boolean.
+ * The parameters the planner's slot selection sends on: the dates of the slot and the assignee it
+ * belongs to, and nothing else — the Angular handler it replaces receives no further input.
  */
 function selectDateParameters(detail:TeamPlannerSelectDateDetail):Record<string, string> {
   return {
     startDate: detail.start,
     dueDate: detail.end,
     assignee_href: detail.assignee,
-    ignoreNonWorkingDays: 'true',
   };
 }
 
@@ -138,14 +137,12 @@ const MALFORMED_DETAILS:[string, unknown][] = [
 
 describe('teamPlannerSelectDate', () => {
   let visitSpy:Mock<NavigationPort['visit']>;
-  let navigateSpy:Mock<NavigationPort['navigate']>;
   let navigation:NavigationPort;
 
   beforeEach(() => {
     goTo(PLANNER_PATH);
     visitSpy = vi.fn<NavigationPort['visit']>();
-    navigateSpy = vi.fn<NavigationPort['navigate']>();
-    navigation = { visit: visitSpy, navigate: navigateSpy };
+    navigation = { visit: visitSpy };
   });
 
   afterEach(() => {
@@ -163,10 +160,9 @@ describe('teamPlannerSelectDate', () => {
 
       expect(visitSpy).toHaveBeenCalledTimes(1);
       expectSplitCreateVisit(visitSpy, selectDateParameters(DETAIL));
-      // Nothing besides the four slot parameters is added to the URL.
+      // Nothing besides the three slot parameters is added to the URL.
       expect(Object.fromEntries(splitCreateVisit(visitSpy).url.searchParams))
         .toEqual(selectDateParameters(DETAIL));
-      expect(navigateSpy).not.toHaveBeenCalled();
     });
 
     it('keeps the query the planner is rendering with', () => {
@@ -297,16 +293,13 @@ describe('teamPlannerSelectDate', () => {
         startDate: '2024-06-11',
         dueDate: '2024-06-13',
         assignee_href: '/api/v3/users/7',
-        ignoreNonWorkingDays: 'true',
       });
-      // Nothing but the four slot parameters travels along.
+      // Nothing but the three slot parameters travels along.
       expect(Object.fromEntries(splitCreateVisit(visitSpy).url.searchParams)).toEqual({
         startDate: '2024-06-11',
         dueDate: '2024-06-13',
         assignee_href: '/api/v3/users/7',
-        ignoreNonWorkingDays: 'true',
       });
-      expect(navigateSpy).not.toHaveBeenCalled();
     });
 
     it('does nothing after unmount', () => {
@@ -397,7 +390,7 @@ describe('teamPlannerSelectDate side effects', () => {
   beforeEach(() => {
     goTo(PLANNER_PATH);
     visitSpy = vi.fn<NavigationPort['visit']>();
-    navigation = { visit: visitSpy, navigate: vi.fn<NavigationPort['navigate']>() };
+    navigation = { visit: visitSpy };
   });
 
   afterEach(() => {
@@ -408,8 +401,13 @@ describe('teamPlannerSelectDate side effects', () => {
 
   it('neither reaches the network nor writes storage', () => {
     const fetchSpy = vi.fn<typeof fetch>();
+    // Spies on the prototype write paths cover every web storage instance without either being
+    // named in this tree, and both cookie accessors cover the cookie jar the same way.
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-    const cookieBefore = document.cookie;
+    const removeItemSpy = vi.spyOn(Storage.prototype, 'removeItem');
+    const clearSpy = vi.spyOn(Storage.prototype, 'clear');
+    const cookieReadSpy = vi.spyOn(Document.prototype, 'cookie', 'get');
+    const cookieWriteSpy = vi.spyOn(Document.prototype, 'cookie', 'set');
 
     vi.stubGlobal('fetch', fetchSpy);
 
@@ -425,7 +423,10 @@ describe('teamPlannerSelectDate side effects', () => {
     expect(visitSpy).toHaveBeenCalledTimes(2);
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(setItemSpy).not.toHaveBeenCalled();
-    expect(document.cookie).toBe(cookieBefore);
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(cookieReadSpy).not.toHaveBeenCalled();
+    expect(cookieWriteSpy).not.toHaveBeenCalled();
   });
 });
 

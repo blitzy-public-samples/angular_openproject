@@ -63,8 +63,9 @@ export interface ReactElementDefinition<Props> {
   readonly tag:string;
 
   /**
-   * Classes added to `document.body` while the element is connected and removed
-   * again on disconnect, e.g. `router--calendar`.
+   * Classes added to `document.body` while the element is connected, e.g.
+   * `router--calendar`. The body is shared by every element on the page, so a
+   * class stays until the last mounted element that added it disconnects.
    */
   readonly bodyClasses?:readonly string[];
 
@@ -88,6 +89,50 @@ export interface ReactElementDefinition<Props> {
  * exposes state the running application has no reason to read.
  */
 const queryClients = new WeakMap<Element, QueryClient>();
+
+/**
+ * How many connected elements hold each body class.
+ *
+ * `document.body` is shared by every element on the page, so a class belongs to
+ * the number of mounted elements that asked for it rather than to one instance:
+ * it goes on when the first of them connects and comes off when the last one
+ * disconnects, which is what keeps a view from losing the page-level class that
+ * another mounted view of the same tag still needs.
+ */
+const bodyClassOwners = new Map<string, number>();
+
+/**
+ * Record one more owner of a body class, adding the class on the first.
+ */
+function addBodyClass(bodyClass:string):void {
+  const owners = bodyClassOwners.get(bodyClass) ?? 0;
+
+  bodyClassOwners.set(bodyClass, owners + 1);
+
+  if (owners === 0) {
+    document.body.classList.add(bodyClass);
+  }
+}
+
+/**
+ * Release one owner of a body class, removing the class with the last one.
+ *
+ * A class this module holds no entry for counts as zero owners, so a disconnect
+ * without a matching connect still leaves the body without the class rather
+ * than a count that outlives the elements it describes.
+ */
+function removeBodyClass(bodyClass:string):void {
+  const owners = bodyClassOwners.get(bodyClass) ?? 0;
+
+  if (owners > 1) {
+    bodyClassOwners.set(bodyClass, owners - 1);
+
+    return;
+  }
+
+  bodyClassOwners.delete(bodyClass);
+  document.body.classList.remove(bodyClass);
+}
 
 /**
  * Read one of the element's attributes as JSON.
@@ -193,7 +238,7 @@ export function defineReactElement<Props>(definition:ReactElementDefinition<Prop
 
       const mountNode = this.mountNode ?? this.appendMountNode();
 
-      bodyClasses.forEach((bodyClass) => document.body.classList.add(bodyClass));
+      bodyClasses.forEach((bodyClass) => addBodyClass(bodyClass));
 
       const queryClient = createQueryClient();
       this.queryClient = queryClient;
@@ -234,7 +279,7 @@ export function defineReactElement<Props>(definition:ReactElementDefinition<Prop
         root.unmount();
       }
 
-      bodyClasses.forEach((bodyClass) => document.body.classList.remove(bodyClass));
+      bodyClasses.forEach((bodyClass) => removeBodyClass(bodyClass));
 
       const queryClient = this.queryClient;
       this.queryClient = null;

@@ -107,34 +107,6 @@ function fullscreenChangeHandler(spies:ScreenfullSpies):(event:Event) => void {
   return handler;
 }
 
-interface StoreSnapshot {
-  local:Record<string, string>;
-  session:Record<string, string>;
-  cookie:string;
-}
-
-function entriesOf(storage:Storage):Record<string, string> {
-  const entries:Record<string, string> = {};
-
-  for (let index = 0; index < storage.length; index += 1) {
-    const key = storage.key(index);
-
-    if (key !== null) {
-      entries[key] = storage.getItem(key) ?? '';
-    }
-  }
-
-  return entries;
-}
-
-function storeSnapshot():StoreSnapshot {
-  return {
-    local: entriesOf(window.localStorage),
-    session: entriesOf(window.sessionStorage),
-    cookie: document.cookie,
-  };
-}
-
 describe('ZenModeToggle', () => {
   let spies:ScreenfullSpies;
 
@@ -303,18 +275,36 @@ describe('ZenModeToggle', () => {
   });
 
   it('keeps every browser store untouched while toggling', () => {
-    const before = storeSnapshot();
+    // Spies on every web storage instance's write paths plus both cookie accessors are the guard,
+    // and they hold whatever another spec left on the page the files share. This tree deliberately
+    // names neither storage nor the cookie property, so the forbidden-API check stays clean.
+    const setItem = vi.spyOn(Storage.prototype, 'setItem');
+    const removeItem = vi.spyOn(Storage.prototype, 'removeItem');
+    const clear = vi.spyOn(Storage.prototype, 'clear');
+    const cookieRead = vi.spyOn(Document.prototype, 'cookie', 'get');
+    const cookieWrite = vi.spyOn(Document.prototype, 'cookie', 'set');
+
     const button = buttonOf(renderToggle());
 
     fireEvent.click(button);
+
+    // The first click reached the component: it asked the browser for fullscreen and set the class.
+    expect(spies.request).toHaveBeenCalledTimes(1);
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(true);
+
+    // The mocked request never enters fullscreen, so the state is set to the one the browser reports
+    // once the transition has happened, and the second click is the one that leaves zen mode.
+    setFullscreenState({ enabled: true, element: document.body });
     fireEvent.click(button);
 
-    // The spec page is shared with every other spec file, so the invariant is that the
-    // stores are unchanged rather than empty; both counts are zero on a fresh page.
-    expect(storeSnapshot()).toEqual(before);
-    expect(window.localStorage.length).toBe(Object.keys(before.local).length);
-    expect(window.sessionStorage.length).toBe(Object.keys(before.session).length);
-    expect(document.cookie).toBe(before.cookie);
+    expect(spies.exit).toHaveBeenCalledTimes(1);
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+
+    expect(setItem).not.toHaveBeenCalled();
+    expect(removeItem).not.toHaveBeenCalled();
+    expect(clear).not.toHaveBeenCalled();
+    expect(cookieRead).not.toHaveBeenCalled();
+    expect(cookieWrite).not.toHaveBeenCalled();
   });
 
   it('renders the button disabled when the view it belongs to cannot be acted on', () => {

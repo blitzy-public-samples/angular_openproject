@@ -104,9 +104,10 @@ function resolvedZone(timeZone:string):string {
 // The two readings of an instant the charts share: the date alone for the axis and for a daily
 // tooltip header, and the date with the time for a payload sampled by the hour.
 //
-// Both are the locale's own defaults ('L' and 'L LT'). OpenProject's configured date format comes
-// from `GET /api/v3/configuration`, an endpoint the planning views may not call, so a site that
-// configures a format keeps the locale's spelling here rather than the configured one.
+// Both are the locale's own defaults ('L' and 'L LT'). OpenProject's configured date format is
+// published by `GET /api/v3/configuration` (see `configurationPath()` in the api module) and this
+// module takes no input for it, so a site that configures a format keeps the locale's spelling here
+// rather than the configured one.
 function instantFormatter(zone:string):InstantFormatter {
   return {
     formattedDatetimeAsDate: (iso) => moment.tz(iso, zone).format('L'),
@@ -149,8 +150,15 @@ export interface UseSeriesChartOptions<Key extends string> {
   /** Takes over the tooltip's header, for a chart that takes it from one series in preference. */
   tooltipTitle?:(items:TooltipItem<'line'>[], series:ChartSeries<Key|NonWorkingKey>[]) => string;
 
-  /** The spoken summary of the chart, given the series, the translator and the reader's locale. */
-  describe?:(series:ChartSeries<Key|NonWorkingKey>[], t:Translator, locale:string) => string;
+  /**
+   * The spoken summary of the chart, given the series, the translator, the reader's locale and the
+   * zone the axis placed the points in.
+   *
+   * The summary is keyed to that same zone -- it reads the days off `closingValuesPerDay(series,
+   * zone)` -- so a chart that described the series in any other zone would announce days the axis
+   * does not draw them under.
+   */
+  describe?:(series:ChartSeries<Key|NonWorkingKey>[], t:Translator, locale:string, zone:string) => string;
 }
 
 /**
@@ -252,12 +260,23 @@ export function useSeriesChart<Key extends string>({
     });
   }, [parsed, series, seriesStyle, yAxisTitle, interaction, zone, formatter, tooltipTitle]);
 
+  // The zone the axis placed the points in is the one the summary is keyed to, handed on rather
+  // than left to the chart to re-derive: a chart that guessed another zone would announce days the
+  // axis does not draw them under.
   const description = useMemo(
-    () => (parsed === null || describe === undefined ? '' : describe(series, t, formatLocale)),
-    [parsed, describe, series, t, formatLocale],
+    () => (parsed === null || describe === undefined ? '' : describe(series, t, formatLocale, zone)),
+    [parsed, describe, series, t, formatLocale, zone],
   );
 
-  const descriptionId = useMemo(() => nextDescriptionId(idPrefix), [idPrefix]);
+  // Settled once per mount rather than derived through a memo: React documents a memo's cache as
+  // disposable, so a factory that increments the counter may run again for a render that is thrown
+  // away, and an id that moved would leave the canvas pointing at nothing. A ref is the same
+  // guarantee the sibling VelocityChart keeps its own ids with.
+  const descriptionIdRef = useRef<string|undefined>(undefined);
+
+  descriptionIdRef.current ??= nextDescriptionId(idPrefix);
+
+  const descriptionId = descriptionIdRef.current;
 
   const chartRef = useRef<Chart<'line'>|null>(null);
 

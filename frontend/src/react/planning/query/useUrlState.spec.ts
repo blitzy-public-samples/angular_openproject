@@ -45,6 +45,13 @@ import type { NavigationPort } from './useUrlState';
 const CALENDAR_PATH = '/projects/demo/calendars/7';
 const PLANNER_PATH = '/projects/demo/team_planners/7';
 
+/** A pass-through to the browser's own listener registration, recorded below. */
+type PassThroughListener = (
+  type:string,
+  listener:EventListenerOrEventListenerObject | null,
+  options?:boolean | AddEventListenerOptions,
+) => void;
+
 function goTo(location:string) {
   window.history.replaceState({}, '', location);
 }
@@ -53,7 +60,6 @@ describe('planning URL state', () => {
   let hrefBefore:string;
   let appBasePathBefore:string;
   let visitSpy:Mock<NavigationPort['visit']>;
-  let navigateSpy:Mock<NavigationPort['navigate']>;
   let navigation:NavigationPort;
 
   beforeEach(() => {
@@ -62,8 +68,7 @@ describe('planning URL state', () => {
     appBasePathBefore = window.appBasePath;
     window.appBasePath = '';
     visitSpy = vi.fn<NavigationPort['visit']>();
-    navigateSpy = vi.fn<NavigationPort['navigate']>();
-    navigation = { visit: visitSpy, navigate: navigateSpy };
+    navigation = { visit: visitSpy };
   });
 
   afterEach(() => {
@@ -272,11 +277,12 @@ describe('planning URL state', () => {
   });
 
   describe('openFullView', () => {
-    it('navigates to the work package full view without a Turbo frame visit', () => {
+    it('visits the work package full view without a Turbo frame', () => {
       openFullView(7, navigation);
 
-      expect(navigateSpy).toHaveBeenCalledWith('/work_packages/7');
-      expect(visitSpy).not.toHaveBeenCalled();
+      // The arguments are compared whole: a frameless visit passes no options, so
+      // a frame or action option here would turn it into a split-view visit.
+      expect(visitSpy.mock.calls[0]).toEqual(['/work_packages/7']);
     });
 
     it('prefixes the application base path', () => {
@@ -284,7 +290,44 @@ describe('planning URL state', () => {
 
       openFullView(7, navigation);
 
-      expect(navigateSpy).toHaveBeenCalledWith('/demo/work_packages/7');
+      expect(visitSpy.mock.calls[0]).toEqual(['/demo/work_packages/7']);
+    });
+  });
+
+  describe('turboNavigation', () => {
+    /*
+     * The default port is the production wiring, so these cases drive the real
+     * Turbo rather than a stub. A visit is observed the way Turbo announces it:
+     * `Turbo.visit` dispatches a cancelable `turbo:before-visit` on the document
+     * and abandons the visit when the event is cancelled. Cancelling it here is
+     * what keeps the spec page in place — without that, the visit would navigate
+     * the browser away from the runner.
+     */
+    const FULL_VIEW_VISITS:[appBasePath:string, expectedPath:string][] = [
+      ['', '/work_packages/7'],
+      ['/demo', '/demo/work_packages/7'],
+    ];
+
+    it.each(FULL_VIEW_VISITS)('visits the full view under the base path %j', (appBasePath, expectedPath) => {
+      window.appBasePath = appBasePath;
+      const visited:string[] = [];
+      const cancelVisit = (event:Event):void => {
+        visited.push((event as CustomEvent<{ url:string }>).detail.url);
+        event.preventDefault();
+      };
+      const hrefBefore = window.location.href;
+      const pathnameBefore = window.location.pathname;
+
+      document.addEventListener('turbo:before-visit', cancelVisit);
+      try {
+        openFullView(7);
+      } finally {
+        document.removeEventListener('turbo:before-visit', cancelVisit);
+      }
+
+      expect(visited).toEqual([`${window.location.origin}${expectedPath}`]);
+      expect(window.location.href).toBe(hrefBefore);
+      expect(window.location.pathname).toBe(pathnameBefore);
     });
   });
 
@@ -387,15 +430,65 @@ describe('planning URL state', () => {
 
     it('does nothing when the browser navigates after unmount', () => {
       goTo(`${CALENDAR_PATH}?cdate=2026-01-05`);
-      const consoleError = vi.spyOn(console, 'error');
-      const { unmount } = renderHook(() => useUrlState());
 
+      /*
+       * The hook's listener is wrapped as it is added, so the dispatch below records
+       * whether the unmount really detached it. React 19 reports nothing for a state
+       * update on an unmounted component, so a bare dispatch would pass either way.
+       */
+      const wrappers = new Map<EventListenerOrEventListenerObject, EventListener>();
+      const invocations:PopStateEvent[] = [];
+      const detached:EventListenerOrEventListenerObject[] = [];
+      const addEventListener = window.addEventListener.bind(window) as PassThroughListener;
+      const removeEventListener = window.removeEventListener.bind(window) as PassThroughListener;
+
+      const addSpy = vi.spyOn(window, 'addEventListener').mockImplementation((type, listener, options) => {
+        if (type !== 'popstate' || !listener) {
+          addEventListener(type, listener, options);
+          return;
+        }
+
+        const wrapper:EventListener = (event) => {
+          invocations.push(event as PopStateEvent);
+
+          if (typeof listener === 'function') {
+            listener.call(window, event);
+          } else {
+            listener.handleEvent(event);
+          }
+        };
+
+        wrappers.set(listener, wrapper);
+        addEventListener(type, wrapper, options);
+      });
+      const removeSpy = vi.spyOn(window, 'removeEventListener').mockImplementation((type, listener, options) => {
+        if (!listener) {
+          return;
+        }
+
+        // The hook removes the listener it added; the browser holds the wrapper.
+        const attached = wrappers.get(listener) ?? listener;
+
+        if (type === 'popstate') {
+          detached.push(attached);
+        }
+
+        removeEventListener(type, attached, options);
+      });
+
+      const { unmount } = renderHook(() => useUrlState());
       unmount();
 
-      goTo('/projects/demo/team_planners/9?cdate=2026-02-02');
-      expect(() => window.dispatchEvent(new PopStateEvent('popstate'))).not.toThrow();
-      // A state update on the unmounted hook would be reported here.
-      expect(consoleError).not.toHaveBeenCalled();
+      window.dispatchEvent(new PopStateEvent('popstate'));
+
+      const added = addSpy.mock.calls.filter(([type]) => type === 'popstate');
+      const removed = removeSpy.mock.calls.filter(([type]) => type === 'popstate');
+      expect(added).toHaveLength(1);
+      expect(removed).toHaveLength(1);
+      // The wrapper that was attached is the one the unmount detached …
+      expect(detached).toEqual([wrappers.get(added[0][1])]);
+      // … so the browser has nothing left of the hook's listener to call.
+      expect(invocations).toHaveLength(0);
     });
   });
 });

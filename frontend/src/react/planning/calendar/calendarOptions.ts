@@ -29,6 +29,7 @@ import {
   CalendarOptions,
   DateSelectArg,
   DatesSetArg,
+  DayHeaderContentArg,
   EventClickArg,
   EventDropArg,
   EventInput,
@@ -44,7 +45,6 @@ import interactionPlugin, {
   EventResizeStartArg,
   EventResizeStopArg,
 } from '@fullcalendar/interaction';
-import timeGridPlugin from '@fullcalendar/timegrid';
 
 /** A weekday as `GET /api/v3/days/week` returns it, mirroring `IWeekday`. */
 export interface WeekdayLike {
@@ -83,7 +83,10 @@ export const CALENDAR_HEADER_TOOLBAR = {
   right: 'dayGridMonth,dayGridWeek',
 };
 
-export const CALENDAR_PLUGINS = [dayGridPlugin, timeGridPlugin, interactionPlugin];
+// The two plugins the Angular calendar registers. No time-grid plugin is added: this calendar's
+// toolbar offers only the `CALENDAR_VIEW_NAMES` views and `calendarViewOrUndefined` refuses every
+// other `cview` value, so no reachable view renders a time grid.
+export const CALENDAR_PLUGINS = [dayGridPlugin, interactionPlugin];
 
 /** The result cap the Angular calendar applies to a query before warning about truncated results. */
 export const MAX_DISPLAYED = 500;
@@ -186,12 +189,18 @@ export function datesFromCalendarEvent(
 }
 
 /**
- * The shared guard behind `eventDrop` and `eventResize`: a drop onto a non-working day is rejected
+ * The shared guard behind `eventDrop` and `eventResize`: a move onto a non-working day is rejected
  * unless the work package is set to ignore non-working days. Callers pass the composed predicate
  * over both the configured weekdays and the fetched non-working days.
+ *
+ * `end` is the event's inclusive last day — the `endDate` of `datesFromCalendarEvent`, which is
+ * FullCalendar's exclusive `endStr` minus one day. A resize whose first or last day is not worked
+ * is rejected, so `eventResize` passes both ends; `eventDrop` moves the event without changing its
+ * length and passes `start` alone. That is the pair of tests the Angular handlers run.
  */
 export function isDropRejectedOnNonWorkingDay(input:{
   start:Date|string;
+  end?:Date|string;
   ignoreNonWorkingDays?:boolean;
   isNonWorkingDay:(date:Date|string) => boolean;
 }):boolean {
@@ -199,7 +208,11 @@ export function isDropRejectedOnNonWorkingDay(input:{
     return false;
   }
 
-  return input.isNonWorkingDay(input.start);
+  if (input.isNonWorkingDay(input.start)) {
+    return true;
+  }
+
+  return input.end !== undefined && input.isNonWorkingDay(input.end);
 }
 
 /**
@@ -237,8 +250,30 @@ export interface BuildCalendarOptionsInput {
   initialView?:string;
   /** `window.I18n.locale`. */
   locale:string;
-  /** The first day of the week from the locale settings. */
+  /**
+   * The first day of the week, in `@fullcalendar/core`'s `firstDay` convention: 0 is Sunday
+   * through 6 is Saturday. `context/locale.ts` supplies that numbering from the
+   * `openproject_initializer` meta tag, where `locale_first_day_of_week` has already converted
+   * `Setting.start_of_week` to it.
+   *
+   * The Angular calendar fed the same-named option from `ConfigurationService#startOfWeek()`,
+   * which is `Setting.start_of_week` unconverted: 1 (Monday) through 7 (Sunday), Sunday as 7. A
+   * value from that numbering has to be converted before it arrives here, so `buildCalendarOptions`
+   * rejects anything outside 0..6 rather than omit the option and let FullCalendar's own default
+   * hide the mistake.
+   */
   firstDayOfWeek:number;
+  /**
+   * The user's time zone, as `GET /api/v3/configuration` reports it. Left out, FullCalendar renders
+   * in its own `local` zone, which is what the Angular calendar does when no time zone is configured.
+   */
+  timeZone?:string;
+  /**
+   * The renderer of a day header's text, built from the date format `GET /api/v3/configuration`
+   * reports. Left out, FullCalendar renders its own header text, as the Angular calendar does when
+   * no date format is configured.
+   */
+  dayHeaderContent?:(arg:DayHeaderContentArg) => string;
   weekdays:WeekdayLike[];
   nonWorkingDays:NonWorkingDayLike[];
   eventSources:EventSourceInput[];
@@ -249,11 +284,10 @@ export interface BuildCalendarOptionsInput {
  * The calendar's FullCalendar options: the Angular calendar's `defaultOptions()` plus the options
  * its `wp-calendar` component added on top.
  *
- * Two Angular options are deliberately absent. `timeZone` and `dayHeaderContent` both read the
- * application configuration through `GET /api/v3/configuration`, which is not one of the endpoints
- * these views may call; omitted, FullCalendar uses the browser's time zone and its own header text,
- * which is what the Angular calendar renders when no time zone and no custom date format are
- * configured.
+ * `timeZone` and `dayHeaderContent` come from the application configuration, read through
+ * `configurationPath()`. Each is placed on the option object only when the caller supplies it, so a
+ * page without a configured time zone or date format keeps FullCalendar's own zone and header text —
+ * which is what the Angular calendar renders in that case.
  */
 export function buildCalendarOptions(input:BuildCalendarOptionsInput):CalendarOptions {
   const initialView = calendarViewOrUndefined(input.initialView);
@@ -264,7 +298,7 @@ export function buildCalendarOptions(input:BuildCalendarOptionsInput):CalendarOp
     locale: input.locale,
     height: '100%',
     headerToolbar: CALENDAR_HEADER_TOOLBAR,
-    firstDay: input.firstDayOfWeek,
+    firstDay: firstDayOfWeekOrThrow(input.firstDayOfWeek),
     fixedWeekCount: false,
     editable: true,
     selectable: true,
@@ -299,7 +333,27 @@ export function buildCalendarOptions(input:BuildCalendarOptionsInput):CalendarOp
     options.initialView = initialView;
   }
 
+  // Only the values the configuration supplied reach the option object, so FullCalendar falls back to
+  // its own defaults rather than receiving a zone or a renderer this page never configured.
+  if (input.timeZone !== undefined) {
+    options.timeZone = input.timeZone;
+  }
+
+  if (input.dayHeaderContent !== undefined) {
+    options.dayHeaderContent = input.dayHeaderContent;
+  }
+
   return options;
+}
+
+function firstDayOfWeekOrThrow(value:number):number {
+  if (!Number.isInteger(value) || value < 0 || value > 6) {
+    throw new RangeError(
+      `firstDayOfWeek must be an integer from 0 (Sunday) to 6 (Saturday), the @fullcalendar/core firstDay convention; received ${String(value)}. OpenProject's start-of-week numbering runs 1 (Monday) to 7 (Sunday), where 7 is Sunday, so convert it to 0..6 before passing it here.`,
+    );
+  }
+
+  return value;
 }
 
 function utcDatePart(value:string):string {

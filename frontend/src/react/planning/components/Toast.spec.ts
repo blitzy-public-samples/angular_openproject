@@ -33,7 +33,7 @@ import {
 } from 'vitest';
 import type { MockInstance } from 'vitest';
 import { ToastProvider, useToast } from './Toast';
-import type { ToastApi } from './Toast';
+import type { ToastApi, ToastType } from './Toast';
 import { halApiErrorFromResponse, messageFor } from '../api/errors';
 
 const CLOSE_LABEL_KEY = 'js.close_popup_title';
@@ -112,6 +112,22 @@ describe('Toast', () => {
     expect(toast).toHaveTextContent(SUCCESS_MESSAGE);
     expect(container.querySelector('.op-toast.-error')).toBeNull();
   });
+
+  it.each<[ToastType, string]>([['success', SUCCESS_MESSAGE], ['error', ERROR_MESSAGE]])(
+    'shows the %s toast carrying its message through the published show(message, type)',
+    (type, message) => {
+      const { api, container } = mountToasts();
+      const otherType:ToastType = type === 'success' ? 'error' : 'success';
+
+      act(() => { api.show(message, type); });
+
+      const toast = container.querySelector(`.op-toast.-${type}`);
+
+      expect(toast).not.toBeNull();
+      expect(toast).toHaveTextContent(message);
+      expect(container.querySelector(`.op-toast.-${otherType}`)).toBeNull();
+    },
+  );
 
   it('renders an error message inside the alert region of the error toast', () => {
     const { api, container } = mountToasts();
@@ -247,13 +263,19 @@ describe('Toast', () => {
     expect(() => render(createElement(OrphanConsumer))).toThrow(/ToastProvider/);
   });
 
-  it('keeps a toast on screen when time passes, leaving the dismissal to the specs', () => {
+  it('never schedules a dismiss timeout, leaving the dismissal to the view or the close control', () => {
+    // The fake clock is installed before the provider mounts, so a dismiss timeout scheduled
+    // while the toast is raised would land in it, be counted below and fire on the advance.
+    vi.useFakeTimers();
+
     const { api, container } = mountToasts();
+    const pendingOnMount = vi.getTimerCount();
 
     act(() => { api.showSuccess(SUCCESS_MESSAGE); });
 
-    vi.useFakeTimers();
-    vi.advanceTimersByTime(60_000);
+    expect(vi.getTimerCount()).toBe(pendingOnMount);
+
+    act(() => { vi.advanceTimersByTime(60_000); });
 
     expect(container.querySelector('.op-toast.-success')).toHaveTextContent(SUCCESS_MESSAGE);
     expect(container.querySelector('.op-toast--close')).not.toBeNull();

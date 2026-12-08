@@ -709,8 +709,34 @@ describe('parseSeriesChartData', () => {
     })],
     ['holds no series array', JSON.stringify({ step: 'day', range: RANGE, series: {}, nonWorkingIntervals: [] })],
     ['holds no nonWorkingIntervals array', JSON.stringify({ step: 'day', range: RANGE, series: [] })],
+    // Below the payload's own shape, the elements it carries are checked one at a time: each row
+    // here is the payload the server could send with exactly one element of it broken.
+    ['holds a series naming no id', chartData([{ label: 'Created', data: [point('2026-10-12T09:00:00.000Z', 2)] }])],
+    ['holds a series naming no label', chartData([{ id: 'created', data: [point('2026-10-12T09:00:00.000Z', 2)] }])],
+    ['holds a series without a data array', chartData([{ id: 'created', label: 'Created' }])],
+    ['holds a point whose x is not a string', chartData([
+      { id: 'created', label: 'Created', data: [{ x: 2, y: 2 }] },
+    ])],
+    ['holds a point whose y is not a number', chartData([
+      { id: 'created', label: 'Created', data: [{ x: '2026-10-12T09:00:00.000Z', y: '2' }] },
+    ])],
+    ['holds a non-working interval with no from', chartData(bothSeries(), [{ to: WEEKEND[0].to }])],
+    ['holds a non-working interval with no to', chartData(bothSeries(), [{ from: WEEKEND[0].from }])],
   ])('reports a payload that %s', (_name, chartDataString) => {
     expect(() => parseSeriesChartData(chartDataString)).toThrow(MalformedChartDataError);
+  });
+
+  // The message is what the chart logs, so it names the series and the point the payload failed at
+  // rather than only the fact that something did.
+  it('names the series and the point an element-level payload fails at', () => {
+    const error = errorOf(chartData([{
+      id: 'created',
+      label: 'Created',
+      data: [point('2026-10-12T09:00:00.000Z', 2), { x: '2026-10-12T10:00:00.000Z', y: '2' }],
+    }]));
+
+    expect(error).toBeInstanceOf(MalformedChartDataError);
+    expect(error?.message).toBe('The series "created" holds no x and y at point 1.');
   });
 
   it('keeps the cause of a payload that is not JSON', () => {

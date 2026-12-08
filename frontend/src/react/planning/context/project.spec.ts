@@ -124,10 +124,12 @@ describe('project context', () => {
       'data-project-name': 'Demo project',
     });
 
-    const cookieBefore = document.cookie;
+    // Spies on the prototype write paths cover every web storage instance without either being
+    // named in this tree, and both cookie accessors cover the cookie jar the same way.
     const setItem = vi.spyOn(Storage.prototype, 'setItem');
     const removeItem = vi.spyOn(Storage.prototype, 'removeItem');
     const clear = vi.spyOn(Storage.prototype, 'clear');
+    const cookieRead = vi.spyOn(Document.prototype, 'cookie', 'get');
     const cookieSetter = vi.spyOn(Document.prototype, 'cookie', 'set');
 
     expect(readProject()).toEqual({
@@ -139,8 +141,8 @@ describe('project context', () => {
     expect(setItem).not.toHaveBeenCalled();
     expect(removeItem).not.toHaveBeenCalled();
     expect(clear).not.toHaveBeenCalled();
+    expect(cookieRead).not.toHaveBeenCalled();
     expect(cookieSetter).not.toHaveBeenCalled();
-    expect(document.cookie).toBe(cookieBefore);
   });
 
   it('exposes only the documented module surface', () => {

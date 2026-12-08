@@ -25,102 +25,147 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-export interface BreadcrumbItem {
-  text:string;
-  href?:string;
-}
+import { useI18n } from '../i18n/useI18n';
+
+export type BreadcrumbItem =
+  | { href:string; text:string }
+  | string;
 
 export interface BreadcrumbProps {
   items:BreadcrumbItem[];
+
+  /**
+   * Names the section the current page belongs to, such as a settings menu's, and is shown
+   * in front of that page's title.
+   */
+  lastItemSection?:string | null;
 }
 
-const CRUMB_CLASS = 'spot-breadcrumbs--crumb';
-const LAST_CRUMB_CLASSES = 'spot-breadcrumbs--crumb spot-breadcrumbs--crumb_last';
+// Inlined rather than imported: the octicon data is published by the Angular octicons
+// package, which no module of the React tree may reach. This is the `d` of the arrow-left
+// icon's 16px glyph, drawn below at 16px square.
+const ARROW_LEFT_ICON_PATH = 'M7.78 12.53a.75.75 0 0 1-1.06 0L2.47 8.28a.75.75 0 0 1 0-1.06l4.25-4.25a.75.75 0 0 1 1.042.018.75.75 0 0 1 .018 1.042L4.81 7h7.44a.75.75 0 0 1 0 1.5H4.81l2.97 2.97a.75.75 0 0 1 0 1.06';
+
+/** A crumb is a link only when it carries both an href and a text; a bare string is its own text. */
+function isLink(item:BreadcrumbItem):item is { href:string; text:string } {
+  return typeof item === 'object' && item !== null && 'href' in item && 'text' in item;
+}
+
+/** A crumb's label: a link's text, the string itself, or nothing for an object carrying neither. */
+function getText(item:BreadcrumbItem):string {
+  if (isLink(item)) {
+    return item.text;
+  }
+
+  if (typeof item === 'string') {
+    return item;
+  }
+
+  return '';
+}
+
+/** Where a crumb leads, or null when it carries no destination of its own. */
+function getHref(item:BreadcrumbItem):string | null {
+  return isLink(item) ? item.href : null;
+}
+
+/** One identity per crumb, so a re-render keeps the existing nodes, as Angular's track does. */
+function keyOf(item:BreadcrumbItem, index:number):string {
+  return isLink(item) ? `link:${item.href}:${index}` : `text:${getText(item)}:${index}`;
+}
+
+/** A crumb leading on to the current page. A bare one points at the page itself. */
+function crumbLink(item:BreadcrumbItem) {
+  if (isLink(item)) {
+    return <a href={item.href} target="_top">{item.text}</a>;
+  }
+
+  return <a className="op-breadcrumbs--text" href="#" target="_top">{getText(item)}</a>;
+}
 
 /**
- * Spot sass marks the first crumb `_root`, and the two nearest the current page `_parent` and
- * `_grandparent`: those are the ones allowed to shrink and, on narrow screens, to disappear first.
+ * The page the user is on: marked with `aria-current` and never a link to itself. Its
+ * `href="#"` is the placeholder the Angular template emits, kept so the markup and the
+ * sass that styles `op-breadcrumbs--current` stay the same.
  */
-function crumbModifiers(index:number, count:number):string[] {
-  const modifiers:string[] = [];
-
-  if (index === 0) {
-    modifiers.push('spot-breadcrumbs--crumb_root');
-  }
-
-  if (index === count - 2) {
-    modifiers.push('spot-breadcrumbs--crumb_parent');
-  }
-
-  if (index === count - 3) {
-    modifiers.push('spot-breadcrumbs--crumb_grandparent');
-  }
-
-  return modifiers;
-}
-
-function crumbClasses(index:number, count:number):string {
-  return [CRUMB_CLASS, ...crumbModifiers(index, count)].join(' ');
-}
-
-/** Crumb label, plus the empty dots span the sass shows in its place on narrow screens. */
-function crumbLabel(text:string) {
+function currentCrumb(item:BreadcrumbItem, lastItemSection:string | null | undefined) {
   return (
-    <>
-      <span className="spot-breadcrumbs--crumb-action-item-text">{text}</span>
-      <span className="spot-breadcrumbs--crumb-action-item-dots" />
-    </>
+    <a className="op-breadcrumbs--current" href="#" aria-current="page" target="_self">
+      {lastItemSection ? <span className="op-breadcrumbs--section">{`${lastItemSection}: `}</span> : null}
+      <b>{getText(item)}</b>
+    </a>
   );
 }
 
 /**
- * Breadcrumb strip of the React page chrome.
+ * Breadcrumb strip of the React page chrome, reproducing the `op-breadcrumbs` component the
+ * calendar and the team planner render today.
  *
- * Purely presentational: it renders the labels and links the caller resolved and reads
- * no project, user or locale state of its own. The Angular template's collapsed marker,
- * shown in place of the second crumb when there are more than four, is not rendered:
- * the calendar and the team planner both pass exactly three crumbs.
+ * Purely presentational: it renders the crumbs the caller resolved and reads no project,
+ * user or locale state beyond the landmark's translated label. The last crumb names the page
+ * the user is on rather than linking anywhere, and no crumb carries an action of its own, so
+ * no crumb is rendered as a button.
+ *
+ * The markup is only half of the reproduction: `op-breadcrumbs.component.sass` reaches the
+ * page as Angular *component* styles, scoped to that component's own DOM, so it does not
+ * cover this markup. The switched view therefore needs those rules available globally, which
+ * is a change to the shared global stylesheets rather than to the React tree.
  */
-export function Breadcrumb({ items }:BreadcrumbProps) {
+export function Breadcrumb({ items, lastItemSection }:BreadcrumbProps) {
+  // Called before the empty guard, so the hook order stays the same on every render.
+  const { t } = useI18n();
+  const label = t('js.breadcrumb');
+
   if (items.length === 0) {
     return null;
   }
 
-  const count = items.length;
+  // The mobile variant offers one step back to the parent, which a single crumb has not.
+  const backItem = items.length > 1 ? items[items.length - 2] : null;
+  const backHref = backItem === null ? null : getHref(backItem);
 
   return (
-    // A nav landmark would need an accessible name, which means a translated label, and
-    // this component is given only the crumbs. The container keeps the spot class the
-    // Angular component applies to its own host element.
-    <div className="spot-breadcrumbs">
-      {items.map((item, index) => {
-        const key = `${index}:${item.text}`;
+    <div className="op-breadcrumbs">
+      <nav className="hidden-for-mobile" aria-label={label}>
+        <ol className="op-breadcrumbs--items">
+          {items.map((item, index) => (
+            <li
+              key={keyOf(item, index)}
+              className="op-breadcrumbs--item"
+              data-test-selector="op-breadcrumbs--item"
+            >
+              <span className="Truncate">
+                <span className="Truncate-text">
+                  {index === items.length - 1 ? currentCrumb(item, lastItemSection) : crumbLink(item)}
+                </span>
+              </span>
+            </li>
+          ))}
+        </ol>
+      </nav>
 
-        if (index === count - 1) {
-          return (
-            <div key={key} className={LAST_CRUMB_CLASSES} data-test-selector="op-breadcrumb">
-              <span className="spot-breadcrumbs--crumb-action-item-text" aria-current="page">{item.text}</span>
-            </div>
-          );
-        }
-
-        return (
-          <div key={key} className={crumbClasses(index, count)} data-test-selector="op-breadcrumb">
-            {item.href ? (
-              <a className="spot-link spot-breadcrumbs--crumb-action-item" href={item.href} title={item.text}>
-                {crumbLabel(item.text)}
+      <nav className="hidden-for-desktop" aria-label={label}>
+        {backItem === null ? null : (
+          <div className="op-breadcrumbs--mobile">
+            {backHref === null ? null : (
+              <a className="op-breadcrumbs--back" href={backHref} target="_top">
+                <svg
+                  className="octicon octicon-arrow-left"
+                  viewBox="0 0 16 16"
+                  width="16"
+                  height="16"
+                  fill="currentColor"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <path d={ARROW_LEFT_ICON_PATH} />
+                </svg>
+                {getText(backItem)}
               </a>
-            ) : (
-              <button type="button" className="spot-link spot-breadcrumbs--crumb-action-item" title={item.text}>
-                {crumbLabel(item.text)}
-              </button>
             )}
-            {/* The Angular template renders an octicon here, whose glyph and size come from the
-                Angular icon component; what remains is the divider slot the sass positions. */}
-            <span className="spot-breadcrumbs--crumb-divider" aria-hidden="true" />
           </div>
-        );
-      })}
+        )}
+      </nav>
     </div>
   );
 }
