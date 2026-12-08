@@ -1,0 +1,471 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+import {
+  useCallback, useEffect, useRef, useState,
+} from 'react';
+import type { CSSProperties, ReactElement } from 'react';
+import { apiFetch } from '../api/client';
+import { queryPath } from '../api/endpoints';
+import type { HalResourceShape } from '../api/hal';
+import type { QueryProps } from '../query/useQueryProps';
+import { useI18n } from '../i18n/useI18n';
+import { useToast } from '../components/Toast';
+import { SaveQueryModal, saveQuery } from './SaveQueryModal';
+import { IcalSharingModal } from './IcalSharingModal';
+
+/*
+ * The toolbar's settings button and the menu it opens: the one place the views save, rename and delete
+ * the query they show, plus the calendar's sharing action.
+ *
+ * The entry set is the one both views keep, because the entries the Angular menu hides for a table are
+ * hidden for the calendar and the planner as well: Save, Save as, Rename view, Delete, and Subscribe to
+ * calendar on the calendar only. Whether a user may act on the query arrives as a prop — nothing here
+ * reads a role, asks an authorisation service or infers a permission from the query document — and an
+ * entry the caller withholds is rendered `inactive` and does nothing when pressed, which is what the
+ * recorded specs click to prove the action is closed to that user.
+ */
+
+/** The trigger's id, which is how the settings-menu page object opens the menu. */
+const TRIGGER_ID = 'work-packages-settings-button';
+
+/** The menu's id: the page object's `dropdown_menu` and the sharing spec's `within` both select it. */
+const MENU_ID = 'settingsDropdown';
+
+const TRIGGER_CLASSES = 'button last work-packages-settings-button toolbar-icon';
+
+/** The decorative glyph the Angular trigger renders (`op-icon icon-classes="button--icon icon-show-more"`). */
+const TRIGGER_ICON_CLASSES = 'button--icon icon-show-more';
+
+const MENU_CLASSES = 'dropdown-relative dropdown -overflow-in-view';
+const MENU_LIST_CLASSES = 'dropdown-menu';
+const MENU_ITEM_CLASSES = 'menu-item';
+const MENU_ITEM_INACTIVE_CLASSES = 'menu-item inactive';
+const MENU_ITEM_ICON_CLASSES = 'icon-action-menu';
+
+/**
+ * The one property the Angular context-menu service sets that the stylesheet does not.
+ *
+ * `.dropdown` is `visibility: hidden` until that service has positioned the menu and switched it
+ * visible, so a menu React renders states its visibility itself. Everything else — the overlay box, its
+ * shadow and radius, the item padding and the muted colour of an `inactive` entry — comes from the shared
+ * dropdown classes both implementations use, which is why this needs no stylesheet of its own.
+ */
+const MENU_STYLE:CSSProperties = { visibility: 'visible' };
+
+/**
+ * The title field's `name` and the event that opens it for editing.
+ *
+ * Both are the names the Angular title component and the React toolbar title share
+ * (`selectableTitleIdentifier`, `triggerEditingEvent`), so "Rename view" drives either one. The field is
+ * reached through the document rather than imported because that is the only contract between a menu
+ * entry and a title that a page may have rendered in Angular.
+ */
+const TITLE_FIELD_SELECTOR = '[name="editable-toolbar-title"]';
+const TRIGGER_EDITING_EVENT = 'op:selectableTitle:trigger';
+
+const MORE_ACTIONS_KEY = 'js.button_more_actions';
+const SAVE_KEY = 'js.toolbar.settings.save';
+const SAVE_AS_KEY = 'js.toolbar.settings.save_as';
+const RENAME_KEY = 'js.toolbar.settings.page_settings';
+const DELETE_KEY = 'js.toolbar.settings.delete';
+const SHARE_CALENDAR_KEY = 'js.toolbar.settings.share_calendar';
+const SAVED_NOTICE_KEY = 'js.notice_successful_update';
+const DELETED_NOTICE_KEY = 'js.notice_successful_delete';
+const CONFIRM_DELETE_KEY = 'js.text_query_destroy_confirmation';
+const FAILURE_KEY = 'js.hal.error.general';
+
+export interface SettingsMenuProps {
+  /** The query the view shows: its identifier decides what Save does, its `update` link where it writes. */
+  query?:HalResourceShape;
+  /** The settings the view's URL carries, which a save projects onto the query. */
+  queryProps?:QueryProps;
+  /** Whether the user may change the query at all. When false the button itself is not rendered. */
+  canUpdateQuery:boolean;
+  /** Decided by the caller. Absent means the caller has not withheld the action. */
+  canDeleteQuery?:boolean;
+  /** Whether this view offers calendar sharing at all; the calendar does, the planner does not. */
+  showCalendarSharing?:boolean;
+  /** Decided by the caller. Absent means the caller has not withheld the action. */
+  canShareCalendar?:boolean;
+  onQuerySaved?:(query:HalResourceShape) => void;
+  onQueryDeleted?:() => void;
+}
+
+/** One rendered entry: its label, the glyph beside it, whether it is closed to this user, and its action. */
+interface MenuEntry {
+  key:string;
+  label:string;
+  icon:string;
+  inactive:boolean;
+  activate:() => void;
+}
+
+/** The fields of a document, read by key. */
+function fieldsOf(resource:HalResourceShape|undefined):Record<string, unknown> {
+  return (resource ?? {}) as Record<string, unknown>;
+}
+
+/** The identifier of a stored document, or `undefined` when it carries none. */
+function documentId(resource:HalResourceShape|undefined):string|undefined {
+  const value = fieldsOf(resource).id;
+
+  if (typeof value === 'string' && value !== '') {
+    return value;
+  }
+
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined;
+}
+
+/**
+ * Whether the query the view holds is one the API already stores.
+ *
+ * The same test the replaced menu applies: a document without an identifier, or with the placeholder
+ * identifier a not-yet-created resource carries, has nothing to write to and can only be saved under a
+ * name.
+ */
+function isPersistedQuery(query:HalResourceShape|undefined):boolean {
+  const id = documentId(query);
+
+  return id !== undefined && id !== 'new';
+}
+
+/**
+ * The settings button and its menu.
+ *
+ * Presentational about permissions and about the query: the view hands it the query document, the
+ * settings its URL carries and the decisions the Rails page already took, and it renders those. The only
+ * state it owns is whether the menu and its two dialogs are open, plus the single write in flight.
+ */
+export function SettingsMenu({
+  query,
+  queryProps,
+  canUpdateQuery,
+  canDeleteQuery = true,
+  showCalendarSharing = false,
+  canShareCalendar = true,
+  onQuerySaved,
+  onQueryDeleted,
+}:SettingsMenuProps):ReactElement | null {
+  const { t } = useI18n();
+  const toast = useToast();
+
+  const [open, setOpen] = useState(false);
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+  const [sharingDialogOpen, setSharingDialogOpen] = useState(false);
+
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  /** Whether a write this menu started is still running, so a second press cannot start another one. */
+  const writing = useRef(false);
+
+  // An unmount is the end of the menu's lifetime: a write still in flight is cancelled with it.
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const closeMenu = useCallback((returnFocusToTrigger = false):void => {
+    setOpen(false);
+
+    // The entries leave with the menu, so focus would otherwise be left on a node that no longer exists.
+    if (returnFocusToTrigger) {
+      triggerRef.current?.focus();
+    }
+  }, []);
+
+  // A menu closes on a press outside it and on Escape, and Escape hands focus back to the trigger.
+  useEffect(() => {
+    if (!open) {
+      return undefined;
+    }
+
+    const handlePointerDown = (event:MouseEvent):void => {
+      const { target } = event;
+
+      if (!(target instanceof Node)) {
+        return;
+      }
+
+      // A press on the trigger is the toggle's own press: closing here would shut the menu on the way to
+      // the click that reopens it, and a press on an entry is the action itself.
+      if (menuRef.current?.contains(target) === true || triggerRef.current?.contains(target) === true) {
+        return;
+      }
+
+      setOpen(false);
+    };
+
+    const handleKeyDown = (event:KeyboardEvent):void => {
+      if (event.key !== 'Escape') {
+        return;
+      }
+
+      // Escape belongs to the open menu; the view behind it must not react to the same key.
+      event.stopPropagation();
+      closeMenu(true);
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+
+    // The very functions that were added, so an unmounted menu leaves no listener behind to close one.
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open, closeMenu]);
+
+  /** Claim the one write slot, or report that another write already holds it. */
+  const beginWrite = ():AbortController|undefined => {
+    if (writing.current) {
+      return undefined;
+    }
+
+    writing.current = true;
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    return controller;
+  };
+
+  /** Save the settings of a query the API already stores: the one request a plain Save performs. */
+  const saveStoredQuery = async(storedQuery:HalResourceShape):Promise<void> => {
+    const controller = beginWrite();
+
+    if (controller === undefined) {
+      return;
+    }
+
+    try {
+      const saved = await saveQuery({ query: storedQuery, queryProps, signal: controller.signal });
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      toast.showSuccess(t(SAVED_NOTICE_KEY));
+      onQuerySaved?.(saved);
+    } catch (error) {
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      // A refused save reports the API's own message and leaves the view exactly as it was: nothing is
+      // navigated and nothing the user was looking at is replaced.
+      toast.showApiError(error, t(FAILURE_KEY));
+    } finally {
+      writing.current = false;
+    }
+  };
+
+  /** Delete the stored query: the one write this menu performs that removes a resource. */
+  const deleteStoredQuery = async(id:string):Promise<void> => {
+    const controller = beginWrite();
+
+    if (controller === undefined) {
+      return;
+    }
+
+    try {
+      await apiFetch<void>(queryPath(id), { method: 'DELETE', signal: controller.signal });
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      toast.showSuccess(t(DELETED_NOTICE_KEY));
+      onQueryDeleted?.();
+    } catch (error) {
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      // The query is still there, so the view stays where it is and the API's message states the refusal.
+      toast.showApiError(error, t(FAILURE_KEY));
+    } finally {
+      writing.current = false;
+    }
+  };
+
+  const openSaveDialog = ():void => {
+    closeMenu();
+    setSaveDialogOpen(true);
+  };
+
+  const save = ():void => {
+    closeMenu();
+
+    // A query the API does not store yet has nothing to write to, so Save asks for its name first; a
+    // stored one is saved in place, which is the distinction the replaced menu draws too.
+    if (query === undefined || !isPersistedQuery(query)) {
+      setSaveDialogOpen(true);
+
+      return;
+    }
+
+    void saveStoredQuery(query);
+  };
+
+  const rename = ():void => {
+    closeMenu();
+
+    // Dispatched on the title field and bubbling to the component that listens on its container, so the
+    // one event name opens the title for editing whichever implementation rendered it.
+    document.querySelector<HTMLElement>(TITLE_FIELD_SELECTOR)
+      ?.dispatchEvent(new CustomEvent(TRIGGER_EDITING_EVENT, { bubbles: true }));
+  };
+
+  const remove = ():void => {
+    closeMenu();
+
+    const id = documentId(query);
+
+    // The confirmation the replaced entry asks for. A declined confirmation ends the entry: nothing is
+    // requested and nothing the menu shows changes.
+    if (id === undefined || !window.confirm(t(CONFIRM_DELETE_KEY))) {
+      return;
+    }
+
+    void deleteStoredQuery(id);
+  };
+
+  const share = ():void => {
+    closeMenu();
+
+    if (!canShareCalendar) {
+      return;
+    }
+
+    setSharingDialogOpen(true);
+  };
+
+  // Nothing at all for a user who may not change the view: the planner shows no settings button without
+  // the update permission, and a placeholder would put a dead control on the page instead.
+  if (!canUpdateQuery) {
+    return null;
+  }
+
+  const entries:MenuEntry[] = [
+    {
+      key: 'save', label: t(SAVE_KEY), icon: 'icon-save', inactive: false, activate: save,
+    },
+    {
+      key: 'save-as', label: t(SAVE_AS_KEY), icon: 'icon-save', inactive: false, activate: openSaveDialog,
+    },
+    {
+      key: 'rename', label: t(RENAME_KEY), icon: 'icon-edit', inactive: false, activate: rename,
+    },
+    {
+      key: 'delete', label: t(DELETE_KEY), icon: 'icon-delete', inactive: !canDeleteQuery, activate: remove,
+    },
+  ];
+
+  if (showCalendarSharing) {
+    entries.push({
+      key: 'share-calendar',
+      label: t(SHARE_CALENDAR_KEY),
+      icon: 'icon-link',
+      inactive: !canShareCalendar,
+      activate: share,
+    });
+  }
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        id={TRIGGER_ID}
+        className={TRIGGER_CLASSES}
+        title={t(MORE_ACTIONS_KEY)}
+        aria-haspopup="true"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        {/* The Angular trigger renders nothing but this glyph and names the button through its title. */}
+        <span className={TRIGGER_ICON_CLASSES} aria-hidden="true" />
+      </button>
+
+      {open && (
+        <div ref={menuRef} id={MENU_ID} className={MENU_CLASSES} style={MENU_STYLE}>
+          <ul className={MENU_LIST_CLASSES} role="menu" aria-label={t(MORE_ACTIONS_KEY)}>
+            {entries.map((entry) => (
+              <li key={entry.key} role="none">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={entry.inactive ? MENU_ITEM_INACTIVE_CLASSES : MENU_ITEM_CLASSES}
+                  aria-disabled={entry.inactive}
+                  onClick={() => {
+                    // An entry closed to this user is still pressable, and pressing it reports that the
+                    // action is closed rather than removing the entry or disabling the press: the recorded
+                    // spec clicks the `inactive` entry and expects no dialog afterwards.
+                    if (entry.inactive) {
+                      return;
+                    }
+
+                    entry.activate();
+                  }}
+                >
+                  <span className={`${MENU_ITEM_ICON_CLASSES} ${entry.icon}`} aria-hidden="true" />
+                  {/* The label is a text child, so a translated title is never parsed as markup. */}
+                  <span>{entry.label}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* The dialogs belong to the menu that opens them and unmount with it, so nothing typed into one
+          outlives the view. */}
+      <SaveQueryModal
+        open={saveDialogOpen}
+        query={query}
+        queryProps={queryProps}
+        onClose={() => setSaveDialogOpen(false)}
+        onSaved={onQuerySaved}
+      />
+
+      {showCalendarSharing
+        ? (
+          <IcalSharingModal
+            open={sharingDialogOpen}
+            query={query}
+            onClose={() => setSharingDialogOpen(false)}
+          />
+        )
+        : null}
+    </>
+  );
+}
+

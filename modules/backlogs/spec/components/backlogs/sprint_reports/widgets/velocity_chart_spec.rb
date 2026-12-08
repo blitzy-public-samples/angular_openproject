@@ -54,7 +54,7 @@ RSpec.describe Backlogs::SprintReports::Widgets::VelocityChart, type: :component
   subject(:rendered_component) { render_inline(described_class.new(sprint, project)) }
 
   def chart_data
-    JSON.parse(rendered_component.at("opce-velocity-chart")["chart-data"])
+    JSON.parse(rendered_component.at("op-react-velocity-chart")["chart-data"])
   end
 
   it "renders the widget title" do

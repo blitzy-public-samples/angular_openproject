@@ -26,7 +26,7 @@
 //++
 
 import {
-  act, fireEvent, render, waitFor,
+  act, cleanup, fireEvent, render, waitFor,
 } from '@testing-library/react';
 import { createElement } from 'react';
 import {
@@ -54,6 +54,25 @@ const ADD_FILTER_VALUE = '.advanced-filters--add-filter-value';
 const AUTOCOMPLETER = 'opce-autocompleter';
 const CSRF_SELECTOR = 'meta[name="csrf-token"]';
 
+/**
+ * The filters the Team Planner hides, exactly as its page passes them: the assignees it models as
+ * lanes, the date window it owns and the role filters it sets on the user's behalf. The feature spec
+ * asserts the same seven are not offered, so the panel is mounted here with that list as a prop.
+ */
+const TEAM_PLANNER_HIDDEN_FILTERS = [
+  'assignee',
+  'startDate',
+  'dueDate',
+  'memberOfGroup',
+  'assignedToRole',
+  'assigneeOrGroup',
+  'project',
+];
+
+/** A filter name a user or an API could carry, holding markup nobody should build (AAP 0.11.4). */
+const HOSTILE_FILTER_NAME = '<img src=x onerror="window.__filterContainerPwned = true">';
+const PWNED_FLAG = '__filterContainerPwned';
+
 /** The query schema the panel reads the filters it can add from. */
 const SCHEMA_HREF = '/api/v3/queries/schema';
 /** The schema of one applied filter, which each row reads for its operators. */
@@ -65,6 +84,8 @@ const IS_OPERATOR = '/api/v3/queries/operators/%3D';
 
 interface FilterEntry {
   id:string;
+  /** The name the document carries, which is the text the row shows; it defaults to the id. */
+  name?:string;
   /** The operator the applied filter holds. */
   operator?:string;
   /** Its values, in the shape the filter instance document carries them. */
@@ -89,8 +110,9 @@ function queryOf(entries:FilterEntry[], schemaHref:string|null = SCHEMA_HREF) {
     _links: schemaHref === null ? {} : { schema: { href: schemaHref } },
     _embedded: {
       filters: entries.map((entry) => ({
+        name: entry.name ?? entry.id,
         _links: {
-          filter: filterLink(entry.id, entry.id),
+          filter: filterLink(entry.id, entry.name ?? entry.id),
           operator: { href: entry.operator ?? STATUS_OPERATOR },
           schema: { href: `${INSTANCE_SCHEMA_PREFIX}${entry.id}` },
         },
@@ -218,6 +240,8 @@ type MountOptions = Partial<FilterContainerProps> & Responses;
 
 interface MountedContainer {
   container:HTMLElement;
+  /** The node the panel and the toast region of its provider are rendered into. */
+  root:HTMLElement;
   onFiltersChange:ReturnType<typeof vi.fn>;
   rerender:(props:Partial<FilterContainerProps>) => Promise<void>;
 }
@@ -255,7 +279,9 @@ async function mountContainer({
     await settle();
   };
 
-  return { container, onFiltersChange, rerender };
+  return {
+    container, root: view.container, onFiltersChange, rerender,
+  };
 }
 
 /** The filters an edit reported, which is the part of the settings every panel edit touches. */
@@ -299,8 +325,12 @@ describe('FilterContainer', () => {
   });
 
   afterEach(() => {
+    // Every case shares one browser page, so the trees it mounted and the meta tag it rendered are
+    // removed here rather than left for the next case to count.
+    cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    delete (window as unknown as Record<string, unknown>)[PWNED_FLAG];
     document.querySelectorAll(CSRF_SELECTOR).forEach((node) => node.remove());
   });
 
@@ -322,6 +352,18 @@ describe('FilterContainer', () => {
 
     const loaded = await mountContainer({ visible: false, query: queryOf([]) });
     expect(loaded.container.classList.contains(LOADED_CLASS)).toBe(true);
+  });
+
+  it('offers the add-filter row while the query is still loading', async () => {
+    const { container } = await mountContainer({ query: queryOf([]), loading: true });
+
+    // The filter page object opens the panel by waiting for this row and only then asserts what is
+    // absent, so the row cannot depend on the query having arrived.
+    expect(container.querySelector('#query_form_content')).not.toBeNull();
+    expect(container.querySelector('li.advanced-filters--add-filter')).not.toBeNull();
+    expect(container.querySelector(ADD_FILTER_VALUE)).not.toBeNull();
+    // Still unmarked as loaded, which is how the page knows the filters are not final yet.
+    expect(container.classList.contains(LOADED_CLASS)).toBe(false);
   });
 
   it('renders the form content, the filter fieldset and the selected-filters legend when it is open', async () => {
@@ -406,6 +448,27 @@ describe('FilterContainer', () => {
     expect(container.querySelectorAll('li.op-query-filter')).toHaveLength(2);
   });
 
+  it('hides exactly the filters the view names and keeps every other row', async () => {
+    const { container } = await mountContainer({
+      query: queryOf([
+        { id: 'status' },
+        { id: 'author' },
+        ...TEAM_PLANNER_HIDDEN_FILTERS.map((id) => ({ id })),
+      ]),
+      hiddenFilters: TEAM_PLANNER_HIDDEN_FILTERS,
+    });
+
+    TEAM_PLANNER_HIDDEN_FILTERS.forEach((id) => {
+      expect(container.querySelector(`#filter_${id}`)).toBeNull();
+    });
+
+    // The list removes what it was given and nothing else, so the two filters it was not told about
+    // keep their rows.
+    expect(container.querySelector('#filter_status')).not.toBeNull();
+    expect(container.querySelector('#filter_author')).not.toBeNull();
+    expect(container.querySelectorAll('li.op-query-filter')).toHaveLength(2);
+  });
+
   it('skips a filter that still holds an unfilled template', async () => {
     const { container } = await mountContainer({
       query: queryOf([{ id: 'status' }, { id: 'parent', values: [{ href: '/api/v3/work_packages/{id}' }] }]),
@@ -413,6 +476,21 @@ describe('FilterContainer', () => {
 
     expect(container.querySelector('#filter_status')).not.toBeNull();
     expect(container.querySelector('#filter_parent')).toBeNull();
+  });
+
+  it('renders a filter name that looks like markup as text and builds nothing from it', async () => {
+    const { container } = await mountContainer({
+      query: queryOf([{ id: 'status', name: HOSTILE_FILTER_NAME }]),
+    });
+
+    const name = container.querySelector('#filter_status .advanced-filters--filter-name span');
+
+    // The name reaches the row as a text child and as an attribute value, never as markup.
+    expect(name?.textContent).toBe(HOSTILE_FILTER_NAME);
+    expect(name?.getAttribute('title')).toBe(HOSTILE_FILTER_NAME);
+    expect(container.querySelector('img')).toBeNull();
+    // With no element built from the value, its handler had nothing to run on.
+    expect((window as unknown as Record<string, unknown>)[PWNED_FLAG]).toBeUndefined();
   });
 
   it('drops a filter the query schema no longer publishes, once the schema has arrived', async () => {
@@ -485,7 +563,7 @@ describe('FilterContainer', () => {
   });
 
   it('keeps the add-filter row when the schema cannot be read', async () => {
-    const { container, onFiltersChange } = await mountContainer({
+    const { container, root, onFiltersChange } = await mountContainer({
       query: queryOf([{ id: 'status' }]),
       failing: true,
     });
@@ -496,6 +574,12 @@ describe('FilterContainer', () => {
     expect(container.querySelector('#filter_status')).not.toBeNull();
     expect(offeredFilters(container)).toEqual([]);
     expect(onFiltersChange).not.toHaveBeenCalled();
+
+    // The panel reports nothing of its own — the messaging belongs to the view's toast — so the one
+    // banner on the page is the row's failed read, reported once for the one row.
+    await waitFor(() => {
+      expect(root.querySelectorAll('.op-toast.-error')).toHaveLength(1);
+    });
   });
 
   it('reports the operator a row was switched to', async () => {

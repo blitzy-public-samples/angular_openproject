@@ -1,0 +1,685 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+import {
+  useCallback, useEffect, useRef, useState,
+} from 'react';
+import type { ReactElement, RefCallback } from 'react';
+import type { HalResourceShape } from '../api/hal';
+import { saveQuery } from '../chrome/SaveQueryModal';
+import { useToast } from '../components/Toast';
+import { usePageContext } from '../context/pageContext';
+import { useI18n } from '../i18n/useI18n';
+import type { QueryProps, QueryPropsFilter } from '../query/useQueryProps';
+
+/*
+ * The Team Planner's assignee controls, and the write that puts a changed assignee list on the query.
+ *
+ * The file replaces `team-planner/assignee/add-assignee.component.{ts,html}`, both add affordances of
+ * `team-planner.component.html` and the lane's remove button, and it exposes them as three pieces the
+ * planner composes, because the planner decides where each one sits:
+ *
+ *   AddAssigneeButton       the footer link and the empty state's primary button. Both open the add
+ *                           row, so both are the same control told which shape to render.
+ *   AssigneeAutocompleter   the search field shown while an assignee is being added. It hosts the
+ *                           registered Angular element, which is the only thing that searches users:
+ *                           a principal search needs the API client's filter building and the
+ *                           ng-select markup the feature specs drive, and both live in that element.
+ *   AssigneeRemoveButton    the remove control of one lane, addressed by the principal's id.
+ *
+ * DOM contract. The planner's page object drives exactly these hooks, so they are the file's public
+ * surface as much as its exports are:
+ *
+ *   [data-test-selector="tp-assignee-add-button"]          footer "Assignee" link (also a tour selector)
+ *   [data-test-selector="op-team-planner--empty-state-button"]  empty state's primary button
+ *   [data-test-selector="tp-add-assignee"] input           the search field, a descendant of the host
+ *   [data-qa-remove-assignee="<principal id>"]             the lane's remove button
+ *
+ * The write path. `useAssigneeFilterSave` owns the one write these controls perform, and it is a
+ * query save through `../chrome/SaveQueryModal`: the query form projects the settings the view would
+ * send, and the write follows the form's own actions, so no address is built here. No endpoint
+ * beyond the element's principal search and that save is reached, and no permission is evaluated:
+ * whether the query may be written is the `canUpdateQuery` the caller derived from the query's own
+ * links.
+ *
+ * Two things about the write are worth stating, because they are decisions rather than details:
+ *
+ * 1. A filter change is applied to the caller's props before the server answers and taken back if it
+ *    refuses, which is the optimistic behaviour the planner needs; the caller applies and reverts the
+ *    props through `onChange`, because it is the caller that owns the URL those props live in.
+ * 2. A query that has not been saved yet is not written. `saveQuery` treats a supplied name as a
+ *    request to create a query, so saving a filter change on the `/team_planners/new` page would add
+ *    a planner to the database as a side effect of adding an assignee — a change in what the user
+ *    ends up with. On that page the filter is applied through `onChange` alone, which is where the
+ *    unsaved planner keeps its settings, and the same success is reported.
+ *
+ * The assignee filter holds principals, and `query_props` carries them as ids: the helper below adds
+ * the principal's id and recognises an existing value by its id, its href or the id the href ends
+ * with, so a list written by either side is read the same way.
+ */
+
+/** The filter whose values are the planner's assignees, spelled as the API names it. */
+export const ASSIGNEE_FILTER_NAME = 'assignee';
+
+/** The one principal a control of this file is about. */
+export interface PlannerPrincipal {
+  /** The principal's id, which is the value an `assignee` filter carries. */
+  id:string;
+  /** The principal's display name, rendered as text wherever it is shown. */
+  name:string;
+  /** The principal's own API address, which is what a lane identifies it by. */
+  href:string;
+}
+
+/** The operator a filter this file creates writes, the one the API reads as "equals". */
+const ASSIGNEE_OPERATOR = '=';
+
+/** The operator that excludes the listed values, used to leave out the assignees already shown. */
+const EXCLUDE_OPERATOR = '!';
+
+/** The filter that limits a principal search to one project's members. */
+const MEMBER_FILTER_NAME = 'member';
+
+/** The filter that keeps named principals out of a search's answer. */
+const ID_FILTER_NAME = 'id';
+
+/** The label of the footer control and of the empty state's button, as the Angular view read it. */
+const ADD_LABEL_KEY = 'js.team_planner.add_assignee';
+
+/** The accessible name of a lane's remove control. */
+const REMOVE_LABEL_KEY = 'js.team_planner.remove_assignee';
+
+/** What a successful filter change reports, the message the replaced view showed on a reload. */
+const SUCCESS_KEY = 'js.notice_successful_update';
+
+/** What a failed filter change reports when the failure carries no message of its own. */
+const FAILURE_KEY = 'js.hal.error.general';
+
+/** The footer control's classes: a link, as the Angular footer rendered it. */
+const ADD_BUTTON_CLASSES = 'spot-link';
+
+/** The empty state's button, class for class as the Angular template rendered it. */
+const EMPTY_STATE_BUTTON_CLASSES = 'op-team-planner--empty-state-button button -primary';
+
+/** The footer control's test selector, which the page object also uses as its tour selector. */
+const ADD_BUTTON_SELECTOR = 'tp-assignee-add-button';
+
+/** The empty state's test selector. The Angular button carried no tour selector and this one does not. */
+const EMPTY_STATE_BUTTON_SELECTOR = 'op-team-planner--empty-state-button';
+
+/** The add glyph both add controls show. */
+const ADD_ICON_CLASSES = 'icon-add button--icon';
+
+/** The text span of both add controls, which is what carries the label. */
+const BUTTON_TEXT_CLASSES = 'button--text';
+
+/** The lane's remove control. */
+const REMOVE_BUTTON_CLASSES = 'tp-assignee--remove';
+
+/** The remove glyph, an element rather than markup built from data. */
+const REMOVE_ICON_CLASSES = 'icon-remove';
+
+/** The selector the search field is found by, and the only element of this file carrying it. */
+const AUTOCOMPLETER_SELECTOR = 'tp-add-assignee';
+
+/**
+ * The resource the hosted element searches. `assignee` filter values are principals, and `users` is
+ * the collection a planner's lanes are drawn from.
+ */
+const AUTOCOMPLETER_RESOURCE = 'users';
+
+/** The change the element reports when a principal is picked, as Angular surfaces its outputs. */
+const CHANGE_EVENT = 'change';
+
+/** The `data-*` attributes of a hosted element are JSON, so `true` travels as the JSON value. */
+const TRUE_ATTRIBUTE = 'true';
+
+/**
+ * The values of a filter as strings.
+ *
+ * A parsed `query_props` payload has already put a bare value into list form; a payload written by
+ * another version of the view may not have, so both forms are read here rather than in every caller.
+ */
+function filterValues(filter:QueryPropsFilter|undefined):string[] {
+  const values = filter?.v;
+
+  if (values === undefined || values === null) {
+    return [];
+  }
+
+  const list = Array.isArray(values) ? values as unknown[] : [values];
+
+  return list.map((value) => (typeof value === 'string' ? value : String(value)));
+}
+
+/** The last path segment of an address: the id a principal link ends with. */
+function idFromHref(href:string):string {
+  const withoutFragment = href.replace(/[?#].*$/, '').replace(/\/+$/, '');
+
+  return withoutFragment.slice(withoutFragment.lastIndexOf('/') + 1);
+}
+
+/**
+ * Whether a filter value names the given principal.
+ *
+ * `query_props` carries an assignee as an id, while a lane carries the principal's own address, so a
+ * value is matched against both and against the id the address ends with. Anything else — a value
+ * of another shape an older payload wrote — is not the principal.
+ */
+function namesPrincipal(value:string, id:string, href:string):boolean {
+  if (value === href) {
+    return true;
+  }
+
+  if (id === '') {
+    return false;
+  }
+
+  return value === id || value.endsWith(`/${id}`);
+}
+
+/** The props with the filter at `index` replaced, keeping every other filter and its own position. */
+function withFilterAt(props:QueryProps, filters:QueryPropsFilter[], index:number, filter:QueryPropsFilter):QueryProps {
+  return {
+    ...props,
+    f: filters.map((existing, position) => (position === index ? filter : existing)),
+  };
+}
+
+/**
+ * The props that hold the principal as an assignee.
+ *
+ * The filter is created when the query has none and extended when it has one, and the principal is
+ * only added once: a query that already names it is handed back untouched, so an add that would
+ * change nothing also writes nothing. The props are never mutated, because the caller compares the
+ * object it holds with the one returned here to decide whether anything changed.
+ */
+export function addAssigneeToQueryProps(props:QueryProps, principal:PlannerPrincipal):QueryProps {
+  const filters = props.f ?? [];
+  const index = filters.findIndex((filter) => filter.n === ASSIGNEE_FILTER_NAME);
+  const values = filterValues(index === -1 ? undefined : filters[index]);
+
+  if (values.some((value) => namesPrincipal(value, principal.id, principal.href))) {
+    return props;
+  }
+
+  const nextValues = [...values, principal.id];
+
+  if (index === -1) {
+    return {
+      ...props,
+      f: [...filters, { n: ASSIGNEE_FILTER_NAME, o: ASSIGNEE_OPERATOR, v: nextValues }],
+    };
+  }
+
+  return withFilterAt(props, filters, index, { ...filters[index], v: nextValues });
+}
+
+/**
+ * The props without the principal as an assignee.
+ *
+ * The last assignee takes the whole filter with it, as the replaced view removed it: a query that
+ * carries an `assignee` filter with no values would ask the API for work packages assigned to
+ * nobody, which is not what removing the final lane means. A principal the filter does not name is
+ * handed back untouched, for the same reason an add of a known principal is.
+ */
+export function removeAssigneeFromQueryProps(props:QueryProps, href:string):QueryProps {
+  const filters = props.f ?? [];
+  const index = filters.findIndex((filter) => filter.n === ASSIGNEE_FILTER_NAME);
+
+  if (index === -1) {
+    return props;
+  }
+
+  const id = idFromHref(href);
+  const values = filterValues(filters[index]);
+  const remaining = values.filter((value) => !namesPrincipal(value, id, href));
+
+  if (remaining.length === values.length) {
+    return props;
+  }
+
+  if (remaining.length === 0) {
+    return { ...props, f: filters.filter((_filter, position) => position !== index) };
+  }
+
+  return withFilterAt(props, filters, index, { ...filters[index], v: remaining });
+}
+
+/**
+ * The two shapes of the "add assignee" affordance.
+ *
+ * The footer shows a link and the empty state shows a primary button, exactly as the replaced view
+ * rendered them, so one control renders both and the caller says which it needs where.
+ */
+export interface AddAssigneeButtonProps {
+  /** The text of the control. Defaults to the translated label both affordances carried. */
+  label?:string;
+  /** `link` for the footer, `primary` for the empty state's button. */
+  variant?:'link'|'primary';
+  /** Renders the control unusable, e.g. while the query behind it may not be written. */
+  disabled?:boolean;
+  /** Opens the row where a principal is searched for. */
+  onActivate:() => void;
+}
+
+/**
+ * The control that opens the add row.
+ *
+ * It writes nothing and fetches nothing: it is the affordance, and the planner decides where each
+ * of its shapes belongs. The footer keeps the tour selector the Angular footer carried, and the
+ * empty state keeps the selector of its own button, because the page object accepts either when it
+ * looks for a way in.
+ */
+export function AddAssigneeButton({
+  label, variant = 'link', disabled = false, onActivate,
+}:AddAssigneeButtonProps):ReactElement {
+  const { t } = useI18n();
+  const primary = variant === 'primary';
+  const text = label ?? t(ADD_LABEL_KEY);
+
+  return (
+    <button
+      type="button"
+      className={primary ? EMPTY_STATE_BUTTON_CLASSES : ADD_BUTTON_CLASSES}
+      data-test-selector={primary ? EMPTY_STATE_BUTTON_SELECTOR : ADD_BUTTON_SELECTOR}
+      data-tour-selector={primary ? undefined : ADD_BUTTON_SELECTOR}
+      disabled={disabled}
+      onClick={onActivate}
+    >
+      <span className={ADD_ICON_CLASSES} aria-hidden="true" />
+      {/* The label is a text child, so a caller's wording is never parsed as markup. */}
+      <span className={BUTTON_TEXT_CLASSES}>{text}</span>
+    </button>
+  );
+}
+
+/** Props of {@link AssigneeAutocompleter}: the project to search in and what is already placed. */
+export interface AssigneeAutocompleterProps {
+  /** The project the search is limited to. The page's own project when absent. */
+  projectId?:string;
+  /** The principals the planner already holds, which the search leaves out of its answer. */
+  alreadySelectedIds:string[];
+  /** Reports the principal the user picked. */
+  onSelect:(principal:PlannerPrincipal) => void;
+}
+
+/** One filter of the search, in the shape the hosted element reads from its `filters` input. */
+interface AutocompleterFilter {
+  name:string;
+  operator:string;
+  values:string[];
+}
+
+/**
+ * The filters the search is given: the project's members, less the principals already placed.
+ *
+ * The replaced Angular component dropped the principals it already held from the answer it received,
+ * which is only possible while the view does the searching. Here the element searches, so the same
+ * exclusion is expressed where the API can apply it — as an `id !` filter — and the answer arrives
+ * already narrowed. The `member` filter keeps the search inside the project the planner runs in, as
+ * the Angular component's own filter did; a planner without a project searches every principal.
+ */
+function assigneeSearchFilters(projectId:string, alreadySelectedIds:string[]):AutocompleterFilter[] {
+  const filters:AutocompleterFilter[] = [];
+
+  if (projectId !== '') {
+    filters.push({ name: MEMBER_FILTER_NAME, operator: ASSIGNEE_OPERATOR, values: [projectId] });
+  }
+
+  const excluded = alreadySelectedIds.filter((id) => id !== '');
+
+  if (excluded.length > 0) {
+    filters.push({ name: ID_FILTER_NAME, operator: EXCLUDE_OPERATOR, values: excluded });
+  }
+
+  return filters;
+}
+
+/** The object view of a value, for reading a payload whose shape is not known yet. */
+function asRecord(value:unknown):Record<string, unknown>|undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+/** A `data-*` attribute value: the element parses each of its inputs as JSON. */
+function jsonAttribute(value:unknown):string {
+  return JSON.stringify(value) ?? 'null';
+}
+
+/** A string field of a payload, or `''` when it carries anything else there. */
+function readString(record:Record<string, unknown>, key:string):string {
+  const value = record[key];
+
+  return typeof value === 'string' ? value : '';
+}
+
+/**
+ * The principal a change reports, or `undefined` when the value names none.
+ *
+ * The element reports the resource it selected, whose `id`, `name` and `href` are the three things a
+ * lane needs. A value without an id, or without an address to remove it by later, names nothing that
+ * could be filtered on or taken away again, so it is ignored rather than turned into a half-known
+ * principal.
+ */
+function principalFromDetail(detail:unknown):PlannerPrincipal|undefined {
+  const record = asRecord(detail);
+
+  if (record === undefined) {
+    return undefined;
+  }
+
+  const rawId = record.id;
+  const id = typeof rawId === 'number' ? String(rawId) : readString(record, 'id');
+  const href = readString(record, 'href');
+
+  if (id === '' || href === '') {
+    return undefined;
+  }
+
+  return { id, href, name: readString(record, 'name') };
+}
+
+/** What listening to a hosted element needs: the reference to bind, and the element once it exists. */
+interface CustomElementBinding<T extends HTMLElement> {
+  ref:RefCallback<T>;
+  element:T|null;
+}
+
+/**
+ * Calls `handler` with the `detail` of a custom event the hosted element dispatches.
+ *
+ * The listener is attached to the element React rendered and removed by the very reference that
+ * added it, so an element that is replaced — which is how a changed input reaches one, since these
+ * elements read their attributes once — takes its listener with it and leaves nothing on the page.
+ * The handler is kept in a ref so that a caller's fresh closure does not re-attach the listener.
+ */
+function useCustomElementEvent<T extends HTMLElement>(
+  eventName:string,
+  handler:(detail:unknown) => void,
+):CustomElementBinding<T> {
+  const [element, setElement] = useState<T|null>(null);
+  const handlerRef = useRef(handler);
+
+  useEffect(() => {
+    handlerRef.current = handler;
+  }, [handler]);
+
+  useEffect(() => {
+    if (element === null) {
+      return undefined;
+    }
+
+    const listener = (event:Event):void => {
+      handlerRef.current((event as CustomEvent<unknown>).detail);
+    };
+
+    element.addEventListener(eventName, listener);
+
+    return () => {
+      element.removeEventListener(eventName, listener);
+    };
+  }, [element, eventName]);
+
+  const ref = useCallback((node:T|null) => {
+    setElement(node);
+  }, []);
+
+  return { ref, element };
+}
+
+/**
+ * The search field the planner shows while an assignee is being added.
+ *
+ * The field itself is the registered `opce-autocompleter` element: it searches principals through
+ * the API with the filters above and renders the ng-select markup the feature specs drive, so the
+ * search is not reimplemented here. The element reads its inputs once, when it is created, which is
+ * why the filter list is its `key` as well: a list that changes — because another assignee was
+ * added from elsewhere, or the project changed — reaches the element as new inputs, i.e. as a new
+ * element, instead of being silently ignored.
+ */
+export function AssigneeAutocompleter({
+  projectId, alreadySelectedIds, onSelect,
+}:AssigneeAutocompleterProps):ReactElement {
+  const { project } = usePageContext();
+  const scope = projectId ?? project?.id ?? '';
+
+  // Compared as a string, so an array the caller rebuilt on this render does not remount the
+  // element while the filters it describes are the same.
+  const filters = JSON.stringify(assigneeSearchFilters(scope, alreadySelectedIds));
+
+  const { ref } = useCustomElementEvent<HTMLElement>(CHANGE_EVENT, (detail) => {
+    const principal = principalFromDetail(detail);
+
+    if (principal !== undefined) {
+      onSelect(principal);
+    }
+  });
+
+  return (
+    <opce-autocompleter
+      ref={ref}
+      key={filters}
+      data-test-selector={AUTOCOMPLETER_SELECTOR}
+      data-resource={jsonAttribute(AUTOCOMPLETER_RESOURCE)}
+      data-fetch-data-directly={TRUE_ATTRIBUTE}
+      data-default-data={TRUE_ATTRIBUTE}
+      data-filters={filters}
+    />
+  );
+}
+
+/** Props of {@link AssigneeRemoveButton}. */
+export interface AssigneeRemoveButtonProps {
+  /** The principal whose lane this control removes. */
+  principal:PlannerPrincipal;
+  /** Removes the principal from the assignee filter, given its address. */
+  onRemove:(href:string) => void;
+  /** Renders the control unusable, e.g. while the query behind it may not be written. */
+  disabled?:boolean;
+}
+
+/**
+ * The remove control of one lane.
+ *
+ * It is addressed by the principal's id, which is what the planner's page object clicks, and named
+ * for assistive technology by the translated label the lane's button has always carried. The
+ * principal's own name is the lane header's to render, not this control's.
+ */
+export function AssigneeRemoveButton({
+  principal, onRemove, disabled = false,
+}:AssigneeRemoveButtonProps):ReactElement {
+  const { t } = useI18n();
+
+  return (
+    <button
+      type="button"
+      className={REMOVE_BUTTON_CLASSES}
+      data-qa-remove-assignee={principal.id}
+      aria-label={t(REMOVE_LABEL_KEY)}
+      disabled={disabled}
+      onClick={() => onRemove(principal.href)}
+    >
+      <span className={REMOVE_ICON_CLASSES} aria-hidden="true" />
+    </button>
+  );
+}
+
+/**
+ * What the write path is given: the query the change belongs to, and the rights the caller read.
+ */
+export interface UseAssigneeFilterSaveOptions {
+  /** The query document the view holds. The save follows its own links, so nothing is built here. */
+  query:HalResourceShape|undefined;
+  /** The settings the view's URL carries, which the change is applied to and written from. */
+  queryProps:QueryProps;
+  /**
+   * The name the view shows for the query.
+   *
+   * The write takes the name from the query document rather than from here, because a name supplied
+   * to the save is what turns it into a creation: a change to a saved query must not carry one.
+   */
+  queryName:string;
+  /** Whether the query may be written, as the caller read it from the query's own links. */
+  canUpdateQuery:boolean;
+  /**
+   * Applies the props to the view, and puts the previous ones back when the write fails.
+   *
+   * This is the optimistic channel: the caller owns the props and the URL they live in, so it is the
+   * only one that can show a new assignee before the server answers and take it back after a
+   * refusal. Without it the change is still written, but nothing on screen moves until the caller
+   * reads the query again.
+   */
+  onChange?:(props:QueryProps) => void;
+  /** The save to perform. `saveQuery` unless a spec hands in its own. */
+  saveImpl?:typeof saveQuery;
+}
+
+/** What the write path reports back. */
+export interface UseAssigneeFilterSaveResult {
+  /** Adds the principal to the assignee filter and writes the result. */
+  addAssignee:(principal:PlannerPrincipal) => Promise<void>;
+  /** Removes the principal, and the whole filter along with the last one. */
+  removeAssignee:(href:string) => Promise<void>;
+  /** Whether a write is in flight. */
+  isPending:boolean;
+  /** What the last write failed with, or `null` when it has not failed. */
+  error:unknown;
+}
+
+/** The id of a saved document, or `undefined` when it was never saved. */
+function persistedQueryId(query:HalResourceShape|undefined):string|undefined {
+  const value = (query as { id?:unknown }|undefined)?.id;
+
+  if (typeof value === 'string' && value !== '') {
+    return value;
+  }
+
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined;
+}
+
+/**
+ * The optimistic write path of the planner's assignee filter.
+ *
+ * An add and a remove are the same write with a different helper: the new props are applied to the
+ * view at once, the previous ones are held until the answer arrives, a refusal puts exactly those
+ * back and reports the API's own message, and a save that went through reports the success the
+ * replaced view reported after its reload. Nothing else is recorded on this side — the query the API
+ * writes is its own record.
+ *
+ * Two cases write nothing:
+ *
+ * - The settings are already what was asked for, e.g. a principal that is already an assignee. The
+ *   helpers hand back the very object they were given, which is what is compared here.
+ * - The query has never been saved. `saveQuery` reads a supplied name as a request to create a
+ *   query, so writing a filter change on the `/team_planners/new` page would add a planner to the
+ *   database as a side effect of adding an assignee; the unpersisted planner keeps its settings in
+ *   the URL, which is where `onChange` puts them. The success is reported because the filter did
+ *   change, which is the whole of what the user sees.
+ */
+export function useAssigneeFilterSave(options:UseAssigneeFilterSaveOptions):UseAssigneeFilterSaveResult {
+  const {
+    query, queryProps, canUpdateQuery, onChange, saveImpl = saveQuery,
+  } = options;
+  const { t } = useI18n();
+  const toast = useToast();
+  const [inFlight, setInFlight] = useState(0);
+  const [error, setError] = useState<unknown>(null);
+
+  // The props the next change builds on. A change is applied to the caller's props as soon as it is
+  // made, so a second change made before the first answer arrives has to build on the first rather
+  // than on the render both were made from.
+  const latestProps = useRef<QueryProps>(queryProps);
+
+  useEffect(() => {
+    latestProps.current = queryProps;
+  }, [queryProps]);
+
+  const write = useCallback(async (next:QueryProps, previous:QueryProps):Promise<void> => {
+    setError(null);
+    setInFlight((count) => count + 1);
+
+    try {
+      await saveImpl({ query, queryProps: next, saveAs: false, publicQuery: false });
+      toast.showSuccess(t(SUCCESS_KEY));
+    } catch (failure) {
+      latestProps.current = previous;
+      onChange?.(previous);
+      setError(failure);
+      toast.showApiError(failure, t(FAILURE_KEY));
+    } finally {
+      setInFlight((count) => count - 1);
+    }
+  }, [saveImpl, query, onChange, toast, t]);
+
+  const apply = useCallback((change:(props:QueryProps) => QueryProps):Promise<void> => {
+    // A query the caller may not write is left exactly as it is: the decision is the caller's, read
+    // from the query's own links, and nothing here re-derives it.
+    if (!canUpdateQuery) {
+      return Promise.resolve();
+    }
+
+    const previous = latestProps.current;
+    const next = change(previous);
+
+    if (next === previous) {
+      return Promise.resolve();
+    }
+
+    latestProps.current = next;
+    onChange?.(next);
+
+    if (persistedQueryId(query) === undefined) {
+      toast.showSuccess(t(SUCCESS_KEY));
+
+      return Promise.resolve();
+    }
+
+    return write(next, previous);
+  }, [canUpdateQuery, onChange, query, toast, t, write]);
+
+  const addAssignee = useCallback(
+    (principal:PlannerPrincipal):Promise<void> => apply(
+      (props) => addAssigneeToQueryProps(props, principal),
+    ),
+    [apply],
+  );
+
+  const removeAssignee = useCallback(
+    (href:string):Promise<void> => apply((props) => removeAssigneeFromQueryProps(props, href)),
+    [apply],
+  );
+
+  return {
+    addAssignee,
+    removeAssignee,
+    isPending: inFlight > 0,
+    error,
+  };
+}
+

@@ -1,0 +1,518 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+// The toolbar settings menu as the recorded Rails specs drive it: the trigger they open it by, the
+// `#settingsDropdown` they scope to, the entry labels they choose, the write a delete performs and the
+// `inactive` entry the calendar sharing spec clicks while expecting nothing to happen.
+//
+// Every assertion names a translation key or a fixture, never a sentence a locale supplies, so a
+// translation change cannot fail this spec while a renamed or dropped key still does.
+
+import {
+  cleanup, fireEvent, render, screen,
+} from '@testing-library/react';
+import { createElement } from 'react';
+import { page } from 'vitest/browser';
+import {
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+import type { Mock } from 'vitest';
+import type { I18n } from 'i18n-js';
+import { SettingsMenu } from './SettingsMenu';
+import type { SettingsMenuProps } from './SettingsMenu';
+import { ToastProvider } from '../components/Toast';
+import { QueryProvider } from '../state/QueryProvider';
+import type { HalResourceShape } from '../api/hal';
+
+// Every value below is synthetic: a spec never carries a real token, and the csrf value only has to be a
+// string the page's meta tag can hold.
+const CSRF_TOKEN = 'test-csrf-token';
+const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
+
+/** The id the settings-menu page object opens the menu by. */
+const TRIGGER_ID = 'work-packages-settings-button';
+/** The id the page object's `dropdown_menu` and the sharing spec's `within` select. */
+const MENU_ID = 'settingsDropdown';
+
+const MORE_ACTIONS_KEY = 'js.button_more_actions';
+const SAVE_KEY = 'js.toolbar.settings.save';
+const SAVE_AS_KEY = 'js.toolbar.settings.save_as';
+const RENAME_KEY = 'js.toolbar.settings.page_settings';
+const DELETE_KEY = 'js.toolbar.settings.delete';
+const SHARE_KEY = 'js.toolbar.settings.share_calendar';
+const DELETED_NOTICE_KEY = 'js.notice_successful_delete';
+const UPDATE_NOTICE_KEY = 'js.notice_successful_update';
+const SHARING_TITLE_KEY = 'js.ical_sharing_modal.title';
+
+/** The query's own form action and the write the form offers, as the API publishes them (AAP 0.14.2). */
+const QUERY_FORM_URL = '/api/v3/queries/7/form';
+const QUERY_WRITE_URL = '/api/v3/queries/7';
+
+/** The name field the save dialog asks for, which the page object fills in by that name. */
+const SAVE_NAME_FIELD = 'save-query-name';
+
+/** The field the "Rename view" entry opens, and the event it dispatches on it. */
+const TITLE_FIELD_NAME = 'editable-toolbar-title';
+const TRIGGER_EDITING_EVENT = 'op:selectableTitle:trigger';
+
+/**
+ * A saved query: the identifier Save reads and the form action a save posts to.
+ *
+ * Asserted onto the reader's shape rather than annotated with it: the fields below are what the API
+ * document carries and what the menu reads by key, and only `_links` and `_embedded` are enumerated.
+ */
+const SAVED_QUERY = {
+  id: '7',
+  name: 'My calendar',
+  public: false,
+  _links: { update: { href: QUERY_FORM_URL, method: 'post' } },
+} as HalResourceShape;
+
+/** The query a view shows before it has been saved: no identifier, so Save can only ask for a name. */
+const UNSAVED_QUERY = { name: '' } as HalResourceShape;
+
+/** The form the API projects for a save, carrying the write its `commit` action offers. */
+const QUERY_FORM:HalResourceShape = {
+  _embedded: { payload: { name: 'My calendar', public: false } },
+  _links: { commit: { href: QUERY_WRITE_URL, method: 'patch' } },
+};
+
+const tMock = vi.fn();
+
+/**
+ * Echoes the key back instead of translating it, so every assertion can name a key and still tell the
+ * translations apart.
+ */
+function translationOf(key:string):string {
+  return `i18n:${key}`;
+}
+
+function stubI18n():void {
+  // `window.I18n` is one page-global shared with every other spec file, so the stub is applied per spec
+  // and `unstubAllGlobals` puts the real translator back.
+  const stub:Partial<I18n> = { t: tMock, locale: 'en' };
+  vi.stubGlobal('I18n', stub);
+}
+
+/** A HAL document, as API v3 answers a successful call. */
+function jsonResponse(status:number, body:unknown):Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/hal+json' },
+  });
+}
+
+/** A successful answer that carries no body, which is what a `DELETE` replies with. */
+function noContentResponse():Response {
+  return new Response(null, { status: 204 });
+}
+
+let fetchMock:Mock;
+let csrfMeta:HTMLMetaElement;
+
+/**
+ * Answers the query form and the write it offers, and reports any other address as a defect rather than
+ * letting it pass quietly: the menu's endpoint set is closed (AAP 0.10.2).
+ */
+function stubSaveRequests():void {
+  fetchMock = vi.fn((url:string, init?:RequestInit) => {
+    if (url === QUERY_FORM_URL && init?.method === 'POST') {
+      return Promise.resolve(jsonResponse(200, QUERY_FORM));
+    }
+
+    if (url === QUERY_WRITE_URL && init?.method === 'PATCH') {
+      return Promise.resolve(jsonResponse(200, { id: '7', name: 'My calendar' }));
+    }
+
+    return Promise.reject(new Error(`the menu requested an address outside its endpoints: ${url}`));
+  });
+  vi.stubGlobal('fetch', fetchMock);
+}
+
+/** Answers the one delete the menu may issue, and nothing else. */
+function stubDeleteRequest(status = 204):void {
+  fetchMock = vi.fn((url:string, init?:RequestInit) => {
+    if (url === QUERY_WRITE_URL && init?.method === 'DELETE') {
+      return Promise.resolve(status === 204 ? noContentResponse() : jsonResponse(status, { message: 'Denied.' }));
+    }
+
+    return Promise.reject(new Error(`the menu requested an address outside its endpoints: ${url}`));
+  });
+  vi.stubGlobal('fetch', fetchMock);
+}
+
+/** The element `selector` names, or a failure naming what the menu failed to render. */
+function requireElement<T extends Element>(root:ParentNode, selector:string):T {
+  const element = root.querySelector<T>(selector);
+
+  if (element === null) {
+    throw new Error(`the menu rendered no ${selector}`);
+  }
+
+  return element;
+}
+
+function trigger():HTMLButtonElement {
+  return requireElement<HTMLButtonElement>(document.body, `#${TRIGGER_ID}`);
+}
+
+function menu():HTMLElement | null {
+  return document.querySelector<HTMLElement>(`#${MENU_ID}`);
+}
+
+/** The entry carrying `label`, reached the way a reader meets it: by its accessible name. */
+function entry(label:string):HTMLButtonElement {
+  return screen.getByRole<HTMLButtonElement>('menuitem', { name: label });
+}
+
+/** Opens the menu as the page object does and hands back the dropdown. */
+function openMenu():HTMLElement {
+  fireEvent.click(trigger());
+
+  return requireElement<HTMLElement>(document.body, `#${MENU_ID}`);
+}
+
+function mountMenu(props:Partial<SettingsMenuProps> = {}):HTMLElement {
+  const { container } = render(createElement(
+    ToastProvider,
+    null,
+    createElement(
+      QueryProvider,
+      null,
+      createElement(SettingsMenu, { canUpdateQuery: true, ...props }),
+    ),
+  ));
+
+  return container;
+}
+
+describe('SettingsMenu', () => {
+  let confirmSpy:Mock;
+
+  beforeEach(async () => {
+    // The save dialog hides its cancel action below the full-screen breakpoint and the recorded feature
+    // spec opens the menu on a desktop page, while the default spec viewport is a phone.
+    await page.viewport(1280, 900);
+
+    tMock.mockReset();
+    tMock.mockImplementation((key:string) => translationOf(key));
+    stubI18n();
+
+    // Every spec file shares one browser page, so a meta tag or a stub that outlived its case would sign
+    // the next case's request.
+    document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
+
+    csrfMeta = document.createElement('meta');
+    csrfMeta.name = 'csrf-token';
+    csrfMeta.content = CSRF_TOKEN;
+    document.head.append(csrfMeta);
+
+    stubSaveRequests();
+    // A real confirmation dialog would block the page the specs share.
+    confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    cleanup();
+    csrfMeta.remove();
+    document.querySelectorAll(`[name="${TITLE_FIELD_NAME}"]`).forEach((field) => field.remove());
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('renders nothing without the query update permission, so the page carries no settings button at all', () => {
+    const container = mountMenu({ canUpdateQuery: false });
+
+    expect(container.innerHTML).toBe('');
+    expect(document.querySelector(`#${TRIGGER_ID}`)).toBeNull();
+    expect(menu()).toBeNull();
+  });
+
+  it('renders the trigger under the id the page object clicks, closed and without a dropdown', () => {
+    mountMenu();
+
+    const button = trigger();
+
+    expect(button.getAttribute('type')).toBe('button');
+    expect(button.className).toBe('button last work-packages-settings-button toolbar-icon');
+    expect(button.getAttribute('title')).toBe(translationOf(MORE_ACTIONS_KEY));
+    expect(button.getAttribute('aria-haspopup')).toBe('true');
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(button.querySelector('.button--icon.icon-show-more')?.getAttribute('aria-hidden')).toBe('true');
+    expect(menu()).toBeNull();
+  });
+
+  it('opens the dropdown under the id the page object and the sharing spec select, and closes it again', () => {
+    mountMenu();
+
+    const dropdown = openMenu();
+
+    expect(dropdown.className).toContain('dropdown');
+    expect(dropdown.querySelector('ul.dropdown-menu')?.getAttribute('role')).toBe('menu');
+    // `.dropdown` is hidden until the context-menu service positions it, so a rendered menu states its
+    // own visibility rather than inheriting the stylesheet's initial `hidden`.
+    expect(dropdown.style.visibility).toBe('visible');
+    expect(trigger().getAttribute('aria-expanded')).toBe('true');
+
+    fireEvent.click(trigger());
+
+    expect(menu()).toBeNull();
+    expect(trigger().getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('offers Save, Save as, Rename view and Delete, each entered as a pressable menu item', () => {
+    mountMenu();
+    openMenu();
+
+    const items = screen.getAllByRole<HTMLButtonElement>('menuitem');
+
+    expect(items.map((item) => item.textContent)).toEqual([
+      translationOf(SAVE_KEY),
+      translationOf(SAVE_AS_KEY),
+      translationOf(RENAME_KEY),
+      translationOf(DELETE_KEY),
+    ]);
+
+    items.forEach((item) => {
+      expect(item.tagName).toBe('BUTTON');
+      expect(item.getAttribute('type')).toBe('button');
+      expect(item.classList.contains('menu-item')).toBe(true);
+      expect(item.classList.contains('inactive')).toBe(false);
+      expect(item.hasAttribute('disabled')).toBe(false);
+      expect(item.getAttribute('aria-disabled')).toBe('false');
+      expect(item.querySelector('.icon-action-menu')?.getAttribute('aria-hidden')).toBe('true');
+    });
+  });
+
+  it('adds the calendar sharing entry last, and only when the view offers sharing', () => {
+    mountMenu({ query: SAVED_QUERY, showCalendarSharing: true });
+    openMenu();
+
+    expect(screen.getAllByRole<HTMLButtonElement>('menuitem').map((item) => item.textContent)).toEqual([
+      translationOf(SAVE_KEY),
+      translationOf(SAVE_AS_KEY),
+      translationOf(RENAME_KEY),
+      translationOf(DELETE_KEY),
+      translationOf(SHARE_KEY),
+    ]);
+  });
+
+  it('asks for a name when the query has not been saved yet, and issues no request before one is given', () => {
+    mountMenu({ query: UNSAVED_QUERY });
+    openMenu();
+
+    fireEvent.click(entry(translationOf(SAVE_KEY)));
+
+    expect(menu()).toBeNull();
+    expect(requireElement(document.body, '[role="dialog"]')).not.toBeNull();
+    expect(document.getElementById(SAVE_NAME_FIELD)).not.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('saves a stored query through its form and its write, then reports the update and hands the result on', async () => {
+    const onQuerySaved = vi.fn();
+    // Whatever the page already holds must not grow: a save writes to the API and to nothing else.
+    const localStorageBefore = window.localStorage.length;
+    const sessionStorageBefore = window.sessionStorage.length;
+    const cookieBefore = document.cookie;
+
+    mountMenu({ query: SAVED_QUERY, onQuerySaved });
+    openMenu();
+    fireEvent.click(entry(translationOf(SAVE_KEY)));
+
+    await screen.findByText(translationOf(UPDATE_NOTICE_KEY));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const [formUrl, formInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(formUrl).toBe(QUERY_FORM_URL);
+    expect(formInit.method).toBe('POST');
+
+    const [writeUrl, writeInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(writeUrl).toBe(QUERY_WRITE_URL);
+    expect(writeInit.method).toBe('PATCH');
+    expect(JSON.parse(writeInit.body as string)).toEqual({ name: 'My calendar', public: false });
+
+    expect(onQuerySaved).toHaveBeenCalledTimes(1);
+    expect(onQuerySaved).toHaveBeenCalledWith({ id: '7', name: 'My calendar' });
+    expect(window.localStorage.length).toBe(localStorageBefore);
+    expect(window.sessionStorage.length).toBe(sessionStorageBefore);
+    expect(document.cookie).toBe(cookieBefore);
+  });
+
+  it('always asks for a name on Save as, even for a query that is already stored', () => {
+    mountMenu({ query: SAVED_QUERY });
+    openMenu();
+
+    fireEvent.click(entry(translationOf(SAVE_AS_KEY)));
+
+    expect(requireElement(document.body, '[role="dialog"]')).not.toBeNull();
+    expect(document.getElementById(SAVE_NAME_FIELD)).not.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('opens the title for editing by dispatching the title event on the field it names, and closes the menu', () => {
+    const titleField = document.createElement('input');
+    titleField.name = TITLE_FIELD_NAME;
+    document.body.append(titleField);
+
+    const listener = vi.fn();
+    titleField.addEventListener(TRIGGER_EDITING_EVENT, listener);
+
+    mountMenu({ query: SAVED_QUERY });
+    openMenu();
+    fireEvent.click(entry(translationOf(RENAME_KEY)));
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    // Bubbling, because the title component listens on the container around the field rather than on it.
+    expect((listener.mock.calls[0][0] as CustomEvent).bubbles).toBe(true);
+    expect(menu()).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('deletes the stored query once the confirmation is accepted, then reports the deletion', async () => {
+    stubDeleteRequest();
+    const onQueryDeleted = vi.fn();
+
+    mountMenu({ query: SAVED_QUERY, onQueryDeleted });
+    openMenu();
+    fireEvent.click(entry(translationOf(DELETE_KEY)));
+
+    await screen.findByText(translationOf(DELETED_NOTICE_KEY));
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(QUERY_WRITE_URL);
+    expect(init.method).toBe('DELETE');
+    expect(onQueryDeleted).toHaveBeenCalledTimes(1);
+  });
+
+  it('deletes nothing when the confirmation is declined', () => {
+    stubDeleteRequest();
+    confirmSpy.mockReturnValue(false);
+    const onQueryDeleted = vi.fn();
+
+    mountMenu({ query: SAVED_QUERY, onQueryDeleted });
+    openMenu();
+    fireEvent.click(entry(translationOf(DELETE_KEY)));
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(onQueryDeleted).not.toHaveBeenCalled();
+    expect(menu()).toBeNull();
+  });
+
+  it('keeps the view in place and reports the API message when the delete is refused', async () => {
+    stubDeleteRequest(403);
+    const onQueryDeleted = vi.fn();
+
+    mountMenu({ query: SAVED_QUERY, onQueryDeleted });
+    openMenu();
+    fireEvent.click(entry(translationOf(DELETE_KEY)));
+
+    const message = await screen.findByText('Denied.');
+
+    expect(message.closest('.op-toast')?.classList.contains('-error')).toBe(true);
+    expect(onQueryDeleted).not.toHaveBeenCalled();
+  });
+
+  it('renders the delete entry inactive when the caller withholds the permission, and pressing it does nothing', () => {
+    stubDeleteRequest();
+    const onQueryDeleted = vi.fn();
+
+    mountMenu({ query: SAVED_QUERY, canDeleteQuery: false, onQueryDeleted });
+    openMenu();
+
+    const deleteEntry = entry(translationOf(DELETE_KEY));
+
+    expect(deleteEntry.classList.contains('menu-item')).toBe(true);
+    expect(deleteEntry.classList.contains('inactive')).toBe(true);
+    expect(deleteEntry.getAttribute('aria-disabled')).toBe('true');
+    // Not the native attribute: the recorded spec clicks the entry, which a disabled button would refuse.
+    expect(deleteEntry.hasAttribute('disabled')).toBe(false);
+
+    fireEvent.click(deleteEntry);
+
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(onQueryDeleted).not.toHaveBeenCalled();
+    // The menu stays open, which is what the sharing spec asserts inside its own `within` block.
+    expect(menu()).not.toBeNull();
+  });
+
+  it('opens the sharing dialog from the sharing entry when the user may share the calendar', () => {
+    mountMenu({ query: SAVED_QUERY, showCalendarSharing: true, canShareCalendar: true });
+    openMenu();
+
+    fireEvent.click(entry(translationOf(SHARE_KEY)));
+
+    expect(requireElement(document.body, '[role="dialog"]')).not.toBeNull();
+    expect(screen.getByText(translationOf(SHARING_TITLE_KEY))).toBeDefined();
+    expect(menu()).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('renders the sharing entry inactive when the user may not share, and pressing it opens no dialog', () => {
+    mountMenu({ query: SAVED_QUERY, showCalendarSharing: true, canShareCalendar: false });
+    openMenu();
+
+    const shareEntry = entry(translationOf(SHARE_KEY));
+
+    expect(shareEntry.classList.contains('menu-item')).toBe(true);
+    expect(shareEntry.classList.contains('inactive')).toBe(true);
+    expect(shareEntry.hasAttribute('disabled')).toBe(false);
+
+    fireEvent.click(shareEntry);
+
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(menu()).not.toBeNull();
+  });
+
+  it('closes the menu on a press outside it and keeps it open for a press inside it', () => {
+    mountMenu();
+    openMenu();
+
+    fireEvent.mouseDown(entry(translationOf(SAVE_AS_KEY)));
+    expect(menu()).not.toBeNull();
+
+    fireEvent.mouseDown(document.body);
+    expect(menu()).toBeNull();
+  });
+
+  it('closes the menu on Escape and hands focus back to the trigger', () => {
+    mountMenu();
+    openMenu();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(trigger());
+  });
+});
+

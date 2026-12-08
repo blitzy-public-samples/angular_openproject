@@ -34,9 +34,10 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import type { Mock } from 'vitest';
+import { defaultQueryPath, queryPath } from '../api/endpoints';
 import type { HalResourceShape } from '../api/hal';
 import { QueryProvider } from '../state/QueryProvider';
-import { MAX_DISPLAYED } from './useQueryProps';
+import { MAX_DISPLAYED, dateFilter, queryParamsFromProps } from './useQueryProps';
 import { deriveQueryPropsFromQuery, useQueryResource } from './useQueryResource';
 import type { QueryResourceOptions } from './useQueryResource';
 
@@ -145,6 +146,31 @@ const INLINE_QUERY = halDocument({
   },
 });
 
+/** A query whose filters carry a boolean value and a value that is not a resource. */
+const SHORTHAND_FILTER_QUERY = halDocument({
+  filters: [
+    {
+      _links: {
+        filter: { href: '/api/v3/queries/filters/manualSortOrder' },
+        operator: { href: '/api/v3/queries/operators/%3D' },
+        values: [true],
+      },
+    },
+    {
+      _links: {
+        filter: { href: '/api/v3/queries/filters/createdAt' },
+        operator: { href: `/api/v3/queries/operators/${OPERATOR_BETWEEN}` },
+        // A date is not a resource, so the API renders it as a link with no href and the
+        // value travels in its title; the principal beside it travels as its id.
+        values: [
+          { href: null, title: '2025-12-01' },
+          { href: '/api/v3/principals/9', title: 'Jane Doe' },
+        ],
+      },
+    },
+  ],
+});
+
 /** Mounts one planning view, so the hook runs on the query client the view would own. */
 function wrapper({ children }:{ children:ReactNode }):ReactElement {
   return createElement(QueryProvider, null, children);
@@ -160,6 +186,26 @@ function jsonResponse(status:number, body:unknown):Response {
 
 function goTo(location:string):void {
   window.history.replaceState({}, '', location);
+}
+
+/** A response a case holds back, so the loading state is observable before the answer arrives. */
+function deferredResponse():{ promise:Promise<Response>; resolve:(response:Response) => void } {
+  let resolve!:(response:Response) => void;
+  const promise = new Promise<Response>((settle) => {
+    resolve = settle;
+  });
+
+  return { promise, resolve };
+}
+
+/**
+ * The HTTP status the API client types a failure with.
+ *
+ * Read structurally so that the spec asserts the contract the hook publishes — an `Error` carrying the status
+ * and the API's message — without reaching for the error module the client implements it with.
+ */
+function statusOf(error:Error|undefined):unknown {
+  return (error as { status?:unknown }|undefined)?.status;
 }
 
 describe('useQueryResource', () => {
@@ -247,20 +293,43 @@ describe('useQueryResource', () => {
       expect(props.hl).toBeUndefined();
       expect(props.hla).toEqual(['status', 'priority']);
     });
+
+    it('reads a boolean filter value as the shorthand the parameter carries', () => {
+      const props = deriveQueryPropsFromQuery(SHORTHAND_FILTER_QUERY, WINDOW_START, WINDOW_END);
+
+      expect(props.f).toEqual([
+        { n: 'manualSortOrder', o: '=', v: ['t'] },
+        { n: 'createdAt', o: '<>d', v: ['2025-12-01', '9'] },
+        { n: 'datesInterval', o: '<>d', v: [WINDOW_START, WINDOW_END] },
+      ]);
+    });
   });
 
   describe('the request the URL state calls for', () => {
     it('reads a saved query without settings, and keeps the collection out of the answer', async () => {
       goTo(SAVED_CALENDAR_PATH);
 
+      const answer = deferredResponse();
+      fetchMock.mockImplementation(() => answer.promise);
+
       const { result } = renderHook(() => useQueryResource(), { wrapper });
+
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      // The view is loading until the answer arrives, and it has nothing to render yet.
+      expect(result.current.isLoading).toBe(true);
+      expect(result.current.query).toBeUndefined();
+
+      answer.resolve(jsonResponse(200, SAVED_QUERY));
 
       await waitFor(() => expect(result.current.query).toBeDefined());
 
-      const url = requestUrlAt(0);
-      expect(url).toContain('/api/v3/queries/7');
-      expect(url).toContain('pageSize=0');
+      // The address is the builder's own, and it names this query and no embedded collection.
+      expect(requestUrlAt(0)).toBe(queryPath('7', { pageSize: 0 }));
+      expect(requestUrlAt(0)).toContain('/api/v3/queries/7');
+      expect(requestUrlAt(0)).toContain('pageSize=0');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
       // No settings were sent, so the document arrived as it was persisted.
+      expect(result.current.query).toEqual(SAVED_QUERY);
       expect(result.current.queryProps).toBeUndefined();
       expect(result.current.isLoading).toBe(false);
       expect(result.current.error).toBeUndefined();
@@ -282,6 +351,14 @@ describe('useQueryResource', () => {
       expect(url).toContain('columns%5B%5D=id');
       expect(url).toContain(`pageSize=${MAX_DISPLAYED}`);
       expect(url).toContain('offset=1');
+      // The address is the builder's answer for the mapped settings, and the raw blob was not sent.
+      expect(url).toBe(defaultQueryPath(queryParamsFromProps({
+        c: ['id'],
+        f: [{ n: 'status', o: '*', v: [] }, dateFilter(WINDOW_START, WINDOW_END)],
+        pp: MAX_DISPLAYED,
+        pa: 1,
+      })));
+      expect(url).not.toContain('query_props');
       expect(result.current.queryProps).toEqual({
         c: ['id'],
         f: [
@@ -355,11 +432,37 @@ describe('useQueryResource', () => {
       const { result } = renderHook(() => useQueryResource(), { wrapper });
 
       await waitFor(() => expect(result.current.error).toBeDefined());
+      expect(result.current.error).toBeInstanceOf(Error);
+      expect(result.current.error?.name).toBe('HalApiError');
+      expect(statusOf(result.current.error)).toBe(500);
       expect(result.current.error?.message).toBe('Query not found');
-
-      // A retry would be armed one second after the failure, so waiting past it proves none was.
-      await new Promise((resolve) => setTimeout(resolve, 1_200));
+      expect(result.current.query).toBeUndefined();
+      // The hook is configured without a retry, so the failure stays a single request.
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('surfaces a forbidden read instead of falling back to a default query', async () => {
+      goTo(SAVED_CALENDAR_PATH);
+      fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(403, {
+        _type: 'Error',
+        message: 'You are not authorized to access this query.',
+        errorIdentifier: 'urn:openproject-org:api:v3:errors:Unauthorized',
+      })));
+
+      const { result } = renderHook(
+        () => useQueryResource({ startDate: WINDOW_START, endDate: WINDOW_END }),
+        { wrapper },
+      );
+
+      await waitFor(() => expect(result.current.error).toBeDefined());
+      expect(result.current.error?.name).toBe('HalApiError');
+      expect(statusOf(result.current.error)).toBe(403);
+      expect(result.current.error?.message).toBe('You are not authorized to access this query.');
+      // Nothing was rendered from a query this call never received, and nothing retried.
+      expect(result.current.query).toBeUndefined();
+      expect(result.current.queryProps).toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(requestUrlAt(0)).toBe(queryPath('7', { pageSize: 0 }));
     });
 
     const noRequestCases:[string, string, QueryResourceOptions][] = [
@@ -372,9 +475,12 @@ describe('useQueryResource', () => {
 
       const { result } = renderHook(() => useQueryResource(options), { wrapper });
 
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      // The mount and its effects have run, and still nothing has asked the network.
+      await act(async () => {
+        await Promise.resolve();
+      });
 
-      expect(fetchMock).not.toHaveBeenCalled();
+      await waitFor(() => expect(fetchMock).not.toHaveBeenCalled());
       expect(result.current.query).toBeUndefined();
       expect(result.current.queryProps).toBeUndefined();
       expect(result.current.isLoading).toBe(false);

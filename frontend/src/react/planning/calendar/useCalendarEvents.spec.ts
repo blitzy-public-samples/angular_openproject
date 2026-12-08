@@ -31,7 +31,16 @@ import { createElement } from 'react';
 import type { ReactNode } from 'react';
 import type { I18n } from 'i18n-js';
 import type { Mock } from 'vitest';
-import { QueryProvider } from '../state/QueryProvider';
+import {
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+import { meetingsPath, nonWorkingDaysPath, weekDaysPath, workPackagesPath } from '../api/endpoints';
+import { HalApiError } from '../api/errors';
+import { queryParamsFromProps } from '../query/useQueryProps';
+import type { QueryProps } from '../query/useQueryProps';
+import { QueryProvider, createQueryClient } from '../state/QueryProvider';
+import type { QueryClient } from '../state/QueryProvider';
+import { BACKGROUND_EVENT_SOURCE } from './calendarOptions';
 import {
   MEETING_EVENT_CLASS,
   addNonWorkingDayBackgroundEvents,
@@ -56,19 +65,51 @@ const HAL_ACCEPT = 'application/hal+json';
 // The project the calendar is scoped to. The hook takes the id, because that is
 // what a meeting's own project is compared against.
 const PROJECT_ID = 7;
-const PROJECT_PATH = '/api/v3/projects/7';
-
-const WEEK_DAYS_PATH = '/api/v3/days/week';
-const NON_WORKING_DAYS_PATH = '/api/v3/days/non_working';
-const MEETINGS_PATH = '/api/v3/meetings';
-const WORK_PACKAGES_PATH = `${PROJECT_PATH}/work_packages`;
 
 // A local window, because the calendar reports its range as local dates: building
-// it from local fields keeps the expected keys the same on every machine.
+// it from local fields keeps the expected keys the same on every machine. The keys
+// are the local day the hook formats — the day `moment(...).format('YYYY-MM-DD')`
+// produced — so a UTC-derived key would name a different day on a machine east of
+// Greenwich.
 const WINDOW_START = new Date(2024, 5, 10);
 const WINDOW_END = new Date(2024, 6, 1);
 const WINDOW_START_KEY = '2024-06-10';
 const WINDOW_END_KEY = '2024-07-01';
+const WINDOW_YEAR_START = `${WINDOW_START_KEY.slice(0, 4)}-01-01`;
+const WINDOW_YEAR_END = `${WINDOW_START_KEY.slice(0, 4)}-12-31`;
+
+/*
+ * The four addresses this module is allowed to reach, each produced by the endpoint
+ * builder that owns it rather than spelled out here: a builder that moves its address
+ * moves these with it, and an address this tree invents has nowhere to hide, because
+ * the stub below answers only these and fails on everything else.
+ */
+const WEEK_DAYS_URL = weekDaysPath();
+const NON_WORKING_DAYS_URL = nonWorkingDaysPath({ from: WINDOW_YEAR_START, to: WINDOW_YEAR_END });
+const MEETINGS_URL = meetingsPath({
+  datesInterval: [WINDOW_START_KEY, WINDOW_END_KEY],
+  projectId: PROJECT_ID,
+  pageSize: -1,
+});
+const WORK_PACKAGES_BASE = workPackagesPath(undefined, PROJECT_ID);
+
+/** Whether an address is a work package collection of the project the page shows. */
+function isWorkPackagesUrl(url:string):boolean {
+  return url === WORK_PACKAGES_BASE || url.startsWith(`${WORK_PACKAGES_BASE}?`);
+}
+
+/**
+ * The work package request a given set of props is expected to produce.
+ *
+ * The props themselves are written out in the case that asserts them — the user's own
+ * filters in their order, the window's fresh `datesInterval` last, pagination pinned to
+ * the first page of the largest collection — and only their encoding into a query
+ * string comes from the builders, so a change in how the hook composes that request
+ * still shows up in the case pinning it.
+ */
+function expectedWorkPackagesUrl(props:QueryProps):string {
+  return workPackagesPath(queryParamsFromProps(props), PROJECT_ID);
+}
 
 const TOO_MANY_TEXT = 'too-many-results';
 const TOO_MANY_KEY = 'js.calendar.too_many';
@@ -151,14 +192,28 @@ interface ApiStub {
   fetchMock:Mock;
   /** Every request the hook tree issued, in order. */
   urls():string[];
+  /** How many of them addressed the work package collection. */
+  workPackageRequests():number;
+  /** How many went to the one exact address. */
+  countOf(url:string):number;
 }
 
 /**
- * Answers the four endpoint families and fails on anything else.
+ * The addresses the stub was asked for that no builder produces.
  *
- * The failure is the point: a request outside those families is a behaviour change
- * this tree must not make, so an unexpected address breaks the case instead of
- * passing quietly.
+ * The transport classifies a throw out of `fetch` into a typed error state, so a stray
+ * request would otherwise read as an ordinary failure the case may not inspect. It is
+ * recorded here as well, and the surrounding `afterEach` fails any case that left one
+ * behind.
+ */
+const unexpectedRequests:string[] = [];
+
+/**
+ * Answers the four addresses the module may reach, and fails on anything else.
+ *
+ * The failure is the point: a request outside those addresses is a behaviour change
+ * this tree must not make (AAP 0.10.2), so it is recorded and thrown rather than
+ * answered with a plausible-looking empty document.
  */
 function stubApi(options?:{
   workPackages?:unknown;
@@ -172,45 +227,57 @@ function stubApi(options?:{
   const fetchMock = vi.fn((input:unknown):Promise<Response> => {
     const url = urlOf(input);
 
-    if (url === WEEK_DAYS_PATH) {
+    if (url === WEEK_DAYS_URL) {
       return Promise.resolve(jsonResponse(200, collection(WEEKDAYS)));
     }
 
-    if (url.startsWith(NON_WORKING_DAYS_PATH)) {
+    if (url === NON_WORKING_DAYS_URL) {
       return Promise.resolve(jsonResponse(200, collection(NON_WORKING_DAYS)));
     }
 
-    if (url.startsWith(MEETINGS_PATH)) {
+    if (url === MEETINGS_URL) {
       return Promise.resolve(jsonResponse(200, meetingsBody));
     }
 
-    if (url.startsWith(WORK_PACKAGES_PATH)) {
+    if (isWorkPackagesUrl(url)) {
       return Promise.resolve(jsonResponse(workPackagesStatus, workPackagesBody));
     }
+
+    unexpectedRequests.push(url);
 
     throw new Error(`Unexpected request: ${url}`);
   });
 
   vi.stubGlobal('fetch', fetchMock);
 
+  const urls = ():string[] => fetchMock.mock.calls.map(([input]) => urlOf(input));
+
   return {
     fetchMock,
-    urls: () => fetchMock.mock.calls.map(([input]) => urlOf(input)),
+    urls,
+    workPackageRequests: () => urls().filter(isWorkPackagesUrl).length,
+    countOf: (url) => urls().filter((issued) => issued === url).length,
   };
 }
 
-/** The provider every hook under test is mounted in, one client per mount. */
+/*
+ * The provider every hook under test is mounted in, over a client this file owns.
+ *
+ * The client is injected rather than created by the provider so that each case starts
+ * from a cold cache — a cache shared between cases would let one answer another's
+ * request and would make a `refetch` count meaningless — and so that `afterEach` can
+ * clear what it left behind. The hook is mounted through `renderHook`, so the tree
+ * around it is built with `createElement`.
+ */
+let queryClient:QueryClient;
+
 function Wrapper({ children }:{ children?:ReactNode }) {
-  return createElement(QueryProvider, {}, children);
+  return createElement(QueryProvider, { client: queryClient }, children);
 }
 
 /** The `filters` parameter of one request, as the API raw payload it encodes. */
 function filtersOf(url:string):unknown {
   return JSON.parse(new URL(url, window.location.origin).searchParams.get('filters') ?? '[]') as unknown;
-}
-
-function countOf(urls:string[], prefix:string):number {
-  return urls.filter((url) => url.startsWith(prefix)).length;
 }
 
 describe('mapWorkPackageToEvent', () => {
@@ -219,7 +286,7 @@ describe('mapWorkPackageToEvent', () => {
 
     const event = mapWorkPackageToEvent(workPackageDocument);
 
-    expect(event).toMatchObject({
+    expect(event).toEqual({
       title: 'Fix the fence',
       start: '2024-06-10',
       // FullCalendar reads the end as exclusive, so the event covers the 10th to the 12th.
@@ -228,6 +295,7 @@ describe('mapWorkPackageToEvent', () => {
       editable: true,
       durationEditable: true,
       className: 'fc-event-clickable __hl_background __hl_type_3',
+      extendedProps: { workPackage: workPackageDocument },
     });
     // The document travels with the event, so a drop or a click has it to hand.
     expect(event.extendedProps.workPackage).toBe(workPackageDocument);
@@ -307,6 +375,24 @@ describe('mapWorkPackageToEvent', () => {
     expect(event.allDay).toBe(true);
   });
 
+  it('hands a subject containing markup over as the plain string it is', () => {
+    const subject = '<img src=x onerror=alert(1)> and <b>bold</b>';
+
+    const event = mapWorkPackageToEvent(workPackage({ subject }));
+
+    // The subject is a string, never markup: the mapping neither escapes it nor
+    // builds anything from it, leaving FullCalendar to render it as text.
+    expect(event.title).toBe(subject);
+    expect(typeof event.title).toBe('string');
+
+    // Written as a text node it creates no element, so no handler in it can run —
+    // which is what a renderer does with a title it receives as text.
+    const host = document.createElement('div');
+    host.textContent = event.title!;
+    expect(host.childElementCount).toBe(0);
+    expect(host.textContent).toBe(subject);
+  });
+
   it('crosses a year boundary when the due date is the last day of the year', () => {
     const event = mapWorkPackageToEvent(workPackage({ startDate: '2024-12-30', dueDate: '2024-12-31' }));
 
@@ -339,6 +425,13 @@ describe('mapMeetingToEvent', () => {
     const event = mapMeetingToEvent(meeting({ project: { id: 8, name: 'Other project' } }), PROJECT_ID);
 
     expect(event.title).toBe('Other project: Daily');
+  });
+
+  it('prefixes the project on a project-less page, where no id matches', () => {
+    const event = mapMeetingToEvent(meeting(), undefined);
+
+    // Global mode has no current project, so every meeting is somebody else's.
+    expect(event.title).toBe('Demo project: Daily');
   });
 
   it('compares the project ids as strings, so a numeric and a string id agree', () => {
@@ -374,28 +467,63 @@ describe('calendar event hooks', () => {
 
     const i18nStub:Partial<I18n> = { t: tMock, locale: 'en' };
     vi.stubGlobal('I18n', i18nStub);
+
+    // A client per case, so nothing a case loads is answered out of another case's
+    // cache and the `refetch` counts below are the requests the case made itself.
+    queryClient = createQueryClient();
+    unexpectedRequests.length = 0;
   });
 
   afterEach(() => {
+    const stray = unexpectedRequests.join(', ');
+    unexpectedRequests.length = 0;
+
+    queryClient.clear();
     csrfMeta.remove();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+
+    // Reported by hand rather than with `expect`, which the lint rules keep inside a
+    // case: a request to an address no builder produces fails the case that made it,
+    // even where the transport turned the stub's throw into an error state the case
+    // did not read.
+    if (stray !== '') {
+      throw new Error(`A request reached an address no endpoint builder produces: ${stray}`);
+    }
   });
+
+  /** The props the page arrives with: one filter of the user's, and a stale window. */
+  const CALLER_PROPS:QueryProps = {
+    c: ['id'],
+    f: [
+      { n: 'status', o: '*', v: [] },
+      { n: 'datesInterval', o: '<>d', v: ['2020-01-01', '2020-12-31'] },
+    ],
+    pp: 20,
+    pa: 3,
+  };
+
+  /**
+   * The same props as the window's request is expected to carry them: the user's own
+   * filters untouched and in order, a fresh `datesInterval` for the visible window in
+   * place of the stale one, and the pagination pinned to one page of the largest size.
+   */
+  const WINDOW_PROPS:QueryProps = {
+    c: ['id'],
+    f: [
+      { n: 'status', o: '*', v: [] },
+      { n: 'datesInterval', o: '<>d', v: [WINDOW_START_KEY, WINDOW_END_KEY] },
+    ],
+    pp: 500,
+    pa: 1,
+  };
 
   it('fetches the work packages and the meetings of the window, and the two day lists', async () => {
     const api = stubApi();
 
     const { result } = renderHook(() => useCalendarEvents({
       projectId: PROJECT_ID,
-      queryProps: {
-        c: ['id'],
-        f: [
-          { n: 'status', o: '*', v: [] },
-          { n: 'datesInterval', o: '<>d', v: ['2020-01-01', '2020-12-31'] },
-        ],
-        pp: 20,
-        pa: 3,
-      },
+      queryProps: CALLER_PROPS,
       startDate: WINDOW_START,
       endDate: WINDOW_END,
     }), { wrapper: Wrapper });
@@ -405,14 +533,15 @@ describe('calendar event hooks', () => {
 
     const urls = api.urls();
 
-    // Nothing outside the four endpoint families was reached.
-    expect(urls.filter((url) => !url.startsWith(PROJECT_PATH)
-      && !url.startsWith(WEEK_DAYS_PATH)
-      && !url.startsWith(NON_WORKING_DAYS_PATH)
-      && !url.startsWith(MEETINGS_PATH))).toEqual([]);
+    // Nothing outside the four addresses was reached.
+    expect(urls.filter((url) => !isWorkPackagesUrl(url)
+      && url !== WEEK_DAYS_URL
+      && url !== NON_WORKING_DAYS_URL
+      && url !== MEETINGS_URL)).toEqual([]);
 
-    const workPackageUrls = urls.filter((url) => url.startsWith(WORK_PACKAGES_PATH));
-    expect(workPackageUrls).toHaveLength(1);
+    const workPackageUrls = urls.filter(isWorkPackagesUrl);
+    // One request, and exactly the one those props build.
+    expect(workPackageUrls).toEqual([expectedWorkPackagesUrl(WINDOW_PROPS)]);
 
     const workPackages = new URL(workPackageUrls[0], window.location.origin);
     // The page's other filters survive; only the window is replaced, and the
@@ -426,21 +555,19 @@ describe('calendar event hooks', () => {
     expect(workPackages.searchParams.get('groupBy')).toBe('');
     expect(workPackages.searchParams.get('timelineVisible')).toBeNull();
 
-    const meetingUrls = urls.filter((url) => url.startsWith(MEETINGS_PATH));
-    expect(meetingUrls).toHaveLength(1);
-    expect(new URL(meetingUrls[0], window.location.origin).searchParams.get('pageSize')).toBe('-1');
-    expect(filtersOf(meetingUrls[0])).toEqual([
+    expect(urls.filter((url) => url === MEETINGS_URL)).toHaveLength(1);
+    expect(new URL(MEETINGS_URL, window.location.origin).searchParams.get('pageSize')).toBe('-1');
+    expect(filtersOf(MEETINGS_URL)).toEqual([
       { datesInterval: { operator: '<>d', values: [WINDOW_START_KEY, WINDOW_END_KEY] } },
       { project: { operator: '=', values: [PROJECT_ID] } },
     ]);
 
-    const dayUrls = urls.filter((url) => url.startsWith(NON_WORKING_DAYS_PATH));
-    expect(dayUrls).toHaveLength(1);
+    expect(urls.filter((url) => url === NON_WORKING_DAYS_URL)).toHaveLength(1);
     // The whole years of the window, which is what the Angular day service asked for.
-    expect(filtersOf(dayUrls[0])).toEqual([
-      { date: { operator: '<>d', values: ['2024-01-01', '2024-12-31'] } },
+    expect(filtersOf(NON_WORKING_DAYS_URL)).toEqual([
+      { date: { operator: '<>d', values: [WINDOW_YEAR_START, WINDOW_YEAR_END] } },
     ]);
-    expect(countOf(urls, WEEK_DAYS_PATH)).toBe(1);
+    expect(api.countOf(WEEK_DAYS_URL)).toBe(1);
   });
 
   it('draws the work package events before the meeting events', async () => {
@@ -475,7 +602,7 @@ describe('calendar event hooks', () => {
 
     // The weekdays describe the calendar itself and are read once; everything that
     // depends on the visible range waits for one.
-    expect(api.urls()).toEqual([WEEK_DAYS_PATH]);
+    expect(api.urls()).toEqual([WEEK_DAYS_URL]);
     expect(result.current.events).toEqual([]);
     expect(result.current.workPackages).toEqual([]);
     expect(result.current.nonWorkingDays).toEqual([]);
@@ -493,7 +620,7 @@ describe('calendar event hooks', () => {
 
     await waitFor(() => expect(result.current.isLoading).toBe(false));
 
-    expect(api.urls()).toEqual([WEEK_DAYS_PATH]);
+    expect(api.urls()).toEqual([WEEK_DAYS_URL]);
   });
 
   it('reads a non-working day from the weekdays and from the day resource alike', async () => {
@@ -560,21 +687,23 @@ describe('calendar event hooks', () => {
     await waitFor(() => expect(result.current.events).toHaveLength(2));
     await waitFor(() => expect(result.current.isLoading).toBe(false));
 
-    expect(countOf(api.urls(), WORK_PACKAGES_PATH)).toBe(1);
-    expect(countOf(api.urls(), MEETINGS_PATH)).toBe(1);
-    expect(countOf(api.urls(), NON_WORKING_DAYS_PATH)).toBe(1);
-    expect(countOf(api.urls(), WEEK_DAYS_PATH)).toBe(1);
+    expect(api.workPackageRequests()).toBe(1);
+    expect(api.countOf(MEETINGS_URL)).toBe(1);
+    expect(api.countOf(NON_WORKING_DAYS_URL)).toBe(1);
+    expect(api.countOf(WEEK_DAYS_URL)).toBe(1);
+    expect(api.urls()).toHaveLength(4);
 
     act(() => {
       result.current.refetch();
     });
 
-    await waitFor(() => expect(countOf(api.urls(), WORK_PACKAGES_PATH)).toBe(2));
-    await waitFor(() => expect(countOf(api.urls(), MEETINGS_PATH)).toBe(2));
+    await waitFor(() => expect(api.workPackageRequests()).toBe(2));
+    await waitFor(() => expect(api.countOf(MEETINGS_URL)).toBe(2));
     // The day lists describe the calendar, not the events, so a reload of the events
-    // leaves them alone.
-    expect(countOf(api.urls(), NON_WORKING_DAYS_PATH)).toBe(1);
-    expect(countOf(api.urls(), WEEK_DAYS_PATH)).toBe(1);
+    // leaves them alone — and the two collections are the only thing asked for twice.
+    expect(api.countOf(NON_WORKING_DAYS_URL)).toBe(1);
+    expect(api.countOf(WEEK_DAYS_URL)).toBe(1);
+    expect(api.urls()).toHaveLength(6);
   });
 
   it('surfaces a failed collection as an error without losing the other source', async () => {
@@ -588,7 +717,12 @@ describe('calendar event hooks', () => {
 
     await waitFor(() => expect(result.current.error).toBeDefined());
 
-    expect(result.current.error).toBeInstanceOf(Error);
+    // The transport's typed failure, not a raw throw: the status travels with it, so
+    // a caller can tell a refused read from a broken one.
+    expect(result.current.error).toBeInstanceOf(HalApiError);
+    const error = result.current.error as HalApiError;
+    expect(error.name).toBe('HalApiError');
+    expect(error.status).toBe(500);
     // The meeting still renders, and the hook itself never threw.
     expect(result.current.events).toHaveLength(1);
     expect(result.current.events[0].className).toBe(MEETING_EVENT_CLASS);
@@ -631,6 +765,23 @@ describe('calendar event hooks', () => {
     expect(result.current.weekdays.weekdays.filter((weekday) => !weekday.working).map((weekday) => weekday.day))
       .toEqual([6, 7]);
   });
+
+  it('refuses an address no endpoint builder produces', () => {
+    const api = stubApi();
+
+    /*
+     * The guard works two ways, and both are needed. The stub's default branch throws,
+     * which is what this case asserts; and it records the address, which the `afterEach`
+     * above turns into a failure. The record is what makes the guard hold inside a case
+     * too: `apiFetch` classifies a throw out of `fetch` into a typed error, so a stray
+     * request would otherwise look like an ordinary rejected query.
+     */
+    expect(() => api.fetchMock('/api/v3/principals')).toThrow('Unexpected request');
+    expect(unexpectedRequests).toEqual(['/api/v3/principals']);
+
+    // Taken back, so this deliberate call is not reported as the case's own stray.
+    unexpectedRequests.length = 0;
+  });
 });
 
 describe('calendar background events', () => {
@@ -655,7 +806,7 @@ describe('calendar background events', () => {
         added.push({ event, sourceId });
       },
       getEvents: () => [
-        { source: { id: 'background' }, remove: () => removed.push('background') },
+        { source: { id: BACKGROUND_EVENT_SOURCE.id }, remove: () => removed.push(BACKGROUND_EVENT_SOURCE.id) },
         { source: { id: 'work_packages' }, remove: () => removed.push('work_packages') },
         { source: null, remove: () => removed.push('none') },
       ],
@@ -673,8 +824,22 @@ describe('calendar background events', () => {
     addNonWorkingDayBackgroundEvents(calendar, (day) => day.getDay() === 0 || day.getDay() === 6);
 
     expect(added).toEqual([
-      { event: { start: '2024-06-15', end: '2024-06-16' }, sourceId: 'background' },
-      { event: { start: '2024-06-16', end: '2024-06-17' }, sourceId: 'background' },
+      { event: { start: '2024-06-15', end: '2024-06-16' }, sourceId: BACKGROUND_EVENT_SOURCE.id },
+      { event: { start: '2024-06-16', end: '2024-06-17' }, sourceId: BACKGROUND_EVENT_SOURCE.id },
+    ]);
+  });
+
+  it('shades one non-working day in the middle of a worked range', () => {
+    const monday = new Date(2024, 5, 10);
+    const thursday = new Date(2024, 5, 13);
+    const { calendar, added } = fakeCalendar(monday, thursday);
+
+    // Wednesday the 12th is the configured non-working day; the other two are worked.
+    addNonWorkingDayBackgroundEvents(calendar, (day) => day.getDate() === 12);
+
+    // One band, from the day itself to the day after — FullCalendar's exclusive end.
+    expect(added).toEqual([
+      { event: { start: '2024-06-12', end: '2024-06-13' }, sourceId: BACKGROUND_EVENT_SOURCE.id },
     ]);
   });
 
@@ -707,6 +872,6 @@ describe('calendar background events', () => {
 
     removeBackgroundEvents(calendar);
 
-    expect(removed).toEqual(['background']);
+    expect(removed).toEqual([BACKGROUND_EVENT_SOURCE.id]);
   });
 });

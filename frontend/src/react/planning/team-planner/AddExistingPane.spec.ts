@@ -28,7 +28,9 @@
 import {
   act, fireEvent, render, waitFor,
 } from '@testing-library/react';
-import { createElement } from 'react';
+import {
+  Fragment, createElement,
+} from 'react';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
@@ -41,7 +43,8 @@ import {
   searchFilters,
 } from './AddExistingPane';
 import type { PlannerWorkPackage } from './AddExistingPane';
-import { ToastProvider } from '../components/Toast';
+import { ToastProvider, useToast } from '../components/Toast';
+import type { ToastApi } from '../components/Toast';
 import type { QueryProps } from '../query/useQueryProps';
 
 const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
@@ -51,14 +54,28 @@ const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 const CSRF_TOKEN = 'test-csrf-token';
 const ASSET_HOST = '/assets/';
 const SEARCH_TERM = 'Task';
+const SECOND_TERM = 'Review';
 const PROJECT_ID = '42';
 const EXCLUDED_ID = '1';
 const INCLUDED_ID = '2';
+const OTHER_ID = '3';
 const PANE_SELECTOR = "[data-test-selector='add-existing-pane']";
 const SEARCH_INPUT_SELECTOR = "[data-test-selector='op-add-existing-pane--search-input'] input";
 const EMPTY_STATE_SELECTOR = "[data-test-selector='op-add-existing-pane--empty-state']";
 const IMAGE_SELECTOR = '.op-add-existing-pane--empty-state-image';
-const TOAST_ERROR_SELECTOR = '.op-toast.-error';
+
+/**
+ * The only addresses a search may travel to: the work package collection, global and
+ * project-scoped, which is what `workPackagesPath` builds. Every other address is a stray request
+ * and fails the case that made it (AAP 0.10.1 constraint 6).
+ */
+const SEARCH_PATHS = ['/api/v3/work_packages', `/api/v3/projects/${PROJECT_ID}/work_packages`];
+
+/**
+ * A string shaped like markup, carried by a subject and by a project name. It renders as text and
+ * its handler never runs (AAP 0.11.4).
+ */
+const HOSTILE_TEXT = '<img src=x onerror="window.pwnedByAddExistingPane = true">';
 
 // A search waits for the debounce, and the host this suite runs on is shared: the wait is the
 // debounce plus a generous margin for the request that follows it.
@@ -90,7 +107,7 @@ function errorResponse(status:number, message:string):Response {
 }
 
 /** One work package as the API renders it, with the links a card reads. */
-function workPackageDocument(id:number, subject:string):Record<string, unknown> {
+function workPackageDocument(id:number, subject:string, projectName = 'Demo project'):Record<string, unknown> {
   return {
     _type: 'WorkPackage',
     id,
@@ -101,11 +118,25 @@ function workPackageDocument(id:number, subject:string):Record<string, unknown> 
     duration: 'P3D',
     _links: {
       self: { href: `/api/v3/work_packages/${id}` },
-      project: { href: '/api/v3/projects/42', title: 'Demo project' },
+      project: { href: '/api/v3/projects/42', title: projectName },
       status: { href: '/api/v3/statuses/1', title: 'In progress' },
       assignee: { href: '/api/v3/users/7', title: 'Bernd' },
     },
   };
+}
+
+/** The path of an address a request was issued to. */
+function pathOf(input:unknown):string {
+  return new URL(String(input), window.location.origin).pathname;
+}
+
+/** The turns a request's answer takes to reach the pane's state, which no assertion may precede. */
+async function flushMicrotasks():Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
 }
 
 function plannerWorkPackage(overrides:Partial<PlannerWorkPackage> = {}):PlannerWorkPackage {
@@ -128,6 +159,22 @@ interface PaneOptions {
   queryProps?:QueryProps;
   projectId?:string;
   excludedWorkPackageIds?:string[];
+  /**
+   * Set to mount a probe beside the pane that reports the toast interface the pane uses, which is
+   * the only way to observe that a report was made: a message is raised by a view calling the hook,
+   * never by marking up the provider.
+   */
+  toastHandle?:ToastApiHandle;
+}
+
+interface ToastApiHandle {
+  api?:ToastApi;
+}
+
+/** Reports the provider's toast interface out to the spec. */
+function ToastApiCapture({ handle }:{ handle:ToastApiHandle }):ReactElement | null {
+  handle.api = useToast();
+  return null;
 }
 
 interface RenderedPane {
@@ -142,6 +189,8 @@ interface RenderedPane {
 describe('AddExistingPane', () => {
   let csrfMeta:HTMLMetaElement;
   let fetchMock:Mock;
+  /** What the stubbed API answers the next search with, which a case replaces as it needs. */
+  let respond:() => Response | Promise<Response>;
 
   /** The element the pane is mounted from, with the spy the caller already created. */
   function paneElement(
@@ -155,7 +204,15 @@ describe('AddExistingPane', () => {
       onOpenWorkPackage,
     };
 
-    return createElement(ToastProvider, null, createElement(AddExistingPane, props));
+    const pane = createElement(AddExistingPane, props);
+
+    return createElement(
+      ToastProvider,
+      null,
+      options.toastHandle === undefined
+        ? pane
+        : createElement(Fragment, null, pane, createElement(ToastApiCapture, { handle: options.toastHandle })),
+    );
   }
 
   function renderPane(options:PaneOptions = {}):RenderedPane {
@@ -197,6 +254,17 @@ describe('AddExistingPane', () => {
     return call[0];
   }
 
+  /** The init the pane issued the `index`th request with. */
+  function requestInitAt(index:number):RequestInit {
+    const init = (fetchMock.mock.calls[index] as [string, RequestInit | undefined] | undefined)?.[1];
+
+    if (init === undefined) {
+      throw new Error(`The pane issued no request with an init at index ${index}.`);
+    }
+
+    return init;
+  }
+
   /** The `filters` parameter of a request URL, decoded. */
   function filtersOf(url:string):Record<string, { operator:string; values:unknown[] }>[] {
     const encoded = new URL(url, window.location.origin).searchParams.get('filters');
@@ -220,13 +288,32 @@ describe('AddExistingPane', () => {
     // `imagePath` reads the asset host the entry point publishes on the global object.
     vi.stubGlobal('publicAssetPath', ASSET_HOST);
 
-    fetchMock = vi.fn(() => Promise.resolve(collectionOf([
-      workPackageDocument(Number(INCLUDED_ID), 'Task 2'),
-    ])));
+    // The stub answers the work package collection only: an address the endpoint module does not
+    // produce is a stray request and fails the case that made it (AAP 0.10.1 constraint 6).
+    respond = () => collectionOf([workPackageDocument(Number(INCLUDED_ID), 'Task 2')]);
+
+    fetchMock = vi.fn((input:RequestInfo | URL) => {
+      const path = pathOf(input);
+
+      if (!SEARCH_PATHS.includes(path)) {
+        throw new Error(`The pane requested "${path}", which is not a work package search.`);
+      }
+
+      return Promise.resolve(respond());
+    });
     vi.stubGlobal('fetch', fetchMock);
   });
 
   afterEach(() => {
+    // Nothing this pane needs may be fetched from anywhere the endpoint module does not produce.
+    const stray = fetchMock.mock.calls
+      .map((call) => pathOf(call[0]))
+      .filter((path) => !SEARCH_PATHS.includes(path));
+
+    if (stray.length > 0) {
+      throw new Error(`The pane requested ${stray.join(', ')}, which is not a work package search.`);
+    }
+
     csrfMeta.remove();
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -270,6 +357,7 @@ describe('AddExistingPane', () => {
 
       const url = requestUrlAt(0);
       expect(url.startsWith(`/api/v3/projects/${PROJECT_ID}/work_packages?`)).toBe(true);
+      expect(requestInitAt(0).method).toBe('GET');
 
       const request = new URL(url, window.location.origin);
       expect(request.searchParams.get('pageSize')).toBe('-1');
@@ -277,6 +365,61 @@ describe('AddExistingPane', () => {
         { status: { operator: 'o', values: [] } },
         { typeahead: { operator: '**', values: [SEARCH_TERM] } },
       ]);
+    });
+
+    describe('the debounce', () => {
+      /** Types a term and lets `ms` of the debounce window pass, as a keyboard does. */
+      async function typeAndWait(pane:RenderedPane, term:string, ms:number):Promise<void> {
+        await act(async () => {
+          pane.search(term);
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      }
+
+      /** Lets the settled term reach the API and its answer reach the pane. */
+      async function settleSearch():Promise<void> {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(ADD_EXISTING_SEARCH_DEBOUNCE_MS);
+          await flushMicrotasks();
+        });
+      }
+
+      it('keeps the window the Angular pane waited with', () => {
+        // The pane it replaces searched on `debounceTime(500)`; the timing is part of the behaviour
+        // the feature specs watch for, so it is pinned rather than merely read.
+        expect(ADD_EXISTING_SEARCH_DEBOUNCE_MS).toBe(500);
+      });
+
+      it('sends one request for a burst of keystrokes and one more for the next settled term', async () => {
+        vi.useFakeTimers();
+        const pane = renderPane();
+
+        // Three keystrokes, each arriving midway through the window the previous one opened, so no
+        // term ever stands for a whole window and only the last one settles.
+        await typeAndWait(pane, 'T', ADD_EXISTING_SEARCH_DEBOUNCE_MS / 2);
+        await typeAndWait(pane, 'Ta', ADD_EXISTING_SEARCH_DEBOUNCE_MS / 2);
+        await typeAndWait(pane, SEARCH_TERM, 0);
+
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        await settleSearch();
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(filtersOf(requestUrlAt(0))).toEqual([
+          { status: { operator: 'o', values: [] } },
+          { typeahead: { operator: '**', values: [SEARCH_TERM] } },
+        ]);
+
+        // A search that has been answered once is asked again for the next settled term.
+        await typeAndWait(pane, SECOND_TERM, ADD_EXISTING_SEARCH_DEBOUNCE_MS);
+        await settleSearch();
+
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(filtersOf(requestUrlAt(1))).toEqual([
+          { status: { operator: 'o', values: [] } },
+          { typeahead: { operator: '**', values: [SECOND_TERM] } },
+        ]);
+      });
     });
 
     it('never sends a blank term, showing the illustration again when the field is cleared', async () => {
@@ -329,11 +472,35 @@ describe('AddExistingPane', () => {
       expect(pane.container.querySelector(EMPTY_STATE_SELECTOR)).toBeNull();
     });
 
+    it('renders a card for every work package the search returned', async () => {
+      respond = () => collectionOf([
+        workPackageDocument(Number(INCLUDED_ID), 'Task 2'),
+        workPackageDocument(Number(OTHER_ID), 'Task 3'),
+      ]);
+
+      const pane = renderPane();
+
+      pane.search(SEARCH_TERM);
+
+      await waitFor(() => {
+        expect(pane.container.querySelectorAll("[data-test-selector^='op-add-existing-pane--wp-']")).toHaveLength(2);
+      }, { timeout: SETTLE_TIMEOUT });
+
+      const ids = Array.from(pane.container.querySelectorAll<HTMLElement>('.op-add-existing-pane--wp'))
+        .map((card) => card.dataset.workPackageId);
+
+      expect(ids).toEqual([INCLUDED_ID, OTHER_ID]);
+      expect(pane.container.querySelector(`[data-test-selector='op-add-existing-pane--wp-${OTHER_ID}']`))
+        .toHaveClass('op-wp-single-card', `op-wp-single-card-${OTHER_ID}`, 'op-add-existing-pane--wp');
+      expect(pane.container.querySelector(`[data-test-selector='op-add-existing-pane--wp-${OTHER_ID}']`))
+        .toHaveTextContent('Task 3');
+    });
+
     it('leaves out the work packages the planner already shows', async () => {
-      fetchMock.mockImplementation(() => Promise.resolve(collectionOf([
+      respond = () => collectionOf([
         workPackageDocument(Number(EXCLUDED_ID), 'Task 1'),
         workPackageDocument(Number(INCLUDED_ID), 'Task 2'),
-      ])));
+      ]);
 
       const pane = renderPane({ excludedWorkPackageIds: [EXCLUDED_ID] });
 
@@ -347,7 +514,7 @@ describe('AddExistingPane', () => {
     });
 
     it('says so in words, without the illustration, when the search found nothing', async () => {
-      fetchMock.mockImplementation(() => Promise.resolve(collectionOf([])));
+      respond = () => collectionOf([]);
 
       const pane = renderPane();
 
@@ -383,26 +550,40 @@ describe('AddExistingPane', () => {
     });
 
     it('reports a failed search through the toast and keeps the pane usable', async () => {
-      fetchMock.mockImplementation(() => Promise.resolve(errorResponse(422, 'Search failed')));
+      respond = () => errorResponse(500, 'Search failed');
 
-      const pane = renderPane();
+      const toastHandle:ToastApiHandle = {};
+      const pane = renderPane({ toastHandle });
+      const api = toastHandle.api;
+
+      if (api === undefined) {
+        throw new Error('The probe reported no toast interface.');
+      }
+
+      const showApiError = vi.spyOn(api, 'showApiError');
 
       pane.search(SEARCH_TERM);
 
       await waitFor(() => {
-        expect(pane.container.querySelector(TOAST_ERROR_SELECTOR)).not.toBeNull();
+        expect(showApiError).toHaveBeenCalledTimes(1);
       }, { timeout: SETTLE_TIMEOUT });
 
-      expect(pane.container.querySelector(TOAST_ERROR_SELECTOR)).toHaveTextContent('Search failed');
+      const [error, fallback] = showApiError.mock.calls[0] as [unknown, string];
+
+      expect(error).toMatchObject({ status: 500, message: 'Search failed' });
+      // The key the view names, carried back by the stubbed translator: the assertion targets the
+      // key that was asked for, never the copy a real translation would return.
+      expect(fallback).toBe('t:js.hal.error.general');
+
+      expect(pane.container.querySelector(PANE_SELECTOR)).not.toBeNull();
       expect(pane.container.querySelector('[data-test-selector^="op-add-existing-pane--wp-"]')).toBeNull();
       expect(pane.container.querySelector(EMPTY_STATE_SELECTOR)).not.toBeNull();
     });
 
-    it('renders a hostile subject as text and creates no markup from it', async () => {
-      const hostile = '<img src=x onerror="window.pwnedBySubject = true">';
-      fetchMock.mockImplementation(() => Promise.resolve(collectionOf([
-        workPackageDocument(Number(INCLUDED_ID), hostile),
-      ])));
+    it('renders a hostile subject and project name as text and creates no markup from them', async () => {
+      respond = () => collectionOf([
+        workPackageDocument(Number(INCLUDED_ID), HOSTILE_TEXT, HOSTILE_TEXT),
+      ]);
 
       const pane = renderPane();
 
@@ -413,10 +594,14 @@ describe('AddExistingPane', () => {
       }, { timeout: SETTLE_TIMEOUT });
 
       const card = pane.container.querySelector(`.op-wp-single-card-${INCLUDED_ID}`);
+
       expect(card?.querySelector('[data-test-selector="op-wp-single-card--content-subject"]'))
-        .toHaveTextContent(hostile);
+        .toHaveTextContent(HOSTILE_TEXT);
+      expect(card?.querySelector('.op-wp-single-card--content-project-name'))
+        .toHaveTextContent(HOSTILE_TEXT);
       expect(card?.querySelectorAll('img')).toHaveLength(0);
-      expect((window as unknown as Record<string, unknown>).pwnedBySubject).toBeUndefined();
+      expect(pane.container.querySelectorAll('img')).toHaveLength(0);
+      expect((window as unknown as Record<string, unknown>).pwnedByAddExistingPane).toBeUndefined();
     });
   });
 
@@ -481,6 +666,75 @@ describe('AddExistingPane', () => {
       expect(destroy).toHaveBeenCalledTimes(1);
     });
   });
+
+  describe('teardown', () => {
+    it('clears the debounce, so a term typed and abandoned is never sent', async () => {
+      vi.useFakeTimers();
+      respond = () => new Promise<Response>(() => {
+        // A request the API never answers: the pane may not wait for it either.
+      });
+
+      const pane = renderPane();
+      pane.search(SEARCH_TERM);
+      pane.unmount();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ADD_EXISTING_SEARCH_DEBOUNCE_MS);
+        await flushMicrotasks();
+      });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('writes a late answer nowhere and warns about nothing', async () => {
+      vi.useFakeTimers();
+      const consoleError = vi.spyOn(console, 'error');
+      const pending:((response:Response) => void)[] = [];
+
+      respond = () => new Promise<Response>((resolve) => {
+        pending.push(resolve);
+      });
+
+      const pane = renderPane();
+      pane.search(SEARCH_TERM);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ADD_EXISTING_SEARCH_DEBOUNCE_MS);
+        await flushMicrotasks();
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      pane.unmount();
+
+      await act(async () => {
+        pending.forEach((resolve) => resolve(collectionOf([
+          workPackageDocument(Number(INCLUDED_ID), 'Task 2'),
+        ])));
+        await flushMicrotasks();
+      });
+
+      expect(consoleError).not.toHaveBeenCalled();
+      expect(pane.container.childElementCount).toBe(0);
+    });
+  });
+
+  describe('what it writes', () => {
+    it('leaves storage and the cookie jar untouched', async () => {
+      const setItem = vi.spyOn(Storage.prototype, 'setItem');
+      const cookies = document.cookie;
+
+      const pane = renderPane();
+      pane.search(SEARCH_TERM);
+
+      await waitFor(() => {
+        expect(pane.container.querySelector(`.op-wp-single-card-${INCLUDED_ID}`)).not.toBeNull();
+      }, { timeout: SETTLE_TIMEOUT });
+
+      expect(setItem).not.toHaveBeenCalled();
+      expect(document.cookie).toBe(cookies);
+    });
+  });
 });
 
 describe('the drop zone request', () => {
@@ -501,6 +755,21 @@ describe('the drop zone request', () => {
     ]);
   });
 
+  it('leaves the settings it read untouched', () => {
+    const queryProps:QueryProps = {
+      f: [
+        { n: 'assignee', o: '=', v: ['7'] },
+        { n: 'datesInterval', o: '<>d', v: ['2026-01-01', '2026-01-31'] },
+        { n: 'status', o: 'o', v: [] },
+      ],
+    };
+    const snapshot = structuredClone(queryProps);
+
+    buildDropZoneFilterParams({ queryProps, projectId: PROJECT_ID, search: SEARCH_TERM });
+
+    expect(queryProps).toEqual(snapshot);
+  });
+
   it('carries the boolean shorthand and drops a value it cannot send', () => {
     expect(searchFilters({
       f: [
@@ -516,20 +785,27 @@ describe('the drop zone request', () => {
 });
 
 describe('the values a drop asks for', () => {
-  it('keeps the duration the work package has', () => {
-    expect(buildPlannerDropValues(plannerWorkPackage(), '2026-02-02', '/api/v3/users/7')).toEqual({
-      startDate: '2026-02-02',
-      duration: 'P3D',
-      assignee: { href: '/api/v3/users/7' },
+  const DROP_DATE = '2024-06-11';
+  const ASSIGNEE_HREF = '/api/v3/users/7';
+
+  it.each<[string | null, string]>([
+    ['P5D', 'P5D'],
+    ['P3D', 'P3D'],
+    [null, 'P1D'],
+  ])('asks for the duration it found, or a single day when there is none: %s', (duration, expected) => {
+    expect(buildPlannerDropValues(plannerWorkPackage({ duration }), DROP_DATE, ASSIGNEE_HREF)).toEqual({
+      startDate: DROP_DATE,
+      duration: expected,
+      assignee: { href: ASSIGNEE_HREF },
     });
   });
 
-  it('drops a work package without a duration as a single day', () => {
-    expect(buildPlannerDropValues(plannerWorkPackage({ duration: null }), '2026-02-02', '/api/v3/users/7'))
-      .toEqual({
-        startDate: '2026-02-02',
-        duration: 'P1D',
-        assignee: { href: '/api/v3/users/7' },
-      });
+  it('leaves the work package it read untouched', () => {
+    const workPackage = plannerWorkPackage({ duration: null });
+    const snapshot = structuredClone(workPackage);
+
+    buildPlannerDropValues(workPackage, DROP_DATE, ASSIGNEE_HREF);
+
+    expect(workPackage).toEqual(snapshot);
   });
 });

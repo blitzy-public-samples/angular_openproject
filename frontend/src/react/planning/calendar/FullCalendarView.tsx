@@ -1,0 +1,621 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+import type {
+  Calendar,
+  CalendarApi,
+  DateSelectArg,
+  DatesSetArg,
+  EventApi,
+  EventClickArg,
+  EventDropArg,
+  EventMountArg,
+  EventSourceInput,
+} from '@fullcalendar/core';
+import type {
+  EventDragStartArg,
+  EventDragStopArg,
+  EventResizeDoneArg,
+  EventResizeStartArg,
+} from '@fullcalendar/interaction';
+import FullCalendar from '@fullcalendar/react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactElement } from 'react';
+
+import { useToast } from '../components/Toast';
+import { readLocale } from '../context/locale';
+import { useI18n } from '../i18n/useI18n';
+import type { QueryProps } from '../query/useQueryProps';
+import {
+  openFullView, turboNavigation, visitSplitCreate, visitSplitView,
+} from '../query/useUrlState';
+import { useWorkPackageDateChange } from '../work-packages/useWorkPackageDateChange';
+import type { UseWorkPackageDateChangeResult } from '../work-packages/useWorkPackageDateChange';
+import {
+  BACKGROUND_EVENT_SOURCE,
+  buildCalendarOptions,
+  datesFromCalendarEvent,
+  isDropRejectedOnNonWorkingDay,
+} from './calendarOptions';
+import {
+  addNonWorkingDayBackgroundEvents,
+  isMilestoneWorkPackage,
+  removeBackgroundEvents,
+  useCalendarEvents,
+} from './useCalendarEvents';
+import type { CalendarEventInput, CalendarEventProps, WorkPackageLike } from './useCalendarEvents';
+import { useCalendarNavigation } from './useCalendarNavigation';
+
+/*
+ * The calendar area of the calendar page: one FullCalendar instance over the work packages
+ * and the meetings of the query the page resolved from the URL.
+ *
+ * This file is the wiring only. Every rule it applies — which options the calendar runs with,
+ * which class marks a day nobody works, what a drag writes back — lives in `./calendarOptions`
+ * and `./useCalendarEvents` beside it, where it is tested without a browser drag, and this
+ * file carries the wrapper element the feature specs select on and the ten listeners
+ * FullCalendar calls back into.
+ *
+ * It issues no request of its own: the events arrive from `useCalendarEvents` and the two
+ * writes from `useWorkPackageDateChange`, both reaching the API through `../api/client`,
+ * which reads the page's CSRF token on every call. Nothing is stored, nothing is logged, and
+ * no message is composed from markup: a subject or a meeting title travels to FullCalendar as
+ * a plain string and FullCalendar renders it as text.
+ *
+ * It expects an ancestor `QueryProvider` — the query client of this mount — a
+ * `PageContextProvider` and a `ToastProvider`, all three supplied by the element host of
+ * `op-react-calendar-view` around the view.
+ */
+
+/** The props the calendar area receives from the page chrome of the calendar view. */
+export interface FullCalendarViewProps {
+  /**
+   * The project the page shows, as `meta[name="current_project"]` reports it.
+   *
+   * Absent on a page without a project, where the calendar lists the work packages and the
+   * meetings of every project the user may see.
+   */
+  projectId?:number | string;
+
+  /** The query settings the page resolved from `query_props`. */
+  queryProps?:QueryProps;
+
+  /**
+   * Raised when the user right-clicks a work package event, carrying the id the event was
+   * mounted with and the browser event behind it.
+   *
+   * The menu itself is not built here. The Angular calendar opened a
+   * `WorkPackageViewContextMenu` through the context-menu service, and no recorded calendar
+   * spec right-clicks an event, so this layer raises the selection and leaves the menu to a
+   * caller that owns one. A right-click on the grid itself is not raised at all, so the
+   * browser's own menu keeps working there.
+   */
+  onContextMenu?:(input:{ workPackageId:string; event:MouseEvent }) => void;
+}
+
+/** The window the calendar last reported, which is the range its events are fetched for. */
+interface VisibleRange {
+  /** The first day the view draws, including the leading days of a month grid. */
+  start?:Date;
+
+  /** The day after the last day the view draws, as FullCalendar reports it. */
+  end?:Date;
+}
+
+/** One date change a gesture asked for, and what to undo when the API refuses it. */
+interface DateChangeRequest {
+  /** The work package the event draws. */
+  workPackage:WorkPackageLike;
+
+  /** The day the event starts on after the gesture. */
+  startDate:string;
+
+  /** The day the event ends on after the gesture, inclusive. */
+  endDate:string;
+
+  /** Whether the user moved the event, as opposed to changing one of its ends. */
+  dragged:boolean;
+
+  /** Puts the event back where it was. */
+  revert:() => void;
+}
+
+/**
+ * The values the write path accepts, taken from the hook that declares them so this module
+ * never spells that contract out a second time.
+ */
+type DateChangeValues = Parameters<UseWorkPackageDateChangeResult['changeDates']>[0]['changes'];
+
+/** The source id of the work package events, as the Angular calendar declared it. */
+const WORK_PACKAGES_SOURCE_ID = 'work_packages';
+
+/** The source id of the meeting events, which are drawn as blocks rather than as list entries. */
+const MEETINGS_SOURCE_ID = 'meetings';
+
+/** No window is known before the calendar has rendered, so nothing is fetched until then. */
+const NO_RANGE:VisibleRange = {};
+
+/**
+ * The calendar area: a FullCalendar month or week grid over the query's work packages and
+ * meetings, draggable and resizable where the API lets the work package be changed.
+ *
+ * A re-render of the page above this component does not build a second calendar: the options
+ * object is memoised against its real inputs, so FullCalendar receives the same option object
+ * it already runs with and leaves the grid, its scroll position and an open drag untouched.
+ */
+export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
+  const { projectId, queryProps, onContextMenu } = props;
+
+  const navigation = useCalendarNavigation();
+  const [visibleRange, setVisibleRange] = useState<VisibleRange>(NO_RANGE);
+  const eventsState = useCalendarEvents({
+    projectId,
+    queryProps,
+    startDate: visibleRange.start,
+    endDate: visibleRange.end,
+  });
+  // Declared before the write path below, which reports both of its outcomes through them: a
+  // refusal has to reach the user as the message the API sent, and an accepted change as the
+  // same success notice the Angular calendar showed.
+  const toast = useToast();
+  const { t, locale } = useI18n();
+  const localeInfo = useMemo(() => readLocale(), []);
+  // The write hook declares `changeDates` as a method of its result, and taking it out of the
+  // result is what this view wants: the callable closes over the hook's own state and reads no
+  // `this`. The rule is silenced at the two destructuring sites rather than the signatures of
+  // two modules this file does not own being changed for it.
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  const { changeDates } = useWorkPackageDateChange({
+    projectId,
+    onSuccess: () => toast.showSuccess(t('js.notice_successful_update')),
+    onError: (_error, message) => toast.showError(message),
+  });
+  const calendarRef = useRef<FullCalendar>(null);
+
+  // What has already been reported, so a failure or a truncation notice is raised once per
+  // value rather than once per render, and a toast the user dismissed is not put back.
+  const reportedRef = useRef<{ error?:unknown; notice?:string }>({});
+
+  const {
+    events,
+    weekdays,
+    nonWorkingDays,
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    isNonWorkingDay,
+    error: loadError,
+    tooManyResultsText,
+  } = eventsState;
+
+  /** The calendar instance, or `null` before it has rendered. */
+  const calendarApi = useCallback(():CalendarApi | null => calendarRef.current?.getApi() ?? null, []);
+
+  /** Take the shading a drag laid down back off the calendar. */
+  const clearBackgroundEvents = useCallback(():void => {
+    const api = calendarApi();
+
+    if (api !== null) {
+      removeBackgroundEvents(asCalendar(api));
+    }
+  }, [calendarApi]);
+
+  /**
+   * Write one date change and put the event back when the API refuses it.
+   *
+   * The write hook validates through the work package form before it patches anything, restores
+   * the cached document on failure and reports the message through `onError`, so all that is
+   * left here is undoing the gesture on screen.
+   */
+  const submitDateChange = useCallback(async (input:DateChangeRequest):Promise<void> => {
+    try {
+      await changeDates({
+        workPackageId: input.workPackage.id,
+        changes: dateChangesFor(input.workPackage, input, input.dragged),
+        lockVersion: lockVersionOf(input.workPackage),
+      });
+    } catch {
+      // Nothing is shown here: the message belongs to the write hook, which already raised it.
+      input.revert();
+    }
+  }, [changeDates]);
+
+  /**
+   * Record the window the calendar reports and mirror it into `cdate` and `cview`.
+   *
+   * This is also what lets the first request happen: the events are fetched for a window, and
+   * none exists until FullCalendar has reported one.
+   */
+  const handleDatesSet = useCallback((arg:DatesSetArg):void => {
+    const start = arg.view.activeStart;
+    const end = arg.view.activeEnd;
+
+    // The same window is reported again after an option change. Keeping the object already in
+    // state then leaves the events hook with the range it has fetched instead of re-keying it.
+    setVisibleRange((current) => (
+      current.start?.getTime() === start.getTime() && current.end?.getTime() === end.getTime()
+        ? current
+        : { start, end }
+    ));
+
+    navigation.handleDatesSet(arg);
+  }, [navigation]);
+
+  /**
+   * Tag a work package event with the id of the work package it draws, which is what the
+   * wrapper's context menu reads back off the node the user right-clicked.
+   *
+   * A meeting's event is left alone: it carries its own id and opens its own page.
+   */
+  const handleEventDidMount = useCallback((arg:EventMountArg):void => {
+    const workPackage = workPackageOf(arg.event);
+
+    if (workPackage !== undefined) {
+      arg.el.dataset.workPackageId = workPackage.id;
+    }
+  }, []);
+
+  /**
+   * Open the split create form for the days the user dragged across.
+   *
+   * Only the calendar page is a partitioned query space that can hold a split view; the
+   * dashboard and My Page widgets share this area and create nothing.
+   */
+  const handleSelect = useCallback((arg:DateSelectArg):void => {
+    if (!onCalendarPage()) {
+      return;
+    }
+
+    const { startDate, endDate } = datesFromCalendarEvent(arg);
+    // A range that starts or ends on a day nobody works would be refused when the work package
+    // is saved, so the form is opened with the flag that lets it keep those dates.
+    const spansNonWorkingDay = isNonWorkingDay(startDate) || isNonWorkingDay(endDate);
+
+    visitSplitCreate({
+      startDate,
+      dueDate: endDate,
+      ...(spansNonWorkingDay ? { ignoreNonWorkingDays: 'true' } : {}),
+    });
+  }, [isNonWorkingDay]);
+
+  /** Open the document behind a clicked event: the meeting's page, or the work package. */
+  const handleEventClick = useCallback((arg:EventClickArg):void => {
+    const { meeting, workPackage } = arg.event.extendedProps as CalendarEventProps;
+
+    if (meeting !== undefined) {
+      // A meeting belongs to no query space, so it opens as its own page.
+      turboNavigation.visit(`${window.appBasePath ?? ''}/meetings/${meeting.id}`);
+      return;
+    }
+
+    if (workPackage === undefined) {
+      return;
+    }
+
+    if (onCalendarPage()) {
+      // Rails renders the split view into the right-hand column; nothing is fetched here.
+      visitSplitView(workPackage.id);
+      return;
+    }
+
+    openFullView(workPackage.displayId ?? workPackage.id);
+  }, []);
+
+  /** Write the dates a drag moved the event to, unless it landed on a day nobody works. */
+  const handleEventDrop = useCallback((arg:EventDropArg):void => {
+    const workPackage = workPackageOf(arg.event);
+
+    if (workPackage === undefined) {
+      return;
+    }
+
+    if (isDropRejectedOnNonWorkingDay({
+      start: arg.event.startStr,
+      ignoreNonWorkingDays: workPackage.ignoreNonWorkingDays,
+      isNonWorkingDay,
+    })) {
+      toast.showError(t('js.team_planner.cannot_drag_to_non_working_day'));
+      arg.revert();
+      return;
+    }
+
+    const { startDate, endDate } = datesFromCalendarEvent(arg.event);
+
+    void submitDateChange({
+      workPackage, startDate, endDate, dragged: true, revert: () => arg.revert(),
+    });
+  }, [isNonWorkingDay, submitDateChange, t, toast]);
+
+  /** Write the dates a resize produced, unless an end landed on a day nobody works. */
+  const handleEventResize = useCallback((arg:EventResizeDoneArg):void => {
+    const workPackage = workPackageOf(arg.event);
+
+    if (workPackage === undefined) {
+      return;
+    }
+
+    const { startDate, endDate } = datesFromCalendarEvent(arg.event);
+
+    // A resize changes both ends, so both are checked: the one the user dragged and the one
+    // that stayed where it was.
+    if (isDropRejectedOnNonWorkingDay({
+      start: arg.event.startStr,
+      end: endDate,
+      ignoreNonWorkingDays: workPackage.ignoreNonWorkingDays,
+      isNonWorkingDay,
+    })) {
+      toast.showError(t('js.team_planner.cannot_drag_to_non_working_day'));
+      arg.revert();
+      return;
+    }
+
+    void submitDateChange({
+      workPackage, startDate, endDate, dragged: false, revert: () => arg.revert(),
+    });
+  }, [isNonWorkingDay, submitDateChange, t, toast]);
+
+  /**
+   * Shade the non-working days of the visible range while a drag or a resize is under way, so
+   * the user can see where the event may not be dropped.
+   */
+  const handleInteractionStart = useCallback((arg:EventDragStartArg | EventResizeStartArg):void => {
+    const workPackage = workPackageOf(arg.event);
+    const api = calendarApi();
+
+    // A work package that may start or finish on a day nobody works has nothing to shade.
+    if (workPackage?.ignoreNonWorkingDays !== true && api !== null) {
+      addNonWorkingDayBackgroundEvents(asCalendar(api), isNonWorkingDay);
+    }
+  }, [calendarApi, isNonWorkingDay]);
+
+  /**
+   * Release the gesture's shading and the pointer-events FullCalendar set for the drag.
+   *
+   * Without the second half the calendar stays unclickable once the first drag has happened.
+   */
+  const handleEventDragStop = useCallback((arg:EventDragStopArg):void => {
+    arg.el.style.removeProperty('pointer-events');
+    clearBackgroundEvents();
+  }, [clearBackgroundEvents]);
+
+  /** Release the gesture's shading, which a resize has no pointer-events override to undo. */
+  const handleEventResizeStop = useCallback(():void => {
+    clearBackgroundEvents();
+  }, [clearBackgroundEvents]);
+
+  /**
+   * Raise the work package a right-click landed on, and leave every other right-click alone.
+   *
+   * Nothing is prevented here: with no menu to show in its place, suppressing the browser's
+   * own would take a capability away without offering one.
+   */
+  const handleContextMenu = useCallback((event:ReactMouseEvent<HTMLDivElement>):void => {
+    const container = (event.target as HTMLElement | null)?.closest('.fc-event');
+    const workPackageId = container instanceof HTMLElement ? container.dataset.workPackageId : undefined;
+
+    if (workPackageId === undefined || workPackageId === '') {
+      return;
+    }
+
+    onContextMenu?.({ workPackageId, event: event.nativeEvent });
+  }, [onContextMenu]);
+
+  const workPackageEvents = useMemo<CalendarEventInput[]>(
+    () => events.filter((event) => event.extendedProps.workPackage !== undefined),
+    [events],
+  );
+
+  const meetingEvents = useMemo<CalendarEventInput[]>(
+    () => events.filter((event) => event.extendedProps.meeting !== undefined),
+    [events],
+  );
+
+  /*
+   * The three event sources, held on one array and on objects of their own for as long as their
+   * contents are unchanged. FullCalendar recognises a source by the identity of its definition,
+   * so a fresh object per render would make it drop and re-add every source on every render —
+   * taking with them the shading a drag has just laid down.
+   */
+  const eventSources = useMemo<EventSourceInput[]>(() => [
+    { id: WORK_PACKAGES_SOURCE_ID, events: workPackageEvents },
+    { id: MEETINGS_SOURCE_ID, events: meetingEvents, eventDisplay: 'block' },
+    BACKGROUND_EVENT_SOURCE,
+  ], [workPackageEvents, meetingEvents]);
+
+  const options = useMemo(() => buildCalendarOptions({
+    initialDate: navigation.initialDate,
+    initialView: navigation.initialView,
+    locale,
+    firstDayOfWeek: localeInfo.firstDayOfWeek,
+    weekdays,
+    nonWorkingDays,
+    eventSources,
+    handlers: {
+      datesSet: handleDatesSet,
+      select: handleSelect,
+      eventDidMount: handleEventDidMount,
+      eventDrop: handleEventDrop,
+      eventResize: handleEventResize,
+      eventDragStart: handleInteractionStart,
+      eventDragStop: handleEventDragStop,
+      eventResizeStart: handleInteractionStart,
+      eventResizeStop: handleEventResizeStop,
+      eventClick: handleEventClick,
+    },
+  }), [
+    navigation.initialDate,
+    navigation.initialView,
+    locale,
+    localeInfo.firstDayOfWeek,
+    weekdays,
+    nonWorkingDays,
+    eventSources,
+    handleDatesSet,
+    handleSelect,
+    handleEventDidMount,
+    handleEventDrop,
+    handleEventResize,
+    handleInteractionStart,
+    handleEventDragStop,
+    handleEventResizeStop,
+    handleEventClick,
+  ]);
+
+  /*
+   * A failed request is reported and the calendar stays: the grid, its shading, its navigation
+   * and the toolbar above it remain usable, and an empty query renders a real empty grid rather
+   * than a blank area or a skeleton nobody removes.
+   */
+  useEffect(() => {
+    if (loadError === undefined || reportedRef.current.error === loadError) {
+      return;
+    }
+
+    reportedRef.current.error = loadError;
+    toast.showApiError(loadError, t('js.error.internal'));
+  }, [loadError, t, toast]);
+
+  /*
+   * The truncation notice is raised once per message. The Angular calendar sent it through the
+   * toaster's notice channel, which the shared toast does not have; it travels on the error
+   * channel instead, so it is announced rather than dropped.
+   */
+  useEffect(() => {
+    if (tooManyResultsText === undefined) {
+      reportedRef.current.notice = undefined;
+      return;
+    }
+
+    if (reportedRef.current.notice === tooManyResultsText) {
+      return;
+    }
+
+    reportedRef.current.notice = tooManyResultsText;
+    toast.showError(tooManyResultsText);
+  }, [tooManyResultsText, toast]);
+
+  /*
+   * Tear the calendar down with the view, so no `.fc-` node, no resize observer and no document
+   * listener outlives the mount. The library's own React wrapper destroys the instance it built
+   * on unmount as well, and a second `destroy()` is a no-op.
+   */
+  useEffect(() => {
+    return () => {
+      const api = calendarRef.current?.getApi();
+
+      if (api !== undefined) {
+        asCalendar(api).destroy();
+      }
+    };
+  }, []);
+
+  return (
+    <div
+      className="op-wp-calendar"
+      data-test-selector="op-wp-calendar"
+      data-indicator-name="table"
+      onContextMenu={handleContextMenu}
+    >
+      <FullCalendar ref={calendarRef} {...options} />
+    </div>
+  );
+}
+
+/**
+ * The work package an event draws, or `undefined` for a meeting.
+ *
+ * `useCalendarEvents` puts the document behind each event on `extendedProps`, which FullCalendar
+ * types as an open dictionary; the calendar's own shape is asserted once here rather than in
+ * every handler that needs the document.
+ */
+function workPackageOf(event:EventApi):WorkPackageLike | undefined {
+  return (event.extendedProps as CalendarEventProps).workPackage;
+}
+
+/**
+ * Whether the page this view lives on is the calendar page, which is the only page whose query
+ * space holds a split view. The dashboard and My Page widgets render this same area.
+ */
+function onCalendarPage():boolean {
+  return window.location.pathname.includes('/calendars/');
+}
+
+/**
+ * The version the change is based on, read off the work package document.
+ *
+ * The work package collection sends it with every element, and the API refuses a change that does
+ * not name the version it was made against. The write hook forwards whatever it is handed and
+ * falls back to the cache only for a document it holds, which these views never populate.
+ */
+function lockVersionOf(workPackage:WorkPackageLike):unknown {
+  return (workPackage as { lockVersion?:unknown }).lockVersion;
+}
+
+/**
+ * The calendar instance as the background-event helpers beside this view declare it.
+ *
+ * `@fullcalendar/react` hands its instance back as the public `CalendarApi`, while those helpers
+ * take the `Calendar` the library declares for the object it builds; at runtime it is that very
+ * instance. The narrowing is recorded here once rather than at each call site.
+ */
+function asCalendar(api:CalendarApi):Calendar {
+  return api as Calendar;
+}
+
+/**
+ * The values a gesture writes, ported from `OpWorkPackagesCalendarService#updateDates`.
+ *
+ * A resize sets both ends: the user dragged one of them. A drag keeps the length the work package
+ * has, so it sends the duration together with the start date the event was dropped on — or the due
+ * date alone for a work package without a start date, which is the only way to keep the one date
+ * such a document carries the one the user moved. A milestone carries a single date and is always
+ * written as the pair.
+ *
+ * The dates arrive as `YYYY-MM-DD` days already reduced from FullCalendar's exclusive end, so
+ * nothing is recomputed here that the caller has settled.
+ */
+export function dateChangesFor(
+  workPackage:WorkPackageLike,
+  dates:{ startDate:string; endDate:string },
+  dragged:boolean,
+):DateChangeValues {
+  if (!dragged || isMilestoneWorkPackage(workPackage)) {
+    return { startDate: dates.startDate, dueDate: dates.endDate };
+  }
+
+  const changes:DateChangeValues = {};
+
+  if (workPackage.duration) {
+    changes.duration = workPackage.duration;
+  }
+
+  if (workPackage.startDate) {
+    changes.startDate = dates.startDate;
+  } else {
+    changes.dueDate = dates.endDate;
+  }
+
+  return changes;
+}
