@@ -64,7 +64,13 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
     # The recaptcha gem omits the widget script and its data attributes when the environment is
     # listed in its skip_verify_env (%w[test cucumber] by default). Rendering with that skip
     # lifted is what a non-test environment renders, so these examples observe the real contract.
-    before { Recaptcha.with_configuration(skip_verify_env: []) { get :perform } }
+    # The key the gem itself resolves (from RECAPTCHA_SITE_KEY in a deployed process) is pinned
+    # per example, so an environment variable cannot decide what the page renders.
+    let(:configuration_site_key) { nil }
+
+    before do
+      Recaptcha.with_configuration(skip_verify_env: [], site_key: configuration_site_key) { get :perform }
+    end
 
     context "with recaptcha_type v2" do
       it "renders the challenge form" do
@@ -190,6 +196,19 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
         expect(loader[:nonce]).to be_present
       end
 
+      # challenges.cloudflare.com is never in script-src, so the loader is admitted by this response's
+      # nonce alone. The early-hint Link header Rails adds to a plain include carries no nonce, so the
+      # browser blocks that preload and reports a CSP violation on every load. The include must not
+      # emit the hint, and the element that does execute must keep its nonce.
+      it "emits no preload hint for the vendor loader it admits by nonce only" do
+        expect(response.headers["Link"].to_s).not_to include("challenges.cloudflare.com")
+
+        loader = page_html.find(
+          "script[src*='challenges.cloudflare.com/turnstile/v0/api.js']", visible: :all
+        )
+        expect(loader[:nonce]).to eq(request_nonce)
+      end
+
       it "wires the recaptcha perform controller" do
         expect(page_html).to have_css(
           "form#submit_captcha[data-controller='recaptcha--perform']" \
@@ -203,6 +222,99 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
         expect(response.body).not_to include("function submitTurnstileForm")
         expect(response.body).not_to include("window.onloadTurnstileCallback")
         expect(inline_scripts).to be_empty
+      end
+    end
+
+    # A website key that is missing, blank, unusable or paired with an unknown captcha type
+    # leaves the authentication stage active, so the page must fail legibly instead of raising
+    # or serving a challenge no visitor could solve.
+    shared_examples "a captcha configuration that cannot be solved" do
+      it "renders the verification failure instead of the challenge" do
+        expect(response).to be_successful
+        expect(response).to render_template "recaptcha/request/perform"
+        expect(page_html).to have_no_css("form#submit_captcha")
+        expect(page_html).to have_no_css("[data-sitekey]", visible: :all)
+        expect(page_html).to have_no_css("[data-recaptcha--perform-site-key-value]", visible: :all)
+        expect(page_html).to have_css("#login-form p", text: I18n.t("recaptcha.error_captcha"))
+      end
+    end
+
+    context "when the website key is configured outside the settings" do
+      let(:configuration_site_key) { "ENV-FALLBACK-SITE-KEY" }
+      let(:settings) do
+        {
+          plugin_openproject_recaptcha: {
+            "recaptcha_type" => captcha_type,
+            "secret_key" => "B"
+          }
+        }
+      end
+
+      it "renders the widget and the controller contract on the same resolved key" do
+        expect(response).to be_successful
+        expect(page_html).to have_css(
+          "form#submit_captcha[data-recaptcha--perform-site-key-value='ENV-FALLBACK-SITE-KEY']"
+        )
+        expect(page_html).to have_css(
+          "form#submit_captcha .g-recaptcha[data-sitekey='ENV-FALLBACK-SITE-KEY']"
+        )
+      end
+    end
+
+    context "when no website key is configured" do
+      let(:settings) do
+        {
+          plugin_openproject_recaptcha: {
+            "recaptcha_type" => captcha_type,
+            "secret_key" => "B"
+          }
+        }
+      end
+
+      it_behaves_like "a captcha configuration that cannot be solved"
+    end
+
+    context "when the website key is blank" do
+      let(:settings) do
+        {
+          plugin_openproject_recaptcha: {
+            "recaptcha_type" => captcha_type,
+            "website_key" => "",
+            "secret_key" => "B"
+          }
+        }
+      end
+
+      it_behaves_like "a captcha configuration that cannot be solved"
+    end
+
+    context "when the captcha type is not recognised" do
+      let(:captcha_type) { "v4" }
+
+      it_behaves_like "a captcha configuration that cannot be solved"
+
+      it "renders no widget container and no vendor script" do
+        expect(page_html).to have_no_css("#turnstile-container")
+        expect(page_html).to have_no_css("#login-form script[src]", visible: :all)
+      end
+    end
+
+    context "when the website key contains markup" do
+      let(:settings) do
+        {
+          plugin_openproject_recaptcha: {
+            "recaptcha_type" => captcha_type,
+            "website_key" => "\"><script>alert(1)</script><img src=x onerror=alert(1)>",
+            "secret_key" => "B"
+          }
+        }
+      end
+
+      it_behaves_like "a captcha configuration that cannot be solved"
+
+      it "renders the key as no markup at all" do
+        expect(response.body).not_to include("<script>alert(1)</script>")
+        expect(response.body).not_to include("onerror=alert(1)")
       end
     end
   end
