@@ -46,34 +46,93 @@ const DETAIL:TeamPlannerSelectDateDetail = {
   end: '2026-01-09',
 };
 
+/** The frame visit the Rails split create form is opened with. */
+const SPLIT_CREATE_OPTIONS:TurboVisitOptions = { frame: 'content-bodyRight', action: 'advance' };
+
+/**
+ * The parameters the planner's slot selection sends on, with `ignoreNonWorkingDays` kept the
+ * string the Rails endpoint reads rather than a boolean.
+ */
+function selectDateParameters(detail:TeamPlannerSelectDateDetail):Record<string, string> {
+  return {
+    startDate: detail.start,
+    dueDate: detail.end,
+    assignee_href: detail.assignee,
+    ignoreNonWorkingDays: 'true',
+  };
+}
+
 function goTo(location:string):void {
   window.history.replaceState({}, '', location);
 }
 
-function dispatchSelectDate(target:EventTarget, detail?:unknown):void {
-  target.dispatchEvent(new CustomEvent(TEAM_PLANNER_SELECT_DATE_EVENT, { detail }));
+/**
+ * Dispatches the event the way the Rails feature spec does
+ * (`modules/team_planner/spec/support/pages/team_planner.rb#add_item`).
+ */
+function dispatchSelectDate(
+  target:EventTarget,
+  detail?:unknown,
+  eventName:string = TEAM_PLANNER_SELECT_DATE_EVENT,
+):void {
+  target.dispatchEvent(new CustomEvent(eventName, { detail }));
 }
 
-/** The split create URL and Turbo options the event must produce. */
-function expectedVisit(parameters:Record<string, string>):[string, TurboVisitOptions] {
-  const params = new URLSearchParams(window.location.search);
-  Object.entries(parameters).forEach(([key, value]) => {
-    params.set(key, value);
+/** Dispatches on the document, inside `act`, for the cases that drive a mounted hook. */
+function dispatchOnDocument(detail?:unknown):void {
+  act(() => {
+    dispatchSelectDate(document, detail);
   });
+}
 
-  return [
-    `${PLANNER_PATH}/details/new?${params.toString()}`,
-    { frame: 'content-bodyRight', action: 'advance' },
-  ];
+interface SplitCreateVisit {
+  url:URL;
+  options:TurboVisitOptions | undefined;
+}
+
+/**
+ * The `navigation.visit` call at `callIndex`, parsed.
+ *
+ * The parameters are read through `URLSearchParams` rather than compared as a URL string, so a
+ * parameter order the spec did not anticipate cannot decide the assertion.
+ */
+function splitCreateVisit(visitSpy:Mock<NavigationPort['visit']>, callIndex = 0):SplitCreateVisit {
+  const call = visitSpy.mock.calls[callIndex];
+
+  // Without this the destructuring below would throw a TypeError instead of naming the failure.
+  expect(call).toBeDefined();
+
+  const [location, options] = call;
+
+  return { url: new URL(location, window.location.origin), options };
+}
+
+/** Asserts a visit opens the split create form of the planner the page is rendering. */
+function expectSplitCreateVisit(
+  visitSpy:Mock<NavigationPort['visit']>,
+  parameters:Record<string, string>,
+  callIndex = 0,
+):void {
+  const { url, options } = splitCreateVisit(visitSpy, callIndex);
+
+  expect(url.pathname).toBe(`${PLANNER_PATH}/details/new`);
+  expect(url.pathname.endsWith('/details/new')).toBe(true);
+  expect(options).toEqual(SPLIT_CREATE_OPTIONS);
+
+  Object.entries(parameters).forEach(([key, value]) => {
+    expect(url.searchParams.get(key)).toBe(value);
+  });
 }
 
 const MALFORMED_DETAILS:[string, unknown][] = [
   ['no detail at all', undefined],
   ['a null detail', null],
+  ['an empty detail', {}],
   ['a detail that is not an object', 'not-a-detail'],
   ['no start', { assignee: ASSIGNEE, end: '2026-01-09' }],
   ['no end', { assignee: ASSIGNEE, start: '2026-01-05' }],
   ['an empty start', { assignee: ASSIGNEE, start: '', end: '2026-01-09' }],
+  ['an empty end', { assignee: ASSIGNEE, start: '2026-01-05', end: '' }],
   ['dates that are not strings', { assignee: ASSIGNEE, start: 1, end: 2 }],
 ];
 
@@ -91,6 +150,7 @@ describe('teamPlannerSelectDate', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     goTo('/');
   });
 
@@ -102,14 +162,10 @@ describe('teamPlannerSelectDate', () => {
       unsubscribe();
 
       expect(visitSpy).toHaveBeenCalledTimes(1);
-      expect(visitSpy).toHaveBeenCalledWith(
-        ...expectedVisit({
-          startDate: DETAIL.start,
-          dueDate: DETAIL.end,
-          assignee_href: DETAIL.assignee,
-          ignoreNonWorkingDays: 'true',
-        }),
-      );
+      expectSplitCreateVisit(visitSpy, selectDateParameters(DETAIL));
+      // Nothing besides the four slot parameters is added to the URL.
+      expect(Object.fromEntries(splitCreateVisit(visitSpy).url.searchParams))
+        .toEqual(selectDateParameters(DETAIL));
       expect(navigateSpy).not.toHaveBeenCalled();
     });
 
@@ -120,15 +176,11 @@ describe('teamPlannerSelectDate', () => {
       dispatchSelectDate(document, DETAIL);
       unsubscribe();
 
-      expect(visitSpy).toHaveBeenCalledWith(
-        ...expectedVisit({
-          query_props: 'abc',
-          startDate: DETAIL.start,
-          dueDate: DETAIL.end,
-          assignee_href: DETAIL.assignee,
-          ignoreNonWorkingDays: 'true',
-        }),
-      );
+      expect(visitSpy).toHaveBeenCalledTimes(1);
+      expectSplitCreateVisit(visitSpy, {
+        query_props: 'abc',
+        ...selectDateParameters(DETAIL),
+      });
     });
 
     it('prefills nothing when the event carries no assignee', () => {
@@ -137,21 +189,21 @@ describe('teamPlannerSelectDate', () => {
       dispatchSelectDate(document, { start: DETAIL.start, end: DETAIL.end });
       unsubscribe();
 
-      expect(visitSpy).toHaveBeenCalledWith(
-        ...expectedVisit({
-          startDate: DETAIL.start,
-          dueDate: DETAIL.end,
-          assignee_href: '',
-          ignoreNonWorkingDays: 'true',
-        }),
-      );
+      expect(visitSpy).toHaveBeenCalledTimes(1);
+      expectSplitCreateVisit(visitSpy, selectDateParameters({
+        assignee: '',
+        start: DETAIL.start,
+        end: DETAIL.end,
+      }));
     });
 
     it.each(MALFORMED_DETAILS)('ignores an event with %s', (_label, detail) => {
       const handler = vi.fn();
       const unsubscribe = subscribeToTeamPlannerSelectDate(handler, { navigation });
 
-      dispatchSelectDate(document, detail);
+      // A listener that throws is reported as an uncaught error rather than propagated here, so the
+      // two assertions below are what proves no navigation and no handler call were attempted.
+      expect(() => dispatchSelectDate(document, detail)).not.toThrow();
       unsubscribe();
 
       expect(visitSpy).not.toHaveBeenCalled();
@@ -203,39 +255,97 @@ describe('teamPlannerSelectDate', () => {
 
       expect(visitSpy).toHaveBeenCalledTimes(1);
     });
+
+    it('removes only the subscription that was cleaned up', () => {
+      const firstHandler = vi.fn();
+      const secondHandler = vi.fn();
+      const unsubscribeFirst = subscribeToTeamPlannerSelectDate(firstHandler, { navigation });
+      const unsubscribeSecond = subscribeToTeamPlannerSelectDate(secondHandler, { navigation });
+
+      unsubscribeFirst();
+      dispatchSelectDate(document, DETAIL);
+
+      expect(firstHandler).not.toHaveBeenCalled();
+      expect(secondHandler).toHaveBeenCalledWith(DETAIL);
+      expect(visitSpy).toHaveBeenCalledTimes(1);
+
+      unsubscribeSecond();
+      dispatchSelectDate(document, DETAIL);
+
+      expect(secondHandler).toHaveBeenCalledTimes(1);
+      expect(visitSpy).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('useTeamPlannerSelectDate', () => {
-    it('opens the split create form while the view is mounted', () => {
+    it('opens the split create form for the slot the event names', () => {
       const { unmount } = renderHook(() => useTeamPlannerSelectDate({ navigation }));
 
       act(() => {
-        dispatchSelectDate(document, DETAIL);
+        // The literal event name and detail the Rails feature spec dispatches, so renaming the
+        // exported constant without renaming the event cannot make this pass.
+        dispatchSelectDate(document, {
+          assignee: '/api/v3/users/7',
+          start: '2024-06-11',
+          end: '2024-06-13',
+        }, 'teamPlannerSelectDate');
       });
       unmount();
 
       expect(visitSpy).toHaveBeenCalledTimes(1);
+      expectSplitCreateVisit(visitSpy, {
+        startDate: '2024-06-11',
+        dueDate: '2024-06-13',
+        assignee_href: '/api/v3/users/7',
+        ignoreNonWorkingDays: 'true',
+      });
+      // Nothing but the four slot parameters travels along.
+      expect(Object.fromEntries(splitCreateVisit(visitSpy).url.searchParams)).toEqual({
+        startDate: '2024-06-11',
+        dueDate: '2024-06-13',
+        assignee_href: '/api/v3/users/7',
+        ignoreNonWorkingDays: 'true',
+      });
+      expect(navigateSpy).not.toHaveBeenCalled();
     });
 
     it('does nothing after unmount', () => {
+      // Recorded before mounting, because the listener is added in the mount effect.
+      const addSpy = vi.spyOn(document, 'addEventListener');
+      const removeSpy = vi.spyOn(document, 'removeEventListener');
       const { unmount } = renderHook(() => useTeamPlannerSelectDate({ navigation }));
 
       unmount();
+
+      const added = addSpy.mock.calls.find(([type]) => type === TEAM_PLANNER_SELECT_DATE_EVENT);
+      const removed = removeSpy.mock.calls.find(([type]) => type === TEAM_PLANNER_SELECT_DATE_EVENT);
+      expect(added).toBeDefined();
+      // The very reference the effect added, so an unmounted view leaves no listener behind for a
+      // later dispatch to call.
+      expect(removed?.[1]).toBe(added?.[1]);
+
       dispatchSelectDate(document, DETAIL);
 
       expect(visitSpy).not.toHaveBeenCalled();
     });
 
-    it('reports the detail to onSelect', () => {
+    it('reports each selection to onSelect once', () => {
       const onSelect = vi.fn();
       const { unmount } = renderHook(() => useTeamPlannerSelectDate({ navigation, onSelect }));
 
-      act(() => {
-        dispatchSelectDate(document, DETAIL);
-      });
-      unmount();
+      dispatchOnDocument(DETAIL);
+      dispatchOnDocument(DETAIL);
 
-      expect(onSelect).toHaveBeenCalledWith(DETAIL);
+      expect(onSelect).toHaveBeenCalledTimes(2);
+      expect(onSelect).toHaveBeenNthCalledWith(1, DETAIL);
+      expect(onSelect).toHaveBeenNthCalledWith(2, DETAIL);
+      // One visit per dispatch as well, so a hook that reported without navigating would fail here.
+      expect(visitSpy).toHaveBeenCalledTimes(2);
+
+      unmount();
+      dispatchSelectDate(document, DETAIL);
+
+      expect(onSelect).toHaveBeenCalledTimes(2);
     });
 
     it('subscribes once while the options keep their references', () => {
@@ -251,5 +361,86 @@ describe('teamPlannerSelectDate', () => {
       unmount();
       expect(removeSpy.mock.calls.filter(([type]) => type === TEAM_PLANNER_SELECT_DATE_EVENT)).toHaveLength(1);
     });
+
+    it('lets two mounted hooks react once each and remove only their own listener', () => {
+      const addSpy = vi.spyOn(document, 'addEventListener');
+      const removeSpy = vi.spyOn(document, 'removeEventListener');
+      const first = renderHook(() => useTeamPlannerSelectDate({ navigation }));
+      const second = renderHook(() => useTeamPlannerSelectDate({ navigation }));
+
+      dispatchOnDocument(DETAIL);
+      expect(visitSpy).toHaveBeenCalledTimes(2);
+
+      first.unmount();
+      dispatchOnDocument(DETAIL);
+      // The surviving hook still reacts, so unmounting one view does not silence the other.
+      expect(visitSpy).toHaveBeenCalledTimes(3);
+
+      second.unmount();
+      dispatchOnDocument(DETAIL);
+      expect(visitSpy).toHaveBeenCalledTimes(3);
+
+      const added = addSpy.mock.calls.filter(([type]) => type === TEAM_PLANNER_SELECT_DATE_EVENT);
+      const removed = removeSpy.mock.calls.filter(([type]) => type === TEAM_PLANNER_SELECT_DATE_EVENT);
+
+      expect(added).toHaveLength(2);
+      expect(added[0][1]).not.toBe(added[1][1]);
+      expect(removed.map(([, listener]) => listener)).toEqual([added[0][1], added[1][1]]);
+    });
+  });
+});
+
+describe('teamPlannerSelectDate side effects', () => {
+  let visitSpy:Mock<NavigationPort['visit']>;
+  let navigation:NavigationPort;
+
+  beforeEach(() => {
+    goTo(PLANNER_PATH);
+    visitSpy = vi.fn<NavigationPort['visit']>();
+    navigation = { visit: visitSpy, navigate: vi.fn<NavigationPort['navigate']>() };
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    goTo('/');
+  });
+
+  it('neither reaches the network nor writes storage', () => {
+    const fetchSpy = vi.fn<typeof fetch>();
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const cookieBefore = document.cookie;
+
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { unmount } = renderHook(() => useTeamPlannerSelectDate({ navigation }));
+    const unsubscribe = subscribeToTeamPlannerSelectDate(vi.fn(), { navigation });
+
+    dispatchOnDocument(DETAIL);
+
+    unsubscribe();
+    unmount();
+
+    // Without this every assertion below would hold for a hook that did nothing at all.
+    expect(visitSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(document.cookie).toBe(cookieBefore);
+  });
+});
+
+describe('teamPlannerSelectDate module surface', () => {
+  it('names the document event the Rails feature spec dispatches', () => {
+    expect(TEAM_PLANNER_SELECT_DATE_EVENT).toBe('teamPlannerSelectDate');
+  });
+
+  it('exposes exactly the documented runtime names', async () => {
+    const selectDateModule = await import('./useTeamPlannerSelectDate');
+
+    expect(Object.keys(selectDateModule).sort()).toEqual([
+      'TEAM_PLANNER_SELECT_DATE_EVENT',
+      'subscribeToTeamPlannerSelectDate',
+      'useTeamPlannerSelectDate',
+    ]);
   });
 });

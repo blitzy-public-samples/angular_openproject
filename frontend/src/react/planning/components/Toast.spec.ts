@@ -1,0 +1,261 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+import { act, fireEvent, render } from '@testing-library/react';
+import { createElement } from 'react';
+import type { ReactElement } from 'react';
+import {
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+import type { MockInstance } from 'vitest';
+import { ToastProvider, useToast } from './Toast';
+import type { ToastApi } from './Toast';
+import { halApiErrorFromResponse, messageFor } from '../api/errors';
+
+const CLOSE_LABEL_KEY = 'js.close_popup_title';
+const CLOSE_LABEL = `t:${CLOSE_LABEL_KEY}`;
+
+const SUCCESS_MESSAGE = 'Successful update.';
+const OTHER_SUCCESS_MESSAGE = 'Successful creation.';
+const ERROR_MESSAGE = 'Unable to save';
+const FIELD_MESSAGES = ['Start date is invalid', 'Due date is invalid'];
+
+/** A hostile string a work package subject or a meeting title could carry (AAP 0.11.4). */
+const HOSTILE_MESSAGE = '<img src=x onerror="window.__pwned = true">';
+
+const PWNED_FLAG = '__pwned';
+
+interface ToastApiHandle {
+  api?:ToastApi;
+}
+
+/**
+ * Reports the provider's API out to the spec, because a toast is only ever raised by a
+ * view calling the hook and never by marking up the provider directly.
+ */
+function ApiCapture({ handle }:{ handle:ToastApiHandle }):ReactElement | null {
+  handle.api = useToast();
+  return null;
+}
+
+/**
+ * Mounts a provider with a view inside it and hands back the API that view uses, so the
+ * specs raise toasts exactly the way a planning view does.
+ */
+function mountToasts() {
+  const handle:ToastApiHandle = {};
+  const view = render(createElement(ToastProvider, null, createElement(ApiCapture, { handle })));
+
+  if (handle.api === undefined) {
+    throw new Error('the provider exposed no toast API');
+  }
+
+  return { ...view, api: handle.api };
+}
+
+/** Calls the hook with no provider above it, which is the mistake the provider reports. */
+function OrphanConsumer():ReactElement {
+  useToast();
+  return createElement('div');
+}
+
+describe('Toast', () => {
+  const tMock = vi.fn((key:string) => `t:${key}`);
+  let consoleErrorSpy:MockInstance<typeof console.error> | undefined;
+
+  beforeEach(() => {
+    tMock.mockClear();
+    // The hook delegates to the global translator, which `src/test-setup.ts` installs once
+    // for the whole browser session, so the stub is applied per spec and removed afterwards.
+    vi.stubGlobal('I18n', { t: tMock, locale: 'en' });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    consoleErrorSpy?.mockRestore();
+    consoleErrorSpy = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  it('renders a success message in the success toast the feature specs select', () => {
+    const { api, container } = mountToasts();
+
+    act(() => { api.showSuccess(SUCCESS_MESSAGE); });
+
+    const toast = container.querySelector('.op-toast.-success');
+
+    expect(toast).not.toBeNull();
+    expect(toast).toHaveTextContent(SUCCESS_MESSAGE);
+    expect(container.querySelector('.op-toast.-error')).toBeNull();
+  });
+
+  it('renders an error message inside the alert region of the error toast', () => {
+    const { api, container } = mountToasts();
+
+    act(() => { api.showError(ERROR_MESSAGE); });
+
+    const toast = container.querySelector('.op-toast.-error');
+
+    expect(toast).not.toBeNull();
+    expect(toast).toHaveTextContent(ERROR_MESSAGE);
+    expect(container.querySelector('.op-toast.-success')).toBeNull();
+
+    const content = toast?.querySelector('.op-toast--content');
+
+    expect(content).toHaveAttribute('role', 'alert');
+    expect(content).toHaveAttribute('aria-atomic', 'true');
+  });
+
+  it('lists the field messages of a refusal and shows none under a success', () => {
+    const success = mountToasts();
+
+    act(() => { success.api.showSuccess(SUCCESS_MESSAGE); });
+
+    expect(success.container.querySelector('.op-toast--errors')).toBeNull();
+    success.unmount();
+
+    const error = mountToasts();
+
+    act(() => { error.api.showError(ERROR_MESSAGE, FIELD_MESSAGES); });
+
+    expect(error.container.querySelector('ul.op-toast--errors')).not.toBeNull();
+
+    const items = Array.from(error.container.querySelectorAll('.op-toast--errors > li'));
+
+    expect(items).toHaveLength(2);
+    expect(items.map((item) => item.textContent)).toEqual(FIELD_MESSAGES);
+    expect(items[0]).toHaveTextContent(FIELD_MESSAGES[0]);
+    expect(items[1]).toHaveTextContent(FIELD_MESSAGES[1]);
+  });
+
+  it('shows the message an API error carries, as the errors module maps it', () => {
+    const { api, container } = mountToasts();
+    const error = halApiErrorFromResponse(422, { message: 'Start date is invalid' });
+
+    act(() => { api.showApiError(error, ''); });
+
+    expect(container.querySelector('.op-toast.-error')).toHaveTextContent(messageFor(error, ''));
+    // A single-error body names its message once and carries no per-field list, so nothing
+    // is repeated underneath the headline.
+    expect(container.querySelector('.op-toast--errors')).toBeNull();
+  });
+
+  it('lists the field messages a validation refusal returns, each distinct one once', () => {
+    const { api, container } = mountToasts();
+    const error = halApiErrorFromResponse(422, {
+      message: ERROR_MESSAGE,
+      _embedded: {
+        errors: [
+          { message: FIELD_MESSAGES[0] },
+          { message: FIELD_MESSAGES[1] },
+          { message: ERROR_MESSAGE },
+        ],
+      },
+    });
+
+    act(() => { api.showApiError(error); });
+
+    const items = Array.from(container.querySelectorAll('.op-toast--errors > li'));
+
+    expect(items.map((item) => item.textContent)).toEqual(FIELD_MESSAGES);
+    expect(container.querySelector('.op-toast.-error')).toHaveTextContent(ERROR_MESSAGE);
+  });
+
+  it('dismisses through the close control the specs reach by class and by accessible name', () => {
+    const { api, container } = mountToasts();
+
+    act(() => { api.showSuccess(SUCCESS_MESSAGE); });
+
+    const close = container.querySelector<HTMLButtonElement>('.op-toast--close');
+
+    expect(close).not.toBeNull();
+    expect(close?.tagName).toBe('BUTTON');
+    expect(close).toHaveClass('spot-link');
+    expect(close).toHaveClass('op-toast--close');
+    // The Rails helpers dismiss either through `.op-toast--close` or through
+    // `I18n.t('js.close_popup_title')` as the button's name, so both attributes carry it.
+    expect(close).toHaveAttribute('title', CLOSE_LABEL);
+    expect(close).toHaveAttribute('aria-label', CLOSE_LABEL);
+    expect(tMock).toHaveBeenCalledWith(CLOSE_LABEL_KEY, {});
+
+    fireEvent.click(close!);
+
+    expect(container.querySelector('.op-toast.-success')).toBeNull();
+    expect(container.querySelector('.op-toast--wrapper')).toBeNull();
+  });
+
+  it('replaces a standing toast of the same type and keeps one toast of each type', () => {
+    const { api, container } = mountToasts();
+
+    act(() => { api.showSuccess(OTHER_SUCCESS_MESSAGE); });
+    act(() => { api.showSuccess(SUCCESS_MESSAGE); });
+
+    const successes = Array.from(container.querySelectorAll('.op-toast.-success'));
+
+    expect(successes).toHaveLength(1);
+    expect(successes[0]).toHaveTextContent(SUCCESS_MESSAGE);
+    expect(successes[0]).not.toHaveTextContent(OTHER_SUCCESS_MESSAGE);
+
+    act(() => { api.showError(ERROR_MESSAGE); });
+
+    expect(container.querySelectorAll('.op-toast.-success')).toHaveLength(1);
+    expect(container.querySelectorAll('.op-toast.-error')).toHaveLength(1);
+  });
+
+  it('renders a hostile message as literal text without creating markup from it', () => {
+    const { api, container, getByText } = mountToasts();
+
+    act(() => { api.showError(HOSTILE_MESSAGE); });
+
+    expect(getByText(HOSTILE_MESSAGE)).toHaveTextContent(HOSTILE_MESSAGE);
+    expect(container.textContent).toContain(HOSTILE_MESSAGE);
+    expect(container.querySelector('img')).toBeNull();
+    expect((window as unknown as Record<string, unknown>)[PWNED_FLAG]).toBeUndefined();
+  });
+
+  it('throws when the hook is called outside a provider', () => {
+    // React reports the same throw a second time through its own error logging, which is
+    // silenced here so the spec output stays readable.
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Intentionally empty: the report is not what this spec asserts.
+    });
+
+    expect(() => render(createElement(OrphanConsumer))).toThrow(/ToastProvider/);
+  });
+
+  it('keeps a toast on screen when time passes, leaving the dismissal to the specs', () => {
+    const { api, container } = mountToasts();
+
+    act(() => { api.showSuccess(SUCCESS_MESSAGE); });
+
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(60_000);
+
+    expect(container.querySelector('.op-toast.-success')).toHaveTextContent(SUCCESS_MESSAGE);
+    expect(container.querySelector('.op-toast--close')).not.toBeNull();
+  });
+});

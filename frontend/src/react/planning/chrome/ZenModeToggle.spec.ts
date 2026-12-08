@@ -1,0 +1,332 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+import {
+  act, cleanup, fireEvent, render,
+} from '@testing-library/react';
+import type { I18n } from 'i18n-js';
+import { createElement } from 'react';
+import screenfull from 'screenfull';
+import {
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+import { ZenModeToggle } from './ZenModeToggle';
+
+const BUTTON_SELECTOR = '#work-packages-zen-mode-toggle-button';
+const BODY_CLASS = 'zen-mode';
+const ACTIVATE_KEY = 'js.zen_mode.button_activate';
+const DEACTIVATE_KEY = 'js.zen_mode.button_deactivate';
+
+const tMock = vi.fn();
+
+function stubI18n():void {
+  // Returning the key makes every label assertion state which key was read, and the
+  // served bundle is not part of the spec build.
+  const stub:Partial<I18n> = { t: tMock, locale: 'en' };
+  vi.stubGlobal('I18n', stub);
+}
+
+interface FullscreenState {
+  enabled:boolean;
+  element?:Element | null;
+}
+
+/**
+ * `screenfull` reads `isEnabled` and `isFullscreen` from `document` through its own
+ * non-configurable getters, so the fullscreen state is set where those getters look: the
+ * two document properties, shadowed as own accessors for the duration of a spec.
+ */
+function setFullscreenState({ enabled, element = null }:FullscreenState):void {
+  Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, get: () => enabled });
+  Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => element });
+}
+
+function restoreFullscreenState():void {
+  delete (document as unknown as Record<string, unknown>).fullscreenEnabled;
+  delete (document as unknown as Record<string, unknown>).fullscreenElement;
+}
+
+function spyOnScreenfull() {
+  // Mocked rather than called through: the real implementations drive the browser's
+  // fullscreen transition, which a headless runner cannot grant.
+  return {
+    request: vi.spyOn(screenfull, 'request').mockResolvedValue(undefined),
+    exit: vi.spyOn(screenfull, 'exit').mockResolvedValue(undefined),
+    onchange: vi.spyOn(screenfull, 'onchange').mockImplementation(() => undefined),
+    off: vi.spyOn(screenfull, 'off').mockImplementation(() => undefined),
+  };
+}
+
+type ScreenfullSpies = ReturnType<typeof spyOnScreenfull>;
+
+function renderToggle(props:{ disabled?:boolean } = {}):HTMLElement {
+  return render(createElement(ZenModeToggle, props)).container;
+}
+
+function buttonOf(container:HTMLElement):HTMLButtonElement {
+  const button = container.querySelector<HTMLButtonElement>(BUTTON_SELECTOR);
+
+  if (!button) {
+    throw new Error('The zen mode toggle button is not rendered.');
+  }
+
+  return button;
+}
+
+function fullscreenChangeHandler(spies:ScreenfullSpies):(event:Event) => void {
+  const handler = spies.onchange.mock.calls[0]?.[0];
+
+  if (!handler) {
+    throw new Error('The component did not subscribe to fullscreen changes.');
+  }
+
+  return handler;
+}
+
+interface StoreSnapshot {
+  local:Record<string, string>;
+  session:Record<string, string>;
+  cookie:string;
+}
+
+function entriesOf(storage:Storage):Record<string, string> {
+  const entries:Record<string, string> = {};
+
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index);
+
+    if (key !== null) {
+      entries[key] = storage.getItem(key) ?? '';
+    }
+  }
+
+  return entries;
+}
+
+function storeSnapshot():StoreSnapshot {
+  return {
+    local: entriesOf(window.localStorage),
+    session: entriesOf(window.sessionStorage),
+    cookie: document.cookie,
+  };
+}
+
+describe('ZenModeToggle', () => {
+  let spies:ScreenfullSpies;
+
+  beforeEach(() => {
+    tMock.mockReset();
+    tMock.mockImplementation((key:string) => key);
+    stubI18n();
+    document.body.classList.remove(BODY_CLASS);
+    setFullscreenState({ enabled: true });
+    spies = spyOnScreenfull();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    restoreFullscreenState();
+    document.body.classList.remove(BODY_CLASS);
+  });
+
+  it('renders the toolbar button with the activate label and its icon', () => {
+    const container = renderToggle();
+    const button = buttonOf(container);
+
+    expect(container.querySelectorAll(BUTTON_SELECTOR)).toHaveLength(1);
+    expect(button.getAttribute('type')).toBe('button');
+    expect(button.className).toBe('button toolbar-icon');
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    expect(button.getAttribute('title')).toBe(ACTIVATE_KEY);
+    expect(button.getAttribute('aria-label')).toBe(ACTIVATE_KEY);
+    expect(tMock).toHaveBeenCalledWith(ACTIVATE_KEY, {});
+    expect(tMock).not.toHaveBeenCalledWith(DEACTIVATE_KEY, {});
+
+    const icons = Array.from(button.querySelectorAll<HTMLElement>('.icon-zen-mode'));
+
+    expect(icons).toHaveLength(1);
+    expect(icons[0].classList.contains('button--icon')).toBe(true);
+    expect(icons[0].getAttribute('aria-hidden')).toBe('true');
+    expect(button.disabled).toBe(false);
+  });
+
+  it('switches zen mode on and off with the body class, the pressed state and the label', () => {
+    const button = buttonOf(renderToggle());
+
+    fireEvent.click(button);
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(true);
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+    expect(button.className).toBe('button toolbar-icon -active');
+    expect(button.getAttribute('title')).toBe(DEACTIVATE_KEY);
+    expect(button.getAttribute('aria-label')).toBe(DEACTIVATE_KEY);
+    expect(tMock).toHaveBeenCalledWith(DEACTIVATE_KEY, {});
+
+    fireEvent.click(button);
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    expect(button.className).toBe('button toolbar-icon');
+    expect(button.getAttribute('title')).toBe(ACTIVATE_KEY);
+    expect(button.getAttribute('aria-label')).toBe(ACTIVATE_KEY);
+  });
+
+  it('requests fullscreen when the browser allows it and leaves it when zen mode ends', () => {
+    const button = buttonOf(renderToggle());
+
+    expect(screenfull.isEnabled).toBe(true);
+
+    fireEvent.click(button);
+
+    expect(spies.request).toHaveBeenCalledTimes(1);
+    expect(spies.exit).not.toHaveBeenCalled();
+
+    // The mocked request never enters fullscreen, so the state is set to the one the
+    // browser reports once the transition has happened.
+    setFullscreenState({ enabled: true, element: document.body });
+    fireEvent.click(button);
+
+    expect(spies.exit).toHaveBeenCalledTimes(1);
+    expect(spies.request).toHaveBeenCalledTimes(1);
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+  });
+
+  it('keeps to the body class alone when the fullscreen API is unavailable', () => {
+    setFullscreenState({ enabled: false });
+
+    const button = buttonOf(renderToggle());
+
+    // Proves the spec drives the state the component reads rather than a stand-in.
+    expect(screenfull.isEnabled).toBe(false);
+
+    fireEvent.click(button);
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(true);
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+    expect(spies.request).not.toHaveBeenCalled();
+    expect(spies.onchange).not.toHaveBeenCalled();
+
+    setFullscreenState({ enabled: false, element: document.body });
+    fireEvent.click(button);
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+    expect(spies.exit).not.toHaveBeenCalled();
+  });
+
+  it('leaves zen mode when fullscreen ends by any other means', () => {
+    const button = buttonOf(renderToggle());
+
+    fireEvent.click(button);
+
+    expect(spies.onchange).toHaveBeenCalledTimes(1);
+
+    const handleChange = fullscreenChangeHandler(spies);
+
+    // The event fires on entering fullscreen too, so a change that leaves the page in
+    // fullscreen must not end zen mode.
+    setFullscreenState({ enabled: true, element: document.body });
+    act(() => {
+      handleChange(new Event('change'));
+    });
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(true);
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+
+    // Esc, F11 and the browser's own control all report the exit this way.
+    setFullscreenState({ enabled: true });
+    act(() => {
+      handleChange(new Event('change'));
+    });
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    expect(button.getAttribute('title')).toBe(ACTIVATE_KEY);
+  });
+
+  it('unregisters its fullscreen listener and clears the body class when it unmounts', () => {
+    const { container, unmount } = render(createElement(ZenModeToggle));
+
+    fireEvent.click(buttonOf(container));
+    const handleChange = fullscreenChangeHandler(spies);
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(true);
+
+    unmount();
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+    expect(spies.off).toHaveBeenCalledTimes(1);
+    expect(spies.off).toHaveBeenCalledWith('change', handleChange);
+  });
+
+  it('clears the body class on unmount even when fullscreen is unavailable', () => {
+    setFullscreenState({ enabled: false });
+
+    const { container, unmount } = render(createElement(ZenModeToggle));
+
+    fireEvent.click(buttonOf(container));
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(true);
+
+    unmount();
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+    expect(spies.onchange).not.toHaveBeenCalled();
+    expect(spies.off).not.toHaveBeenCalled();
+  });
+
+  it('keeps every browser store untouched while toggling', () => {
+    const before = storeSnapshot();
+    const button = buttonOf(renderToggle());
+
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    // The spec page is shared with every other spec file, so the invariant is that the
+    // stores are unchanged rather than empty; both counts are zero on a fresh page.
+    expect(storeSnapshot()).toEqual(before);
+    expect(window.localStorage.length).toBe(Object.keys(before.local).length);
+    expect(window.sessionStorage.length).toBe(Object.keys(before.session).length);
+    expect(document.cookie).toBe(before.cookie);
+  });
+
+  it('renders the button disabled when the view it belongs to cannot be acted on', () => {
+    const button = buttonOf(renderToggle({ disabled: true }));
+
+    expect(button.disabled).toBe(true);
+    expect(button.hasAttribute('disabled')).toBe(true);
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+
+    fireEvent.click(button);
+
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+    expect(spies.request).not.toHaveBeenCalled();
+  });
+});

@@ -30,6 +30,7 @@ import allLocales from '@fullcalendar/core/locales-all';
 import interactionPlugin from '@fullcalendar/interaction';
 import resourceTimelinePlugin from '@fullcalendar/resource-timeline';
 
+import * as plannerOptionsModule from './plannerOptions';
 import {
   DEFAULT_PLANNER_VIEW,
   PLANNER_LICENSE_KEY,
@@ -153,6 +154,18 @@ describe('plannerOptions', () => {
       expect(toFullCalendarHiddenDays([7, 7, 6, 6])).toEqual([0, 6]);
     });
 
+    it('maps a mixed week onto the zero-based days, a repeat collapsing in place', () => {
+      expect(toFullCalendarHiddenDays([1, 7, 6, 7])).toEqual([1, 0, 6]);
+    });
+
+    it('leaves the weekdays it was given untouched', () => {
+      const reported = [6, 7];
+
+      toFullCalendarHiddenDays(reported);
+
+      expect(reported).toEqual([6, 7]);
+    });
+
     it('returns nothing for no non-working weekday', () => {
       expect(toFullCalendarHiddenDays([])).toEqual([]);
     });
@@ -164,6 +177,15 @@ describe('plannerOptions', () => {
 
       expect(plannerViewLabel(t, key)).toBe(`translated:${labelKey}`);
       expect(keys).toEqual([labelKey]);
+    });
+
+    it('labels a view exactly as its view definition labels it', () => {
+      const { t } = recordingTranslator();
+      const views = createPlannerViewOptions(t);
+
+      PLANNER_VIEW_KEYS.forEach((key) => {
+        expect(plannerViewLabel(t, key)).toBe(views[key].buttonText);
+      });
     });
   });
 
@@ -180,6 +202,23 @@ describe('plannerOptions', () => {
       expect(view.slotLabelFormat).toEqual(expected.slotLabelFormat);
       expect(view.buttonText).toBe(`translated:${expected.labelKey}`);
       expect(keys).toContain(expected.labelKey);
+    });
+
+    it('asks for the five label keys in the view order and for no other key', () => {
+      const t = vi.fn((key:string) => key);
+
+      createPlannerViewOptions(t);
+
+      expect(t.mock.calls.map(([key]) => key)).toEqual([
+        'js.team_planner.work_week',
+        'js.team_planner.one_week',
+        'js.team_planner.two_weeks',
+        'js.team_planner.four_weeks',
+        'js.team_planner.eight_weeks',
+      ]);
+      t.mock.calls.forEach(([key]) => {
+        expect(key.startsWith('js.team_planner.')).toBe(true);
+      });
     });
 
     it('advances only the multi-week views by less than their span', () => {
@@ -208,24 +247,31 @@ describe('plannerOptions', () => {
     });
 
     it('translates through the application translator when none is supplied', () => {
-      window.I18n.store({
-        en: {
-          js: {
-            team_planner: {
-              work_week: 'Work week',
-              one_week: '1-week',
-              two_weeks: '2-week',
-              four_weeks: '4-week',
-              eight_weeks: '8-week',
+      const translations = window.I18n.translations;
+
+      try {
+        window.I18n.store({
+          en: {
+            js: {
+              team_planner: {
+                work_week: 'Work week',
+                one_week: '1-week',
+                two_weeks: '2-week',
+                four_weeks: '4-week',
+                eight_weeks: '8-week',
+              },
             },
           },
-        },
-      });
+        });
 
-      const views = createPlannerViewOptions();
+        const views = createPlannerViewOptions();
 
-      expect(views.resourceTimelineWorkWeek.buttonText).toBe(window.I18n.t('js.team_planner.work_week'));
-      expect(views.resourceTimelineEightWeeks.buttonText).toBe(window.I18n.t('js.team_planner.eight_weeks'));
+        expect(views.resourceTimelineWorkWeek.buttonText).toBe(window.I18n.t('js.team_planner.work_week'));
+        expect(views.resourceTimelineEightWeeks.buttonText).toBe(window.I18n.t('js.team_planner.eight_weeks'));
+      } finally {
+        // Spec files share one browser page, so the dictionary goes back to what it was.
+        window.I18n.translations = translations;
+      }
     });
 
     it('returns definitions no caller can share through the module tables', () => {
@@ -248,6 +294,8 @@ describe('plannerOptions', () => {
       const options = createPlannerCalendarOptions(buildInput({ initialView: 'resourceTimelineTwoWeeks' }));
 
       expect(options.schedulerLicenseKey).toBe(PLANNER_LICENSE_KEY);
+      expect(Array.isArray(options.plugins)).toBe(true);
+      expect(options.plugins).toHaveLength(2);
       expect(options.plugins).toEqual([resourceTimelinePlugin, interactionPlugin]);
       expect(options.locales).toBe(allLocales);
       expect(options.locale).toBe('en');
@@ -316,6 +364,55 @@ describe('plannerOptions', () => {
       expect(options).not.toHaveProperty('timeZone');
       expect(options).not.toHaveProperty('firstDay');
       expect(options).not.toHaveProperty('dayHeaderContent');
+    });
+  });
+
+  describe('module boundary', () => {
+    afterEach(() => {
+      // Spec files share one browser page, so a spy must never outlive this block.
+      vi.restoreAllMocks();
+    });
+
+    it('reaches no network, storage or cookie while it builds the planner options', () => {
+      const setItem = vi.spyOn(Storage.prototype, 'setItem');
+      // A spy rather than a stub: the real fetch stays installed, so this only observes it.
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const cookieBefore = document.cookie;
+      const bodyChildrenBefore = document.body.childElementCount;
+      const t = vi.fn((key:string) => key);
+
+      const views = createPlannerViewOptions(t, toFullCalendarHiddenDays(SATURDAY_AND_SUNDAY_OFF));
+      const options = createPlannerCalendarOptions({
+        views,
+        initialView: 'resourceTimelineWeek',
+        locale: 'en',
+        locales: [],
+        nonWorkingDays: SATURDAY_AND_SUNDAY_OFF,
+      });
+      plannerViewLabel(t, 'resourceTimelineTwoWeeks');
+
+      // Without these the assertions below would also hold for functions that did nothing at all.
+      expect(Object.keys(views)).toHaveLength(PLANNER_VIEW_KEYS.length);
+      expect(options.schedulerLicenseKey).toBe(PLANNER_LICENSE_KEY);
+      expect(t).toHaveBeenCalledTimes(PLANNER_VIEW_KEYS.length + 1);
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(setItem).not.toHaveBeenCalled();
+      expect(document.cookie).toBe(cookieBefore);
+      expect(document.body.childElementCount).toBe(bodyChildrenBefore);
+    });
+
+    it('exposes exactly the documented runtime surface', () => {
+      expect(Object.keys(plannerOptionsModule).sort()).toEqual([
+        'DEFAULT_PLANNER_VIEW',
+        'PLANNER_LICENSE_KEY',
+        'PLANNER_VIEW_KEYS',
+        'createPlannerCalendarOptions',
+        'createPlannerViewOptions',
+        'plannerViewLabel',
+        'toFullCalendarHiddenDays',
+      ]);
+      expect('default' in plannerOptionsModule).toBe(false);
     });
   });
 });
