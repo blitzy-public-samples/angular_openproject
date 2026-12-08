@@ -50,7 +50,8 @@ type AngularCustomElementProps = DetailedHTMLProps<HTMLAttributes<HTMLElement>, 
 
 // Only the elements the chrome actually hosts are declared. The zen mode
 // toggle, for one, is rendered as React instead, so declaring it here would
-// only hide that decision.
+// only hide that decision. The date-time picker is hosted by the filter value
+// row, whose date-time value types have no date-only equivalent.
 declare module 'react' {
   namespace JSX {
     interface IntrinsicElements {
@@ -58,6 +59,7 @@ declare module 'react' {
       'opce-autocompleter':AngularCustomElementProps;
       'opce-range-date-picker':AngularCustomElementProps;
       'opce-basic-single-date-picker':AngularCustomElementProps;
+      'opce-basic-single-datetime-picker':AngularCustomElementProps;
     }
   }
 }
