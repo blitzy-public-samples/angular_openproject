@@ -284,8 +284,9 @@ describe('SettingsMenu', () => {
     expect(trigger().getAttribute('aria-expanded')).toBe('false');
   });
 
-  it('offers Save, Save as, Rename view and Delete, each entered as a pressable menu item', () => {
-    mountMenu();
+  // The planner's menu: it offers sharing nowhere, so the four entries below are all it ever has.
+  it('offers Save, Save as, Rename view and Delete, and no sharing entry, each entered as a pressable menu item', () => {
+    mountMenu({ showCalendarSharing: false });
     openMenu();
 
     const items = screen.getAllByRole<HTMLButtonElement>('menuitem');
@@ -478,7 +479,7 @@ describe('SettingsMenu', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('renders the sharing entry inactive when the user may not share, and pressing it opens no dialog', () => {
+  it('renders the sharing entry inactive when the user may not share, and pressing it opens no dialog and asks for nothing', () => {
     mountMenu({ query: SAVED_QUERY, showCalendarSharing: true, canShareCalendar: false });
     openMenu();
 
@@ -490,7 +491,9 @@ describe('SettingsMenu', () => {
 
     fireEvent.click(shareEntry);
 
+    // Nothing is opened and nothing is asked of the API: a disabled entry reports the closed action.
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
     expect(menu()).not.toBeNull();
   });
 
