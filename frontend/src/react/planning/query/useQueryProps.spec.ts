@@ -55,7 +55,7 @@ function goTo(location:string):void {
   window.history.replaceState({}, '', location);
 }
 
-describe('query props', () => {
+describe('useQueryProps', () => {
   let hrefBefore:string;
 
   beforeEach(() => {
@@ -159,6 +159,12 @@ describe('query props', () => {
       expect(serializeQueryProps(parseQueryProps(LEGACY_PROPS)!))
         .toBe('{"f":[{"n":"search","o":"**","v":["roadmap"]},{"n":"status","o":"o","v":["1"]}]}');
     });
+
+    it('hands back the keys of a newer version, in their order, untouched', () => {
+      const payload = '{"c":["id"],"futureSetting":{"nested":true},"f":[{"n":"status","o":"*","v":[],"extra":7}]}';
+
+      expect(serializeQueryProps(parseQueryProps(payload)!)).toBe(payload);
+    });
   });
 
   describe('dateFilter', () => {
@@ -168,6 +174,15 @@ describe('query props', () => {
         o: '<>d',
         v: ['2026-01-05', '2026-01-11'],
       });
+    });
+
+    it('builds a filter with its own value list on every call', () => {
+      const first = dateFilter('2026-01-05', '2026-01-11');
+      const second = dateFilter('2026-01-05', '2026-01-11');
+
+      expect(first).not.toBe(second);
+      expect(first.v).not.toBe(second.v);
+      expect(first).toEqual(second);
     });
   });
 
@@ -443,6 +458,18 @@ describe('query props', () => {
 
       expect(added).toBeDefined();
       expect(removed?.[1]).toBe(added?.[1]);
+    });
+
+    it('takes no popstate once the view that mounted it is gone', () => {
+      goTo(`${CALENDAR_PATH}?query_props=abc`);
+      const { unmount } = renderHook(() => useSaveButtonVisible());
+
+      unmount();
+      goTo(CALENDAR_PATH);
+
+      expect(() => {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }).not.toThrow();
     });
   });
 });
