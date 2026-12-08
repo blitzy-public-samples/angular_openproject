@@ -26,19 +26,22 @@
 //++
 
 // The velocity chart as the sprint report renders it: the payload drawn on a canvas the reader is
-// told about rather than shown, the blankslate a payload with nothing in it earns, the diagnostic a
-// payload this chart cannot draw earns once, and the chart.js instance released when the view goes
-// away.
+// told about rather than shown, the colours, the legend and the axes the Angular chart drew with,
+// the blankslate a payload with nothing in it earns, the diagnostic a payload this chart cannot draw
+// earns once, the payload's own words rendered as text rather than as markup, and the chart.js
+// instance released when the view goes away.
 //
 // The fixtures are the ones the Angular chart's spec holds, so these examples pin the behaviour that
 // chart had rather than describing a new one.
 
-import { render } from '@testing-library/react';
+import { cleanup, render } from '@testing-library/react';
 import { createElement } from 'react';
 import { Chart } from 'chart.js';
+import type { LegendItem } from 'chart.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
-import { VelocityChart } from './VelocityChart';
+import { MAX_LABEL_LENGTH, VelocityChart } from './VelocityChart';
+import AverageLinePlugin, { AVERAGE_LINE_DASH, isAverageLineVisible } from './plugins/averageLine';
 
 // The payload's own words, written by the server: this component translates nothing it draws, and no
 // case here asserts a sentence of its own.
@@ -88,7 +91,24 @@ const NO_VALUES = ready({
 const NOT_JSON = '{"labels":[';
 const LABELS_NOT_TEXT = ready({ labels: SPRINT_COLUMN_TITLE });
 
+// The three shapes the x axis meets: a short sprint name, one of exactly the greatest length the
+// axis shows whole, and one that runs past it.
+const SHORT_LABEL = 'Sprint 1';
+const EXACT_LENGTH_LABEL = 'Fifteen chars!!';
+const LONG_LABEL = 'A sprint with a very long name';
+
+// A payload whose words look like markup, written the way a work package subject or a meeting title
+// could arrive. The handler is inert: nothing here calls it, and the flag it would set is the proof
+// that no browser parsed the string.
+const HOSTILE_TEXT = '<img src=x onerror="window.__pwned = true"><b>bold</b>';
+const HOSTILE_FLAG = '__pwned';
+
 const tMock = vi.fn((key:string) => `t:${key}`);
+
+/** The flag a hostile payload would set had a browser ever parsed it as markup. */
+function hostileFlag():unknown {
+  return (window as unknown as Record<string, unknown>)[HOSTILE_FLAG];
+}
 
 function canvasOf(container:HTMLElement):HTMLCanvasElement {
   const canvas = container.querySelector<HTMLCanvasElement>('canvas');
@@ -117,6 +137,56 @@ function rowsOf(table:HTMLElement):string[][] {
     .map((row) => Array.from(row.children).map((cell) => (cell.textContent ?? '').trim()));
 }
 
+/** The chart.js instance the component drew, found by the canvas it drew on. */
+function chartOf(container:HTMLElement):Chart {
+  const chart = Chart.getChart(canvasOf(container));
+
+  if (chart === undefined) {
+    throw new Error('the canvas carries no chart');
+  }
+
+  return chart;
+}
+
+/** The chart's plugin options, `primer-colors` included: chart.js holds no type for that id. */
+function pluginOptionsOf(chart:Chart):Record<string, Record<string, unknown>> {
+  return chart.options.plugins as Record<string, Record<string, unknown>>;
+}
+
+/** One of the chart's axes, as the plain option object chart.js resolved it to. */
+function scaleOf(chart:Chart, axis:'x' | 'y'):Record<string, unknown> {
+  return (chart.options.scales as unknown as Record<string, Record<string, unknown>>)[axis];
+}
+
+function legendOf(chart:Chart):NonNullable<Chart['legend']> {
+  const { legend } = chart;
+
+  if (legend === undefined) {
+    throw new Error('the chart drew no legend');
+  }
+
+  return legend;
+}
+
+function legendItemsOf(chart:Chart):LegendItem[] {
+  const { legendItems } = legendOf(chart);
+
+  if (legendItems === undefined) {
+    throw new Error('the chart drew no legend entries');
+  }
+
+  return legendItems;
+}
+
+type TickFormatter = (this:{ getLabelForValue:(value:number) => string }, value:number) => string;
+
+/** The x axis's tick formatter, asked for a label the way chart.js asks it. */
+function tickLabelOf(chart:Chart, label:string):string {
+  const { callback } = scaleOf(chart, 'x').ticks as { callback:TickFormatter };
+
+  return callback.call({ getLabelForValue: () => label }, 0);
+}
+
 let consoleErrorSpy:MockInstance<typeof console.error> | undefined;
 let destroySpy:MockInstance<typeof Chart.prototype.destroy> | undefined;
 
@@ -132,6 +202,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
+  // A hostile payload never sets this, and clearing it keeps one that did from outliving its case.
+  Reflect.deleteProperty(window, HOSTILE_FLAG);
   Object.keys(CSS_VARIABLES).forEach((name) => document.body.style.removeProperty(name));
   consoleErrorSpy?.mockRestore();
   consoleErrorSpy = undefined;
@@ -141,6 +214,15 @@ afterEach(() => {
 });
 
 describe('a payload the chart can draw', () => {
+  it('draws the chart on a canvas', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+
+    expect(canvasOf(container)).toBeInTheDocument();
+    // The canvas is the chart's own: chart.js keeps one instance per canvas, and a canvas without
+    // one has no bars, no axes and no legend.
+    expect(Chart.getChart(canvasOf(container))).toBeDefined();
+  });
+
   it('exposes the canvas as an image named by the summary the payload carries', () => {
     silence();
 
@@ -168,6 +250,17 @@ describe('a payload the chart can draw', () => {
     ]);
   });
 
+  it('gives every sprint one cell per dataset the payload carries', () => {
+    const single = ready({ datasets: [{ label: 'Committed', data: [21, 13] }] });
+    const { container } = render(createElement(VelocityChart, { chartData: single }));
+
+    expect(rowsOf(referenced(canvasOf(container), 'aria-describedby'))).toEqual([
+      [SPRINT_COLUMN_TITLE, 'Committed'],
+      ['Sprint 1', '21'],
+      ['A sprint with a very long name', '13'],
+    ]);
+  });
+
   it('marks the table\'s header cells up as column and row headers', () => {
     const { container } = render(createElement(VelocityChart, { chartData: ready() }));
     const table = referenced(canvasOf(container), 'aria-describedby');
@@ -178,14 +271,148 @@ describe('a payload the chart can draw', () => {
       .toEqual(['row', 'row']);
   });
 
-  it('gives a second chart mounted beside the first its own pair of ids', () => {
+  it('gives every chart mounted on the page its own four ids', () => {
     const first = render(createElement(VelocityChart, { chartData: ready() }));
     const second = render(createElement(VelocityChart, { chartData: ready() }));
-    const firstCanvas = canvasOf(first.container);
-    const secondCanvas = canvasOf(second.container);
+    const ids = [first, second].flatMap(({ container }) => [
+      canvasOf(container).getAttribute('aria-labelledby'),
+      canvasOf(container).getAttribute('aria-describedby'),
+    ]);
 
-    expect(firstCanvas.getAttribute('aria-labelledby')).not.toBe(secondCanvas.getAttribute('aria-labelledby'));
-    expect(firstCanvas.getAttribute('aria-describedby')).not.toBe(secondCanvas.getAttribute('aria-describedby'));
+    // Four ids, each naming one element: a pair shared between the two charts would leave one canvas
+    // naming the other chart's summary or its table.
+    expect(ids).not.toContain(null);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('colours the committed series blue and the completed series green', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const [committed, completed] = chartOf(container).data.datasets;
+
+    expect(committed).toEqual(expect.objectContaining({
+      label: 'Committed',
+      data: [21, 13],
+      backgroundColor: CSS_VARIABLES['--display-blue-scale-2'],
+      borderColor: CSS_VARIABLES['--display-blue-scale-6'],
+      borderWidth: 1,
+    }));
+    expect(completed).toEqual(expect.objectContaining({
+      label: 'Completed',
+      data: [20, 9],
+      backgroundColor: CSS_VARIABLES['--display-green-scale-2'],
+      borderColor: CSS_VARIABLES['--display-green-scale-6'],
+    }));
+  });
+
+  it('keeps the global Primer colours plugin from overriding those colours', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+
+    expect(pluginOptionsOf(chartOf(container))['primer-colors']).toEqual({ enabled: false });
+  });
+
+  it('draws with the average line plugin', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+
+    expect((chartOf(container).config.plugins ?? []).map((plugin) => plugin.id)).toContain(AverageLinePlugin.id);
+  });
+
+  it.each<[string, string]>([
+    ['en', '14.5'],
+    ['de', '14,5'],
+  ])('writes the average for a %s reader as %s', (locale, averageLabel) => {
+    vi.stubGlobal('I18n', { t: tMock, locale });
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+
+    expect(pluginOptionsOf(chartOf(container)).averageLine).toEqual(expect.objectContaining({
+      value: 14.5,
+      label: averageLabel,
+      color: CSS_VARIABLES['--fgColor-muted'],
+    }));
+  });
+
+  it('colours the average label like the values it draws', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const plugins = pluginOptionsOf(chartOf(container));
+
+    expect(plugins.averageLine.labelColor).toBe(plugins.datalabels.color);
+    expect(plugins.datalabels.color).toBe(CSS_VARIABLES['--body-font-color']);
+  });
+
+  it('draws no average line for a payload without an average', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready({ average: null }) }));
+
+    expect(pluginOptionsOf(chartOf(container)).averageLine).toEqual({});
+  });
+
+  it('titles the y axis with the payload\'s own title', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+
+    expect(scaleOf(chartOf(container), 'y').title)
+      .toEqual(expect.objectContaining({ display: true, text: Y_AXIS_TITLE }));
+  });
+
+  it('keeps the y axis to three ticks', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+
+    expect(scaleOf(chartOf(container), 'y').ticks).toEqual(expect.objectContaining({ maxTicksLimit: 3 }));
+  });
+
+  it.each<[string, string]>([
+    [SHORT_LABEL, SHORT_LABEL],
+    [EXACT_LENGTH_LABEL, EXACT_LENGTH_LABEL],
+    [LONG_LABEL, 'A sprint with…'],
+  ])(`keeps the sprint name %s on the x axis as %s, shortening only what runs past ${MAX_LABEL_LENGTH} characters`, (label, expected) => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+
+    expect(tickLabelOf(chartOf(container), label)).toBe(expected);
+  });
+
+  describe('the legend', () => {
+    it('shows the datasets as boxes followed by the dashed average line', () => {
+      const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+
+      expect(legendItemsOf(chartOf(container)).map(({ text, pointStyle }) => [text, pointStyle])).toEqual([
+        ['Committed', 'rect'],
+        ['Completed', 'rect'],
+        [AVERAGE_LABEL, 'line'],
+      ]);
+      expect(legendItemsOf(chartOf(container))[2]).toEqual(expect.objectContaining({
+        strokeStyle: CSS_VARIABLES['--fgColor-muted'],
+        lineDash: AVERAGE_LINE_DASH,
+      }));
+    });
+
+    it('leaves the average line out for a payload without an average', () => {
+      const { container } = render(createElement(VelocityChart, { chartData: ready({ average: null }) }));
+
+      expect(legendItemsOf(chartOf(container)).map(({ text }) => text)).toEqual(['Committed', 'Completed']);
+    });
+
+    it('still hides a series when its legend entry is clicked', () => {
+      const chart = chartOf(render(createElement(VelocityChart, { chartData: ready() })).container);
+      const legend = legendOf(chart);
+
+      legend.options.onClick.call(legend, {} as never, legendItemsOf(chart)[0], legend);
+
+      expect(chart.isDatasetVisible(0)).toBe(false);
+    });
+
+    it('toggles the average line when its legend entry is clicked', () => {
+      const chart = chartOf(render(createElement(VelocityChart, { chartData: ready() })).container);
+      const legend = legendOf(chart);
+      const clickAverage = () => legend.options.onClick.call(legend, {} as never, legendItemsOf(chart)[2], legend);
+
+      clickAverage();
+
+      expect(isAverageLineVisible(chart)).toBe(false);
+      expect(legendItemsOf(chart)[2].hidden).toBe(true);
+      expect([0, 1].map((index) => chart.isDatasetVisible(index))).toEqual([true, true]);
+
+      clickAverage();
+
+      expect(isAverageLineVisible(chart)).toBe(true);
+      expect(legendItemsOf(chart)[2].hidden).toBe(false);
+    });
   });
 });
 
@@ -264,18 +491,48 @@ describe('a payload the chart cannot draw', () => {
   });
 });
 
+// The payload's own words are drawn, never parsed: a sprint named after an image tag is a sprint with
+// that name, and nothing in it runs, whatever a work package subject or a meeting title holds.
+describe('a payload whose text looks like markup', () => {
+  it('renders that text as text in the summary, the table and the chart', () => {
+    const hostile = JSON.stringify({
+      ...VELOCITY_DATA,
+      labels: [HOSTILE_TEXT],
+      datasets: [{ label: HOSTILE_TEXT, data: [7] }],
+      average: 7,
+      yAxisTitle: HOSTILE_TEXT,
+      summary: HOSTILE_TEXT,
+      sprintColumnTitle: HOSTILE_TEXT,
+    });
+
+    const { container } = render(createElement(VelocityChart, { chartData: hostile }));
+
+    expect(hostileFlag()).toBeUndefined();
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('b')).toBeNull();
+    expect(referenced(canvasOf(container), 'aria-labelledby')).toHaveTextContent(HOSTILE_TEXT);
+    expect(rowsOf(referenced(canvasOf(container), 'aria-describedby'))).toEqual([
+      [HOSTILE_TEXT, HOSTILE_TEXT],
+      [HOSTILE_TEXT, '7'],
+    ]);
+  });
+});
+
 describe('the chart instance it draws with', () => {
-  it('is destroyed when the view unmounts', () => {
+  it('is destroyed and left unfindable when the view unmounts', () => {
     const spy = vi.spyOn(Chart.prototype, 'destroy');
     destroySpy = spy;
 
     const { container, unmount } = render(createElement(VelocityChart, { chartData: ready() }));
+    const canvas = canvasOf(container);
 
-    expect(canvasOf(container)).not.toBeNull();
+    expect(Chart.getChart(canvas)).toBeDefined();
     expect(spy).not.toHaveBeenCalled();
 
     unmount();
 
     expect(spy).toHaveBeenCalledTimes(1);
+    // Nothing is left on the canvas for a later mount, or a later page, to find.
+    expect(Chart.getChart(canvas)).toBeUndefined();
   });
 });

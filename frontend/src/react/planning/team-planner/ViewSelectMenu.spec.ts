@@ -29,6 +29,7 @@ import {
   cleanup, fireEvent, render,
 } from '@testing-library/react';
 import { createElement } from 'react';
+import type { ReactElement } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
@@ -75,15 +76,21 @@ interface MenuOptions {
 interface RenderedMenu {
   container:HTMLElement;
   unmount:() => void;
+  /** Renders the same control again with the given props changed, as a parent rerender does. */
+  rerender:(changes:MenuOptions) => void;
   onViewChange:Mock<(view:TeamPlannerViewKey) => void>;
   onUrlChange:Mock<(view:TeamPlannerViewKey) => void>;
 }
 
-function renderMenu(options:MenuOptions = {}):RenderedMenu {
-  const onViewChange = vi.fn<(view:TeamPlannerViewKey) => void>((view) => {
-    options.onViewChange?.(view);
-  });
-  const onUrlChange = vi.fn<(view:TeamPlannerViewKey) => void>();
+/**
+ * The element the control is mounted from, with the spies the caller already created so a rerender
+ * keeps observing the very callbacks the first render was given.
+ */
+function menuElement(
+  options:MenuOptions,
+  onViewChange:Mock<(view:TeamPlannerViewKey) => void>,
+  onUrlChange:Mock<(view:TeamPlannerViewKey) => void>,
+):ReactElement {
   const props:ViewSelectMenuProps = {
     views: options.views ?? VIEWS,
     currentView: options.currentView ?? 'resourceTimelineWorkWeek',
@@ -91,9 +98,26 @@ function renderMenu(options:MenuOptions = {}):RenderedMenu {
     onUrlChange,
     disabled: options.disabled,
   };
-  const { container, unmount } = render(createElement(ViewSelectMenu, props));
 
-  return { container, unmount, onViewChange, onUrlChange };
+  return createElement(ViewSelectMenu, props);
+}
+
+function renderMenu(options:MenuOptions = {}):RenderedMenu {
+  const onViewChange = vi.fn<(view:TeamPlannerViewKey) => void>((view) => {
+    options.onViewChange?.(view);
+  });
+  const onUrlChange = vi.fn<(view:TeamPlannerViewKey) => void>();
+  const { container, unmount, rerender } = render(menuElement(options, onViewChange, onUrlChange));
+
+  return {
+    container,
+    unmount,
+    onViewChange,
+    onUrlChange,
+    rerender: (changes:MenuOptions):void => {
+      rerender(menuElement({ ...options, ...changes }, onViewChange, onUrlChange));
+    },
+  };
 }
 
 function queryOrFail<T extends Element>(root:ParentNode, selector:string):T {
@@ -179,6 +203,8 @@ describe('ViewSelectMenu', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    // A `cdate`/`cview` a case wrote must not leak into the next case or the next spec file.
     window.history.replaceState(null, '', hrefBefore);
   });
 
@@ -208,8 +234,30 @@ describe('ViewSelectMenu', () => {
       expect(icon.classList.contains('icon-pulldown')).toBe(true);
       expect(icon.classList.contains('hidden-for-mobile')).toBe(true);
       expect(icon.getAttribute('aria-hidden')).toBe('true');
-      // The page object asserts the menu is absent before it clicks the trigger.
+      // The page object asserts the menu is absent from the page before it clicks the trigger.
       expect(menuOf(container)).toBeNull();
+      expect(document.querySelector(MENU_SELECTOR)).toBeNull();
+    });
+
+    it('follows a current view the caller changes without the menu being reopened', () => {
+      const { container, rerender } = renderMenu({ currentView: 'resourceTimelineWorkWeek' });
+      const entriesBefore = openMenu(container);
+
+      rerender({ currentView: 'resourceTimelineTwoWeeks' });
+
+      // The label comes from the prop on the mounted control: the parent switching the view is
+      // enough, and no close-and-reopen cycle is needed for the trigger to catch up.
+      expect(queryOrFail<HTMLElement>(triggerOf(container), '.button--text').textContent).toBe('2-week');
+      expect(triggerOf(container).getAttribute('title')).toBe('2-week');
+
+      const entries = entriesOf(container);
+      const checked = entries.filter((entry) => entry.getAttribute('aria-checked') === 'true');
+
+      expect(menuOf(container)).not.toBeNull();
+      expect(checked).toHaveLength(1);
+      expect(checked[0].textContent).toBe('2-week');
+      // The same nodes: the panel was re-rendered, not torn down and opened again.
+      expect(entries[0]).toBe(entriesBefore[0]);
     });
 
     it('opens the menu on a click and closes it on a second one', () => {
@@ -267,16 +315,24 @@ describe('ViewSelectMenu', () => {
         ...VIEWS,
         resourceTimelineWorkWeek: { ...VIEWS.resourceTimelineWorkWeek, buttonText: hostile },
       };
+      // The one thing an injected handler could reach: the global the hostile label names.
+      const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => undefined);
       const container = renderMenu({ views }).container;
+      const label = queryOrFail<HTMLElement>(triggerOf(container), '.button--text');
 
-      expect(triggerOf(container).textContent).toBe(hostile);
+      expect(label.textContent).toBe(hostile);
       expect(container.querySelectorAll('img')).toHaveLength(0);
       expect(container.querySelectorAll('b')).toHaveLength(0);
+      // No element carries an inline handler, so none can run.
+      expect(document.querySelectorAll('[onerror]')).toHaveLength(0);
+      expect(alertSpy).not.toHaveBeenCalled();
 
-      openMenu(container);
+      const entries = openMenu(container);
 
-      expect(entriesOf(container)[0].textContent).toBe(hostile);
+      expect(queryOrFail<HTMLElement>(entries[0], TITLE_SELECTOR).textContent).toBe(hostile);
+      expect(entries[0].textContent).toBe(hostile);
       expect(container.querySelectorAll('img')).toHaveLength(0);
+      expect(alertSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -292,6 +348,7 @@ describe('ViewSelectMenu', () => {
 
       chooseView(container, '2-week');
 
+      expect(onViewChange).toHaveBeenCalledTimes(1);
       expect(onViewChange).toHaveBeenCalledWith('resourceTimelineTwoWeeks');
       expect(searchesSeenByParent).toHaveLength(1);
       expect(new URLSearchParams(searchesSeenByParent[0]).get('cview')).toBe('resourceTimelineTwoWeeks');
@@ -393,5 +450,56 @@ describe('ViewSelectMenu', () => {
       expect(() => fireEvent.pointerDown(document.body)).not.toThrow();
       expect(onViewChange).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('ViewSelectMenu side effects', () => {
+  let hrefBefore:string;
+
+  beforeEach(() => {
+    hrefBefore = window.location.href;
+    goTo(PLANNER_PATH);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    goTo(hrefBefore);
+  });
+
+  it('neither reaches the network nor writes storage or a cookie while a view is chosen', () => {
+    const fetchSpy = vi.fn<typeof fetch>();
+    // Spies on the prototype write paths cover every web storage instance without either being
+    // named in this tree, and both cookie accessors cover the cookie jar the same way.
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const removeItemSpy = vi.spyOn(Storage.prototype, 'removeItem');
+    const clearSpy = vi.spyOn(Storage.prototype, 'clear');
+    const cookieReadSpy = vi.spyOn(Document.prototype, 'cookie', 'get');
+    const cookieWriteSpy = vi.spyOn(Document.prototype, 'cookie', 'set');
+
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { container, onViewChange } = renderMenu();
+
+    chooseView(container, '2-week');
+
+    // Without this the assertions below would hold for a control that did nothing at all.
+    expect(onViewChange).toHaveBeenCalledWith('resourceTimelineTwoWeeks');
+    expect(searchParams().get('cview')).toBe('resourceTimelineTwoWeeks');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(cookieReadSpy).not.toHaveBeenCalled();
+    expect(cookieWriteSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('ViewSelectMenu module surface', () => {
+  it('exposes the component and nothing else at runtime', async () => {
+    const viewSelectModule = await import('./ViewSelectMenu');
+
+    expect(Object.keys(viewSelectModule).sort()).toEqual(['ViewSelectMenu']);
   });
 });

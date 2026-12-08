@@ -33,7 +33,7 @@ import {
 import type { MockInstance } from 'vitest';
 import { usePageContext } from '../react/planning/context/pageContext';
 import type { PageContext } from '../react/planning/context/pageContext';
-import { useQueryClient } from '../react/planning/state/QueryProvider';
+import { useQuery, useQueryClient } from '../react/planning/state/QueryProvider';
 import type { QueryClient } from '../react/planning/state/QueryProvider';
 import {
   defineReactElement, parseJsonAttribute, queryClientOf, readJsonStringAttribute,
@@ -51,6 +51,9 @@ const HOST_TAG = 'op-test-planning-view';
 const BODY_CLASS_TAG = 'op-test-planning-body-class-view';
 const THROWING_TAG = 'op-test-planning-throwing-view';
 const GUARD_TAG = 'op-test-planning-guarded-view';
+const QUERY_TAG = 'op-test-planning-query-view';
+
+const PENDING_QUERY_KEY = ['op-test-react-element-base-pending-query'];
 
 interface ProbeProps {
   readonly label:string;
@@ -81,6 +84,14 @@ const bodyClassMounts:MountRecord[] = [];
 const providedContexts:ProvidedContext[] = [];
 const viewCleanups:number[] = [];
 
+/**
+ * The abort signal of every request the query probe started, in order.
+ *
+ * The query never settles, so its signal is the only trace an in-flight request leaves: a mount that is
+ * torn down has to abort it, and a request still running is work outliving the view that started it.
+ */
+const startedSignals:AbortSignal[] = [];
+
 function ProbeView({ props }:{ props:ProbeProps }):ReactElement {
   const pageContext = usePageContext();
   const queryClient = useQueryClient();
@@ -102,6 +113,26 @@ function ProbeView({ props }:{ props:ProbeProps }):ReactElement {
 
 function ThrowingView():ReactElement {
   throw new Error('view exploded');
+}
+
+/**
+ * Starts one request through the mount's own query client and never lets it finish.
+ *
+ * The query is read through {@link useQuery} re-exported by the planning provider module, which is the only
+ * module allowed to reach the query cache library, so the probe sees the same client, defaults and abort
+ * behaviour every ported view sees.
+ */
+function PendingQueryView():ReactElement {
+  useQuery({
+    queryKey: PENDING_QUERY_KEY,
+    queryFn: ({ signal }) => {
+      startedSignals.push(signal);
+
+      return new Promise<never>(() => undefined);
+    },
+  });
+
+  return createElement('p', { className: 'op-test-probe-pending' }, 'request in flight');
 }
 
 defineReactElement<ProbeProps>({
@@ -141,6 +172,12 @@ defineReactElement<void>({
   tag: GUARD_TAG,
   readProps: () => undefined,
   render: () => createElement('p', { className: 'op-test-first-definition' }, 'first definition'),
+});
+
+defineReactElement<void>({
+  tag: QUERY_TAG,
+  readProps: () => undefined,
+  render: () => createElement(PendingQueryView),
 });
 
 // Defining the same tag a second time must change nothing: the guard returns before
@@ -215,6 +252,7 @@ describe('react element host', () => {
     bodyClassMounts.length = 0;
     providedContexts.length = 0;
     viewCleanups.length = 0;
+    startedSignals.length = 0;
   });
 
   afterEach(() => {
@@ -222,6 +260,9 @@ describe('react element host', () => {
       document.body.replaceChildren();
     });
 
+    // A failed case can leave an element connected, and `document.body` is shared by every spec
+    // in this file; the base releases its own class on disconnect, this clears anything it missed.
+    document.body.className = '';
     removeMetaTags();
     consoleErrorSpy.mockRestore();
   });
@@ -253,6 +294,45 @@ describe('react element host', () => {
 
       expect(mounts).toHaveLength(1);
       expect(mounts[0].props).toEqual({ label: 'Sprint 12', queryId: '31' });
+      expect(element).toHaveTextContent('Sprint 12');
+    });
+
+    it.each<[string, Record<string, string>]>([
+      ['no attribute at all', {}],
+      ['a blank attribute', { 'data-query-id': '   ' }],
+      ['an empty JSON string, the value Rails emits for no saved view', { 'data-query-id': '""' }],
+    ])('mounts the view without the input when the element carries %s', (_description, attributeValues) => {
+      const element = createHost(HOST_TAG, { 'data-label': 'Sprint 12', ...attributeValues });
+
+      connect(element);
+
+      expect(mounts).toHaveLength(1);
+      expect(mounts[0].props.queryId).toBeUndefined();
+      expect(element).toHaveTextContent('Sprint 12');
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    });
+
+    it('mounts the view without the input and reports a malformed attribute once', () => {
+      const element = createHost(HOST_TAG, { 'data-label': 'Sprint 12', 'data-query-id': '{not json' });
+
+      connect(element);
+
+      // One broken attribute degrades the view that reads it; it never throws out of the connect.
+      expect(mounts).toHaveLength(1);
+      expect(mounts[0].props.queryId).toBeUndefined();
+      expect(element).toHaveTextContent('Sprint 12');
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+      expect(consoleErrorSpy.mock.calls[0][0]).toBe('Failed to parse the "data-query-id" attribute:');
+    });
+
+    it('reports no client for an element that has never connected', () => {
+      const element = createHost(HOST_TAG, { 'data-label': 'Sprint 12' });
+
+      expect(queryClientOf(element)).toBeUndefined();
+
+      connect(element);
+
+      expect(queryClientOf(element)).toBeDefined();
       expect(element).toHaveTextContent('Sprint 12');
     });
 
@@ -354,6 +434,39 @@ describe('react element host', () => {
       expect(document.body).not.toHaveClass('router--calendar');
       expect(element).toHaveClass('d-block');
     });
+
+    it('aborts a request that is still in flight when the element disconnects', async () => {
+      const element = createHost(QUERY_TAG);
+
+      connect(element);
+
+      await vi.waitFor(() => expect(startedSignals).toHaveLength(1));
+      expect(startedSignals[0].aborted).toBe(false);
+
+      disconnect(element);
+
+      // Cancelling comes after the unmount, so a view being torn down never sees an emptied cache.
+      await vi.waitFor(() => expect(startedSignals[0].aborted).toBe(true));
+      expect(queryClientOf(element)).toBeUndefined();
+      expect(element.firstElementChild?.childElementCount).toBe(0);
+    });
+
+    it('writes nothing into local or session storage while a view is mounted', async () => {
+      // Spec files share one browser page, so the assertion is that one mount and its teardown add
+      // nothing to either store, not that an earlier spec left no entry behind.
+      const localBefore = localStorage.length;
+      const sessionBefore = sessionStorage.length;
+      const element = createHost(HOST_TAG, { 'data-label': 'Sprint 12' });
+
+      connect(element);
+
+      await vi.waitFor(() => expect(element).toHaveTextContent('Sprint 12'));
+
+      disconnect(element);
+
+      expect(localStorage.length).toBe(localBefore);
+      expect(sessionStorage.length).toBe(sessionBefore);
+    });
   });
 
   describe('reconnecting', () => {
@@ -397,7 +510,7 @@ describe('react element host', () => {
   });
 
   describe('two elements on one page', () => {
-    it('gives each element its own client and keeps their caches apart', () => {
+    it('gives each element its own client and keeps their caches apart', async () => {
       const first = createHost(HOST_TAG, { 'data-label': 'First' });
       const second = createHost(HOST_TAG, { 'data-label': 'Second' });
 
@@ -420,6 +533,8 @@ describe('react element host', () => {
       expect(queryClientOf(first)).toBeUndefined();
       expect(queryClientOf(second)).toBe(secondMount.context.queryClient);
       expect(second).toHaveTextContent('Second');
+      await vi.waitFor(() => expect(firstMount.context.queryClient.getQueryCache().getAll()).toHaveLength(0));
+      expect(secondMount.context.queryClient.getQueryData(PROBE_QUERY_KEY)).toBeUndefined();
     });
 
     it('keeps a body class until the last element holding it disconnects', () => {
@@ -454,12 +569,25 @@ describe('react element host', () => {
     });
 
     it('keeps the first definition when the same tag is defined again', () => {
+      const registered = customElements.get(GUARD_TAG);
       const element = createHost(GUARD_TAG);
+
+      // A third definition of a registered tag is a no-op rather than the `NotSupportedError`
+      // `customElements.define` throws, so the constructor the page already upgraded against stays.
+      expect(() => defineReactElement<void>({
+        tag: GUARD_TAG,
+        readProps: () => undefined,
+        render: () => createElement('p', { className: 'op-test-third-definition' }, 'third definition'),
+      })).not.toThrow();
+
+      expect(customElements.get(GUARD_TAG)).toBe(registered);
+      expect(registered).toBeDefined();
 
       connect(element);
 
       expect(element.querySelector('.op-test-first-definition')).not.toBeNull();
       expect(element.querySelector('.op-test-second-definition')).toBeNull();
+      expect(element.querySelector('.op-test-third-definition')).toBeNull();
       expect(element).not.toHaveTextContent('second definition');
     });
   });

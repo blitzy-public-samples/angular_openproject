@@ -27,19 +27,23 @@
 
 // The hook the sprint report charts share, held against the payload Rails hands them: a payload it
 // can draw, a payload holding nothing to draw, and a payload it cannot draw at all -- reported once
-// rather than once per render. The id the canvas points its `aria-describedby` at is settled once
-// per mount, the spoken summary is handed the zone the axis placed the points in, and the chart
-// instance the hook holds is released on unmount.
+// rather than once per render. The non-working days join its series and its plugin together, the id
+// the canvas points its `aria-describedby` at is settled once per mount, the spoken summary is
+// handed the zone the axis placed the points in, and the chart instance the hook holds is released
+// on unmount.
 //
 // The hook renders nothing of its own -- the canvas, the fallback content and the no-results state
-// belong to each chart -- so every case mounts it through a probe that hands its result out, the way
-// `components/Toast.spec.ts` hands out a provider's API.
+// belong to each chart -- so a case that reads its result mounts it through a probe that hands that
+// result out, the way `components/Toast.spec.ts` hands out a provider's API, and a case that holds a
+// chart.js instance mounts it through the chart component the charts are drawn with.
 
 import { render } from '@testing-library/react';
 import { StrictMode, createElement } from 'react';
+import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
-import type { Chart } from 'chart.js';
+import { Chart } from 'chart.js';
+import { Line } from 'react-chartjs-2';
 import { PageContextProvider } from '../context/pageContext';
 import type { PageContext } from '../context/pageContext';
 import { NON_WORKING_KEY, getCSSVariable } from './series';
@@ -147,15 +151,24 @@ interface TimeScale {
   adapters:{ date:{ zone:string } };
 }
 
+interface ValueScale {
+  title:{ text:string };
+}
+
 interface HookHandle {
   result?:UseSeriesChartResult;
+}
+
+interface HookProbeProps {
+  options:UseSeriesChartOptions<SeriesKey>;
+  handle:HookHandle;
 }
 
 /**
  * Records the hook's result out to the spec, on every render, because the hook itself renders
  * nothing a case could query.
  */
-function HookProbe({ options, handle }:{ options:UseSeriesChartOptions<SeriesKey>, handle:HookHandle }):null {
+function HookProbe({ options, handle }:HookProbeProps):null {
   handle.result = useSeriesChart(options);
 
   return null;
@@ -226,6 +239,48 @@ function mountChart(overrides:Partial<UseSeriesChartOptions<SeriesKey>> = {}) {
   };
 }
 
+/**
+ * Draws the chart the hook describes with the component the sprint report draws it with, so that a
+ * case holds a real chart.js instance -- one the library built on a real canvas -- and releases it
+ * the way the views do, rather than through a stand-in that only records being told to go away.
+ */
+function LineProbe({ options, handle }:HookProbeProps):ReactElement|null {
+  handle.result = useSeriesChart(options);
+
+  const { data, options: chartOptions, chartRef } = handle.result;
+
+  if (data === null || chartOptions === null) {
+    return null;
+  }
+
+  return createElement(Line, { ref: chartRef, data, options: chartOptions });
+}
+
+/** Mounts the hook through the chart component, so that `chartRef` holds a real chart.js instance. */
+function mountLineChart(overrides:Partial<UseSeriesChartOptions<SeriesKey>> = {}) {
+  const handle:HookHandle = {};
+  const view = render(createElement(
+    PageContextProvider,
+    { value: PAGE_CONTEXT },
+    createElement(LineProbe, { options: optionsFor(overrides), handle }),
+  ));
+
+  return {
+    ...view,
+    result: () => resultOf(handle),
+  };
+}
+
+function canvasOf(container:HTMLElement):HTMLCanvasElement {
+  const canvas = container.querySelector<HTMLCanvasElement>('canvas');
+
+  if (canvas === null) {
+    throw new Error('the chart component drew no canvas');
+  }
+
+  return canvas;
+}
+
 let consoleErrorSpy:MockInstance<typeof console.error> | undefined;
 
 beforeEach(() => {
@@ -237,6 +292,7 @@ afterEach(() => {
   consoleErrorSpy?.mockRestore();
   consoleErrorSpy = undefined;
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('a payload the chart can draw', () => {
@@ -248,11 +304,50 @@ describe('a payload the chart can draw', () => {
     expect(hasChartData).toBe(true);
     expect(data).not.toBeNull();
     expect(options).not.toBeNull();
+    // The values measure what the caller says they measure, which is the axis title rather than
+    // anything the payload could name.
+    const yScale = options?.scales?.y as unknown as ValueScale|undefined;
+
+    expect(yScale?.title.text).toBe(Y_AXIS_TITLE);
     // The order the styles are declared in, which is the order the legend reads them in.
     expect(data?.datasets.map((dataset) => dataset.label))
       .toEqual(['Created', 'Resolved', NON_WORKING_LABEL]);
     // The one string the hook reads: the legend entry standing in for the painted non-working days.
     expect(tMock).toHaveBeenCalledWith('js.sprint_charts.non_working_day', {});
+  });
+});
+
+describe('the non-working days among its series', () => {
+  it('gives the plugin the payload\'s own intervals, the zone the axis draws them in and the dataset they follow', () => {
+    const chart = mountChart();
+    const { data, options } = chart.result();
+    const plugin = options?.plugins?.['non-working-days'];
+    const labels = data?.datasets.map((dataset) => dataset.label) ?? [];
+
+    // The days are painted behind the lines rather than drawn as a series, so the plugin is told the
+    // intervals the payload carries and the same zone the axis places them in -- told another zone,
+    // it would shade days the axis draws elsewhere.
+    expect(plugin?.intervals).toEqual(WEEKEND);
+    expect(plugin?.zone).toBe(ZONE);
+    // The place the stand-in holds among the datasets, which is the visibility the bands follow.
+    expect(labels[plugin?.datasetIndex ?? -1]).toBe(NON_WORKING_LABEL);
+  });
+
+  it('leaves the plugin with no dataset to follow when the payload holds no interval', () => {
+    const chart = mountChart({ chartData: payload(SERIES) });
+    const plugin = chart.result().options?.plugins?.['non-working-days'];
+
+    expect(plugin?.intervals).toEqual([]);
+    expect(plugin?.datasetIndex).toBeUndefined();
+  });
+
+  it('adds no non-working series when the payload holds no interval to paint', () => {
+    // Nothing to stand for, so the payload's series are drawn alone. That they are drawn with the
+    // stand-in when there is an interval is what the payload the chart can draw asserts.
+    const chart = mountChart({ chartData: payload(SERIES) });
+
+    expect(chart.result().data?.datasets.map((dataset) => dataset.label))
+      .toEqual(['Created', 'Resolved']);
   });
 });
 
@@ -281,12 +376,15 @@ describe('a payload the hook cannot draw', () => {
 
     const chart = mountChart({ chartData: NOT_JSON, describe: () => SPOKEN_SUMMARY });
     const {
-      data, options, malformed, description,
+      data, options, malformed, hasChartData, description,
     } = chart.result();
 
     expect(data).toBeNull();
     expect(options).toBeNull();
     expect(malformed).toBe(true);
+    // Nothing to draw either, for the reason the payload cannot be read rather than because it is
+    // empty -- and the chart is told so that it can show the diagnostic instead of a blank canvas.
+    expect(hasChartData).toBe(false);
     expect(description).toBe('');
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
     expect(consoleErrorSpy.mock.calls[0][0]).toContain('The chart data cannot be drawn');
@@ -390,31 +488,60 @@ describe('the spoken summary', () => {
 
     expect(xScale?.adapters.date.zone).toBe(zone);
   });
+
+  it('says nothing at all when the chart supplies no description', () => {
+    // Only a chart that has a summary in mind passes one. Without it the canvas is described by
+    // nothing, rather than by a sentence the hook made up on its behalf.
+    expect(mountChart().result().description).toBe('');
+  });
 });
 
 describe('the chart instance it holds', () => {
-  it('is released when the view it lives in unmounts', () => {
-    const chart = mountChart();
-    const instance = { destroy: vi.fn() };
-    const { chartRef } = chart.result();
+  it('has nothing to release when no chart was ever drawn, and reports nothing about it', () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Intentionally empty: the case asserts that nothing is reported.
+    });
 
-    chartRef.current = instance as unknown as Chart<'line'>;
-    chart.unmount();
+    const { destroy, chartRef } = mountChart().result();
 
-    expect(instance.destroy).toHaveBeenCalledTimes(1);
+    expect(chartRef.current).toBeNull();
+    expect(() => destroy()).not.toThrow();
+    // A teardown can arrive more than once -- a view unmounting after its chart was released by
+    // hand -- and the second release is not a defect.
+    expect(() => destroy()).not.toThrow();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
-  it('is released by hand, and releasing it again does nothing', () => {
-    const chart = mountChart();
-    const instance = { destroy: vi.fn() };
-    const result = chart.result();
+  it('is released by hand, and a second release reaches no chart again', () => {
+    const destroySpy = vi.spyOn(Chart.prototype, 'destroy');
+    const chart = mountLineChart();
+    const canvas = canvasOf(chart.container);
+    const { destroy, chartRef } = chart.result();
 
-    result.chartRef.current = instance as unknown as Chart<'line'>;
+    // The chart component attached the instance the hook holds, which is the one chart.js draws with.
+    expect(Chart.getChart(canvas)).toBe(chartRef.current);
 
-    result.destroy();
-    result.destroy();
+    destroy();
 
-    expect(instance.destroy).toHaveBeenCalledTimes(1);
-    expect(result.chartRef.current).toBeNull();
+    expect(chartRef.current).toBeNull();
+    expect(Chart.getChart(canvas)).toBeUndefined();
+
+    destroy();
+
+    expect(destroySpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves nothing drawing behind when the view it lives in unmounts', () => {
+    const chart = mountLineChart();
+    const canvas = canvasOf(chart.container);
+
+    expect(Chart.getChart(canvas)).toBeDefined();
+
+    chart.unmount();
+
+    // The canvas went with the tree and the instance that drew on it was released, so neither the
+    // detached node, nor the drawing context, nor the library's own listeners survive the view.
+    expect(chart.container.querySelector('canvas')).toBeNull();
+    expect(Chart.getChart(canvas)).toBeUndefined();
   });
 });
