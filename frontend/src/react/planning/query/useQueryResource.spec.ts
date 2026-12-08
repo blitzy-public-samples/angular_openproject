@@ -1,0 +1,400 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+import {
+  act, cleanup, renderHook, waitFor,
+} from '@testing-library/react';
+import { createElement } from 'react';
+import type { ReactElement, ReactNode } from 'react';
+import {
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+import type { Mock } from 'vitest';
+import type { HalResourceShape } from '../api/hal';
+import { QueryProvider } from '../state/QueryProvider';
+import { MAX_DISPLAYED } from './useQueryProps';
+import { deriveQueryPropsFromQuery, useQueryResource } from './useQueryResource';
+import type { QueryResourceOptions } from './useQueryResource';
+
+const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
+// Every value below is synthetic: a spec never carries a real token or a real site key.
+const CSRF_TOKEN = 'test-csrf-token';
+const SAVED_CALENDAR_PATH = '/projects/demo/calendars/7';
+const NEW_CALENDAR_PATH = '/projects/demo/calendars/new';
+const WINDOW_START = '2026-01-05';
+const WINDOW_END = '2026-02-01';
+const OPERATOR_BETWEEN = '%3C%3Ed';
+
+/**
+ * The fixtures are HAL bodies as the API sends them, and the hook's parameter is the narrowed view of one:
+ * `_links` holds arrays of links there just as it holds single links, which the narrowed type does not spell.
+ */
+function halDocument(body:unknown):HalResourceShape {
+  return body as HalResourceShape;
+}
+
+/** The query the calendar's own page loads: two columns, a sort, and three filters, one of them a window. */
+const SAVED_QUERY = halDocument({
+  _type: 'Query',
+  id: 7,
+  name: 'Calendar',
+  showHierarchies: false,
+  includeSubprojects: false,
+  sums: false,
+  timelineVisible: false,
+  displayRepresentation: 'cards',
+  highlightingMode: 'inline',
+  timestamps: ['P1D'],
+  filters: [
+    {
+      _type: 'StatusQueryFilter',
+      name: 'Status',
+      _links: {
+        filter: { href: '/api/v3/queries/filters/status', title: 'Status' },
+        operator: { href: '/api/v3/queries/operators/*', title: 'is (OR)' },
+        values: [],
+      },
+    },
+    {
+      _type: 'DatesIntervalQueryFilter',
+      name: 'Dates',
+      _links: {
+        filter: { href: '/api/v3/queries/filters/datesInterval', title: 'Dates' },
+        operator: { href: `/api/v3/queries/operators/${OPERATOR_BETWEEN}`, title: 'between' },
+        // A window is not a resource, so the API renders each bound as a link with no href.
+        values: [
+          { href: null, title: '2025-12-01' },
+          { href: null, title: '2025-12-31' },
+        ],
+      },
+    },
+    {
+      _type: 'AssigneeQueryFilter',
+      name: 'Assignee',
+      _links: {
+        filter: { href: '/api/v3/queries/filters/assignee', title: 'Assignee' },
+        operator: { href: '/api/v3/queries/operators/%3D', title: 'is' },
+        values: [{ href: '/api/v3/users/3', title: 'Jane Doe' }],
+      },
+    },
+  ],
+  _links: {
+    self: { href: '/api/v3/queries/7' },
+    columns: [
+      { href: '/api/v3/queries/columns/id', title: 'ID' },
+      { href: '/api/v3/queries/columns/subject', title: 'Subject' },
+    ],
+    sortBy: [{ href: '/api/v3/queries/sort_bys/id-asc', title: 'ID (Ascending)' }],
+    groupBy: { href: null, title: null },
+    results: { href: '/api/v3/work_packages' },
+  },
+});
+
+/** A query that shows sums, a timeline, a group-by, a sort and non-default highlighting. */
+const TIMELINE_QUERY = halDocument({
+  sums: true,
+  includeSubprojects: true,
+  showHierarchies: true,
+  timelineVisible: true,
+  timelineLabels: { left: 'startDate', right: 'dueDate' },
+  timelineZoomLevel: 'day',
+  timestamps: ['P1D', 'P1W'],
+  displayRepresentation: 'table',
+  highlightingMode: 'block',
+  _embedded: {
+    groupBy: { id: 'status', _links: { self: { href: '/api/v3/queries/group_bys/status' } } },
+  },
+  _links: {
+    columns: [{ href: '/api/v3/queries/columns/subject', title: 'Subject' }],
+    sortBy: [{ href: '/api/v3/queries/sort_bys/subject-desc', title: 'Subject (Descending)' }],
+  },
+});
+
+/** A query highlighting attributes in the mode the API defaults to. */
+const INLINE_QUERY = halDocument({
+  highlightingMode: 'inline',
+  _embedded: {
+    highlightedAttributes: [
+      { id: 'status', _links: { self: { href: '/api/v3/queries/columns/status' } } },
+      { _links: { self: { href: '/api/v3/queries/columns/priority' } } },
+    ],
+  },
+});
+
+/** Mounts one planning view, so the hook runs on the query client the view would own. */
+function wrapper({ children }:{ children:ReactNode }):ReactElement {
+  return createElement(QueryProvider, null, children);
+}
+
+/** A HAL document, as API v3 answers a successful read. */
+function jsonResponse(status:number, body:unknown):Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/hal+json' },
+  });
+}
+
+function goTo(location:string):void {
+  window.history.replaceState({}, '', location);
+}
+
+describe('useQueryResource', () => {
+  let hrefBefore:string;
+  let csrfMeta:HTMLMetaElement;
+  let fetchMock:Mock<typeof fetch>;
+
+  beforeEach(() => {
+    // Every case drives the real location, and all specs share one browser page.
+    hrefBefore = window.location.href;
+
+    document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
+    csrfMeta = document.createElement('meta');
+    csrfMeta.name = 'csrf-token';
+    csrfMeta.content = CSRF_TOKEN;
+    document.head.append(csrfMeta);
+
+    fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(jsonResponse(200, SAVED_QUERY)));
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    csrfMeta.remove();
+    // A query id or a window a case wrote must not leak into the next case or the next spec file.
+    window.history.replaceState({}, '', hrefBefore);
+  });
+
+  /** The address of the `index`th request the hook issued. */
+  function requestUrlAt(index:number):string {
+    const call = fetchMock.mock.calls[index];
+
+    if (call === undefined) {
+      throw new Error(`The hook issued no request at index ${index}.`);
+    }
+
+    const [address] = call;
+
+    if (typeof address !== 'string') {
+      throw new Error('The api client issued a request that is not an address string.');
+    }
+
+    return address;
+  }
+
+  describe('deriveQueryPropsFromQuery', () => {
+    it('derives nothing but the window from a document that describes nothing', () => {
+      expect(deriveQueryPropsFromQuery({}, WINDOW_START, WINDOW_END)).toEqual({
+        c: [],
+        hi: false,
+        g: '',
+        tv: false,
+        f: [{ n: 'datesInterval', o: '<>d', v: [WINDOW_START, WINDOW_END] }],
+        pp: MAX_DISPLAYED,
+        pa: 1,
+      });
+    });
+
+    it('maps the settings a timeline query carries', () => {
+      const props = deriveQueryPropsFromQuery(TIMELINE_QUERY, WINDOW_START, WINDOW_END);
+
+      expect(props).toMatchObject({
+        c: ['subject'],
+        hi: true,
+        g: 'status',
+        dr: 'table',
+        is: true,
+        s: true,
+        tv: true,
+        tll: JSON.stringify({ left: 'startDate', right: 'dueDate' }),
+        tzl: 'day',
+        hl: 'block',
+        t: 'subject:desc',
+        ts: 'P1D,P1W',
+        pp: MAX_DISPLAYED,
+        pa: 1,
+      });
+    });
+
+    it('leaves the default inline mode out and carries the attributes it highlights', () => {
+      const props = deriveQueryPropsFromQuery(INLINE_QUERY, WINDOW_START, WINDOW_END);
+
+      expect(props.hl).toBeUndefined();
+      expect(props.hla).toEqual(['status', 'priority']);
+    });
+  });
+
+  describe('the request the URL state calls for', () => {
+    it('reads a saved query without settings, and keeps the collection out of the answer', async () => {
+      goTo(SAVED_CALENDAR_PATH);
+
+      const { result } = renderHook(() => useQueryResource(), { wrapper });
+
+      await waitFor(() => expect(result.current.query).toBeDefined());
+
+      const url = requestUrlAt(0);
+      expect(url).toContain('/api/v3/queries/7');
+      expect(url).toContain('pageSize=0');
+      // No settings were sent, so the document arrived as it was persisted.
+      expect(result.current.queryProps).toBeUndefined();
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.error).toBeUndefined();
+    });
+
+    it('reads the default query with the settings the URL carries', async () => {
+      const props = { c: ['id'], f: [{ n: 'status', o: '*', v: [] }], pp: 20, pa: 2 };
+      goTo(`${NEW_CALENDAR_PATH}?query_props=${encodeURIComponent(JSON.stringify(props))}`);
+
+      const { result } = renderHook(
+        () => useQueryResource({ startDate: WINDOW_START, endDate: WINDOW_END }),
+        { wrapper },
+      );
+
+      await waitFor(() => expect(result.current.query).toBeDefined());
+
+      const url = requestUrlAt(0);
+      expect(url).toContain('/api/v3/queries/default?');
+      expect(url).toContain('columns%5B%5D=id');
+      expect(url).toContain(`pageSize=${MAX_DISPLAYED}`);
+      expect(url).toContain('offset=1');
+      expect(result.current.queryProps).toEqual({
+        c: ['id'],
+        f: [
+          { n: 'status', o: '*', v: [] },
+          { n: 'datesInterval', o: '<>d', v: [WINDOW_START, WINDOW_END] },
+        ],
+        pp: MAX_DISPLAYED,
+        pa: 1,
+      });
+    });
+
+    it('lets the URL settings win over a saved query the URL also names', async () => {
+      const props = { c: ['subject'] };
+      goTo(`${SAVED_CALENDAR_PATH}?query_props=${encodeURIComponent(JSON.stringify(props))}`);
+
+      const { result } = renderHook(
+        () => useQueryResource({ startDate: WINDOW_START, endDate: WINDOW_END }),
+        { wrapper },
+      );
+
+      await waitFor(() => expect(result.current.query).toBeDefined());
+
+      const url = requestUrlAt(0);
+      expect(url).toContain('/api/v3/queries/7?');
+      expect(url).toContain('columns%5B%5D=subject');
+      expect(url).toContain('filters=');
+      expect(result.current.queryProps?.c).toEqual(['subject']);
+    });
+
+    it('derives the settings of a saved query from the document it loaded', async () => {
+      goTo(SAVED_CALENDAR_PATH);
+
+      const { result } = renderHook(
+        () => useQueryResource({ startDate: WINDOW_START, endDate: WINDOW_END }),
+        { wrapper },
+      );
+
+      await waitFor(() => expect(result.current.queryProps).toBeDefined());
+
+      expect(result.current.queryProps).toEqual({
+        c: ['id', 'subject'],
+        hi: false,
+        g: '',
+        dr: 'cards',
+        is: false,
+        tv: false,
+        t: 'id:asc',
+        f: [
+          { n: 'status', o: '*', v: [] },
+          { n: 'assignee', o: '=', v: ['3'] },
+          { n: 'datesInterval', o: '<>d', v: [WINDOW_START, WINDOW_END] },
+        ],
+        ts: 'P1D',
+        pp: MAX_DISPLAYED,
+        pa: 1,
+      });
+
+      // The window the query stored was replaced, not appended to.
+      const windows = result.current.queryProps?.f?.filter((filter) => filter.n === 'datesInterval');
+      expect(windows).toHaveLength(1);
+    });
+
+    it('reports a refused read with the API message and issues no retry', async () => {
+      goTo(SAVED_CALENDAR_PATH);
+      fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(500, {
+        _type: 'Error',
+        message: 'Query not found',
+        errorIdentifier: 'urn:openproject-org:api:v3:errors:InternalServerError',
+      })));
+
+      const { result } = renderHook(() => useQueryResource(), { wrapper });
+
+      await waitFor(() => expect(result.current.error).toBeDefined());
+      expect(result.current.error?.message).toBe('Query not found');
+
+      // A retry would be armed one second after the failure, so waiting past it proves none was.
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    const noRequestCases:[string, string, QueryResourceOptions][] = [
+      ['the URL names neither a query nor settings', NEW_CALENDAR_PATH, {}],
+      ['the caller disabled the hook', SAVED_CALENDAR_PATH, { enabled: false }],
+    ];
+
+    it.each(noRequestCases)('issues no request when %s', async (_case, location, options) => {
+      goTo(location);
+
+      const { result } = renderHook(() => useQueryResource(options), { wrapper });
+
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(result.current.query).toBeUndefined();
+      expect(result.current.queryProps).toBeUndefined();
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.error).toBeUndefined();
+    });
+  });
+
+  it('exposes a refetch that reads the query again', async () => {
+    goTo(SAVED_CALENDAR_PATH);
+
+    const { result } = renderHook(() => useQueryResource(), { wrapper });
+
+    await waitFor(() => expect(result.current.query).toBeDefined());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      result.current.refetch();
+    });
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(requestUrlAt(1)).toBe(requestUrlAt(0));
+  });
+});

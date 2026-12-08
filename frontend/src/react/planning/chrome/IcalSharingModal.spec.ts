@@ -1,0 +1,577 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+// The calendar's "Subscribe to calendar" dialog as the Rails feature spec drives it: the markup its
+// page object selects, the single write it performs against the query's `icalUrl` action, the address
+// it copies, the API's own refusals kept in the field, and the promise that neither the subscription
+// address nor the token name reaches storage or a cookie.
+//
+// Every assertion names a translation key or a fixture the stub answers with, never a sentence a
+// locale supplies, so a translation change cannot fail this spec while a dropped key still does.
+
+import {
+  cleanup, fireEvent, render, screen, waitFor,
+} from '@testing-library/react';
+import { createElement, useState } from 'react';
+import type { ReactElement } from 'react';
+import { page } from 'vitest/browser';
+import {
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+import type { Mock } from 'vitest';
+import type { I18n } from 'i18n-js';
+import { IcalSharingModal } from './IcalSharingModal';
+import { ToastProvider } from '../components/Toast';
+import type { HalResourceShape } from '../api/hal';
+
+// Every value below is synthetic: a spec never carries a real token, and the csrf value only has to
+// be a string the page's meta tag can hold.
+const CSRF_TOKEN = 'test-csrf-token';
+const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
+const HAL_ACCEPT = 'application/hal+json';
+
+/** The action the saved query publishes for minting a sharing token (AAP 0.14.2, row 14). */
+const ICAL_URL = '/api/v3/queries/7/ical_url';
+/** The address the API answers that action with. */
+const SHARING_ADDRESS = '/projects/1/calendars/7/ical?ical_token=synthetic-token';
+const TOKEN_NAME = 'A subscription for my calendar';
+
+/** The id the dialog names itself by, which the feature spec's page object also relies on. */
+const MODAL_TITLE_ID = 'spotModalTitle';
+
+/**
+ * The keys the dialog asks the global translator for. The spec asserts these instead of the strings
+ * behind them, so a locale change cannot make it fail while a renamed or dropped key still does.
+ */
+const TITLE_KEY = 'js.ical_sharing_modal.title';
+const WARNING_KEY = 'js.ical_sharing_modal.warning';
+const TOKEN_NAME_LABEL_KEY = 'js.ical_sharing_modal.token_name_label';
+const TOKEN_NAME_PLACEHOLDER_KEY = 'js.ical_sharing_modal.token_name_placeholder';
+const COPY_LABEL_KEY = 'js.ical_sharing_modal.copy_url_label';
+const CANCEL_KEY = 'js.button_cancel';
+const SUCCESS_KEY = 'js.ical_sharing_modal.success_message';
+const CLIPBOARD_ERROR_KEY = 'js.clipboard.browser_error';
+const SETUP_ERROR_KEY = 'js.ical_sharing_modal.inital_setup_error_message';
+
+// The messages the API writes when it refuses the name. These are the stub's fixtures rather than
+// translations, which is why they are asserted as the strings the stub returned.
+const NAME_MANDATORY = 'Name is mandatory';
+const NAME_IN_USE = 'Name is already in use';
+/** A refusal shaped like markup, to prove the field renders an API message as text (AAP 0.11.4). */
+const MARKUP_MESSAGE = '<img src=x onerror="window.pwned = true">';
+
+/** A saved calendar query, as the API answers it: the `icalUrl` action and nothing else. */
+const SAVED_QUERY:HalResourceShape = {
+  _links: { icalUrl: { href: ICAL_URL, method: 'post' } },
+};
+
+const tMock = vi.fn();
+
+/**
+ * Echoes the key back instead of translating it, so every assertion can name a key and still tell
+ * the translations apart.
+ */
+function translationOf(key:string):string {
+  return `i18n:${key}`;
+}
+
+function stubI18n():void {
+  // `window.I18n` is one page-global shared with every other spec file, so the stub is applied per
+  // spec and `unstubAllGlobals` puts the real translator back.
+  const stub:Partial<I18n> = { t: tMock, locale: 'en' };
+  vi.stubGlobal('I18n', stub);
+}
+
+function requestedKeys():unknown[] {
+  return tMock.mock.calls.map(([key]) => key);
+}
+
+/** A HAL document, as API v3 answers a successful call. */
+function jsonResponse(status:number, body:unknown):Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': HAL_ACCEPT },
+  });
+}
+
+let fetchMock:Mock;
+
+/**
+ * Answers the one address the dialog may reach, and reports any other as a defect rather than
+ * letting it pass quietly: the modal's endpoint set is closed (AAP 0.10.2).
+ */
+function stubFetch(respond:(url:string) => Promise<Response>):void {
+  fetchMock = vi.fn((url:string) => {
+    if (url !== ICAL_URL) {
+      return Promise.reject(new Error(`the dialog requested an address outside the icalUrl action: ${url}`));
+    }
+
+    return respond(url);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+}
+
+interface Deferred<T> {
+  promise:Promise<T>;
+  resolve:(value:T) => void;
+}
+
+/** A response that arrives only when the spec says so, which is what an in-flight request is. */
+function deferred<T>():Deferred<T> {
+  let resolveFn:(value:T) => void = () => undefined;
+  const promise = new Promise<T>((resolve) => {
+    resolveFn = resolve;
+  });
+
+  return { promise, resolve: resolveFn };
+}
+
+interface ClipboardStub {
+  /** The texts handed to the browser's copy command, in the order they were copied. */
+  copied:string[];
+}
+
+/**
+ * Takes the seam `copy-text-to-clipboard` actually uses.
+ *
+ * The module appends a textarea holding the text, selects it and calls `document.execCommand('copy')`,
+ * returning what that call answered. The browser-mode runner this repository uses does not apply
+ * `vi.mock()` (see `live-region-stream-action.spec.ts`), so the default export cannot be replaced;
+ * spying the real command drives both of the dialog's branches, and reading the textarea the module
+ * appended captures exactly the text the clipboard would receive.
+ */
+function stubClipboard(result:boolean):ClipboardStub {
+  const copied:string[] = [];
+
+  vi.spyOn(Document.prototype, 'execCommand').mockImplementation((command:string) => {
+    if (command === 'copy') {
+      const textarea = document.querySelector('textarea');
+      copied.push(textarea === null ? '' : textarea.value);
+    }
+
+    return result;
+  });
+
+  return { copied };
+}
+
+/** The element `selector` names, or a failure naming what the dialog failed to render. */
+function requireElement<T extends Element>(root:ParentNode, selector:string):T {
+  const element = root.querySelector<T>(selector);
+
+  if (element === null) {
+    throw new Error(`the dialog rendered no ${selector}`);
+  }
+
+  return element;
+}
+
+interface MountOptions {
+  /** Whether the dialog is told to be open; `false` is the page that has not opened it. */
+  open?:boolean;
+  /**
+   * `null` mounts the dialog the way a page holding no query resource hands it over. It is spelled
+   * out rather than left absent because an absent option would fall back to the saved query.
+   */
+  query?:HalResourceShape | null;
+}
+
+interface MountedModal {
+  container:HTMLElement;
+  onClose:Mock;
+}
+
+interface ModalHostProps {
+  initialOpen:boolean;
+  query:HalResourceShape | undefined;
+  onClose:() => void;
+}
+
+/**
+ * Holds the `open` flag the real chrome holds, so closing the dialog is observable: the component
+ * reports the close and its owner takes it down, exactly as the settings menu does on the page.
+ */
+function ModalHost({ initialOpen, query, onClose }:ModalHostProps):ReactElement {
+  const [open, setOpen] = useState(initialOpen);
+
+  return createElement(IcalSharingModal, {
+    open,
+    query,
+    onClose: () => {
+      onClose();
+      setOpen(false);
+    },
+  });
+}
+
+function mountModal({ open = true, query = SAVED_QUERY }:MountOptions = {}):MountedModal {
+  const onClose = vi.fn();
+  const { container } = render(createElement(
+    ToastProvider,
+    null,
+    createElement(ModalHost, {
+      initialOpen: open,
+      query: query ?? undefined,
+      onClose,
+    }),
+  ));
+
+  return { container, onClose };
+}
+
+/** The dialog as the browser exposes it to a reader: the form the component renders. */
+function sharingDialog():HTMLElement {
+  return screen.getByRole('dialog');
+}
+
+/** The token-name field, reached the way the feature spec fills it in: through its label. */
+function tokenNameInput():HTMLInputElement {
+  return screen.getByLabelText<HTMLInputElement>(translationOf(TOKEN_NAME_LABEL_KEY));
+}
+
+function copyButton():HTMLButtonElement {
+  return screen.getByRole<HTMLButtonElement>('button', { name: translationOf(COPY_LABEL_KEY) });
+}
+
+function cancelButton():HTMLButtonElement {
+  return screen.getByRole<HTMLButtonElement>('button', { name: translationOf(CANCEL_KEY) });
+}
+
+function enterTokenName(name:string):void {
+  fireEvent.change(tokenNameInput(), { target: { value: name } });
+}
+
+/** Submits the way the feature spec does: by clicking the button, not by dispatching an event. */
+function submitDialog():void {
+  fireEvent.click(copyButton());
+}
+
+interface IssuedRequest {
+  url:string;
+  init:RequestInit;
+}
+
+/**
+ * The request the dialog issued at `index`, so header, method and body assertions read it rather
+ * than the modules' internals, which stay private.
+ */
+function requestAt(index:number):IssuedRequest {
+  const call = fetchMock.mock.calls[index] as [string, RequestInit | undefined] | undefined;
+
+  if (call === undefined) {
+    throw new Error(`the dialog issued no request at index ${index}`);
+  }
+
+  return { url: call[0], init: call[1] ?? {} };
+}
+
+function requestHeadersAt(index:number):Record<string, string> {
+  return requestAt(index).init.headers as Record<string, string>;
+}
+
+interface Refusal {
+  /** The situation the API refused the name in, as the example's name spells it. */
+  situation:string;
+  /** The name the user typed; an empty string is the empty field the server still receives. */
+  typed:string;
+  /** The message the API answers with, which is what the field has to show. */
+  message:string;
+}
+
+const REFUSALS:Refusal[] = [
+  { situation: 'the name is empty', typed: '', message: NAME_MANDATORY },
+  { situation: 'the name is already taken', typed: TOKEN_NAME, message: NAME_IN_USE },
+  { situation: 'the message is shaped like markup', typed: TOKEN_NAME, message: MARKUP_MESSAGE },
+];
+
+describe('IcalSharingModal', () => {
+  let csrfMeta:HTMLMetaElement;
+
+  beforeEach(async () => {
+    // The modal's stylesheet hides `spot-modal--cancel-button` below its full-screen breakpoint, and
+    // the recorded feature spec opens this dialog on a desktop page: the default spec viewport is a
+    // phone, where the cancel action never reaches the accessibility tree.
+    await page.viewport(1280, 900);
+
+    tMock.mockReset();
+    tMock.mockImplementation((key:string) => translationOf(key));
+    stubI18n();
+
+    // Every spec file shares one browser page, so a meta tag or a stub that outlived its case
+    // would sign the next case's request.
+    document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
+
+    csrfMeta = document.createElement('meta');
+    csrfMeta.name = 'csrf-token';
+    csrfMeta.content = CSRF_TOKEN;
+    document.head.append(csrfMeta);
+
+    stubFetch(() => Promise.resolve(jsonResponse(200, { icalUrl: { href: SHARING_ADDRESS } })));
+    stubClipboard(true);
+  });
+
+  afterEach(() => {
+    // The rendered tree, the page-globals, the command and cookie spies and the meta tag all belong
+    // to a single case and leave with it.
+    cleanup();
+    csrfMeta.remove();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('renders nothing while the dialog is closed', () => {
+    const { container } = mountModal({ open: false });
+
+    expect(container.innerHTML).toBe('');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('renders the dialog with the header, the warning, the token-name field and its two actions', () => {
+    const { container } = mountModal();
+    const form = sharingDialog();
+
+    expect(form.tagName).toBe('FORM');
+    expect(form.getAttribute('aria-modal')).toBe('true');
+    expect(form.getAttribute('aria-labelledby')).toBe(MODAL_TITLE_ID);
+    expect(form.getAttribute('aria-busy')).toBe('false');
+    // The server owns the validation messages: without this the browser would answer an empty name
+    // with a bubble of its own before the API's "Name is mandatory" could be shown.
+    expect(form.hasAttribute('novalidate')).toBe(true);
+
+    const header = requireElement<HTMLElement>(container, `#${MODAL_TITLE_ID}`);
+
+    expect(header).toHaveClass('spot-modal--header');
+    expect(header).toHaveTextContent(translationOf(TITLE_KEY));
+
+    const alert = requireElement<HTMLElement>(container, '.op-toast.-warning .op-toast--content');
+
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(alert.getAttribute('aria-atomic')).toBe('true');
+    expect(alert).toHaveTextContent(translationOf(WARNING_KEY));
+
+    // The feature spec fills the field in by its label, so the label has to name the input.
+    const input = tokenNameInput();
+
+    expect(input.tagName).toBe('INPUT');
+    expect(input.getAttribute('type')).toBe('text');
+    expect(input.value).toBe('');
+    expect(input.getAttribute('placeholder')).toBe(translationOf(TOKEN_NAME_PLACEHOLDER_KEY));
+    expect(input.getAttribute('aria-invalid')).toBe('false');
+
+    const actionBar = requireElement<HTMLElement>(container, '.spot-action-bar');
+    const cancel = cancelButton();
+    const copy = copyButton();
+
+    expect(actionBar.contains(cancel)).toBe(true);
+    expect(actionBar.contains(copy)).toBe(true);
+    expect(cancel.getAttribute('type')).toBe('button');
+    expect(copy.getAttribute('type')).toBe('submit');
+    expect(copy).toBeEnabled();
+  });
+
+  it('closes when the user cancels', () => {
+    const { onClose } = mountModal();
+
+    fireEvent.click(cancelButton());
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('asks the icalUrl action to mint a token under the typed name', () => {
+    mountModal();
+
+    enterTokenName(TOKEN_NAME);
+    submitDialog();
+
+    const { url, init } = requestAt(0);
+
+    expect(url).toBe(ICAL_URL);
+    expect(init.method).toBe('POST');
+    expect(init.body).toBe(JSON.stringify({ token_name: TOKEN_NAME }));
+    expect(requestHeadersAt(0)).toMatchObject({
+      Accept: HAL_ACCEPT,
+      'X-CSRF-Token': CSRF_TOKEN,
+      'Content-Type': 'application/json',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('copies the address the API minted, reports the name and closes the dialog', async () => {
+    const clipboard = stubClipboard(true);
+    const { container, onClose } = mountModal();
+
+    enterTokenName(TOKEN_NAME);
+    submitDialog();
+
+    await waitFor(() => { expect(onClose).toHaveBeenCalledTimes(1); });
+
+    // The href the API published is what reaches the clipboard, unchanged.
+    expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
+    expect(requestedKeys()).toContain(SUCCESS_KEY);
+    expect(tMock).toHaveBeenCalledWith(SUCCESS_KEY, { name: TOKEN_NAME });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    const toast = requireElement<HTMLElement>(container, '.op-toast.-success');
+
+    expect(toast).toHaveTextContent(translationOf(SUCCESS_KEY));
+  });
+
+  it('reports a refused clipboard write with the address itself and still closes', async () => {
+    const clipboard = stubClipboard(false);
+    const { onClose } = mountModal();
+
+    enterTokenName(TOKEN_NAME);
+    submitDialog();
+
+    await waitFor(() => { expect(onClose).toHaveBeenCalledTimes(1); });
+
+    // The address is the fallback the replaced dialog showed, so the subscription can still be
+    // completed by hand when the browser refuses the clipboard.
+    expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
+    expect(tMock).toHaveBeenCalledWith(CLIPBOARD_ERROR_KEY, { content: SHARING_ADDRESS });
+    expect(tMock).not.toHaveBeenCalledWith(SUCCESS_KEY, expect.anything());
+  });
+
+  it.each<Refusal>(REFUSALS)(
+    'keeps the dialog open with the API message in the field when $situation',
+    async ({ typed, message }) => {
+      stubFetch(() => Promise.resolve(jsonResponse(422, { message })));
+      const { container } = mountModal();
+
+      enterTokenName(typed);
+      submitDialog();
+
+      await waitFor(() => {
+        expect(container.querySelector('.spot-form-field--error')).not.toBeNull();
+      });
+
+      // The name still reaches the server, the empty one included: the API's own "Name is
+      // mandatory" is what the user has to read, so the field is never blocked before the request.
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(requestAt(0).init.body).toBe(JSON.stringify({ token_name: typed }));
+
+      // A refusal keeps the dialog open so the name can be corrected without losing it.
+      expect(screen.queryByRole('dialog')).not.toBeNull();
+      expect(tokenNameInput().value).toBe(typed);
+      expect(tokenNameInput().getAttribute('aria-invalid')).toBe('true');
+      expect(tokenNameInput().getAttribute('aria-describedby')).toContain('ical-sharing-token-name-error');
+
+      const error = requireElement<HTMLElement>(container, '.spot-form-field--error');
+
+      // Rendered as a text child, so a refusal shaped like markup stays literal.
+      expect(error.textContent).toBe(message);
+      expect(error.childElementCount).toBe(0);
+    },
+  );
+
+  it('refuses a second submission while the first is still in flight', async () => {
+    const pending = deferred<Response>();
+    stubFetch(() => pending.promise);
+    mountModal();
+
+    enterTokenName(TOKEN_NAME);
+    const form = sharingDialog();
+
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+
+    // One request for two submissions, and the button refuses a third while the first is unanswered.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(form.getAttribute('aria-busy')).toBe('true');
+    expect(copyButton()).toBeDisabled();
+
+    // The refusal arrives asynchronously: waiting for the button to come back is what proves the
+    // dialog handled it and released its in-flight guard.
+    pending.resolve(jsonResponse(422, { message: NAME_IN_USE }));
+
+    await waitFor(() => { expect(copyButton()).toBeEnabled(); });
+
+    // The refusal reopened nothing: the dialog is still there with the name to correct.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog')).not.toBeNull();
+    expect(tokenNameInput().value).toBe(TOKEN_NAME);
+  });
+
+  it('keeps the address and the token name out of storage and cookies', async () => {
+    const clipboard = stubClipboard(true);
+    // Spies on the prototype write paths cover every web storage instance without either being named
+    // in this tree, and both cookie accessors cover the cookie jar the same way.
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const removeItemSpy = vi.spyOn(Storage.prototype, 'removeItem');
+    const clearSpy = vi.spyOn(Storage.prototype, 'clear');
+    const cookieReadSpy = vi.spyOn(Document.prototype, 'cookie', 'get');
+    const cookieWriteSpy = vi.spyOn(Document.prototype, 'cookie', 'set');
+
+    const localBefore = { ...window.localStorage };
+    const sessionBefore = { ...window.sessionStorage };
+    const { onClose } = mountModal();
+
+    enterTokenName(TOKEN_NAME);
+    submitDialog();
+
+    await waitFor(() => { expect(onClose).toHaveBeenCalledTimes(1); });
+
+    // Without this the assertions below would hold for a dialog that never copied anything.
+    expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
+
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(cookieWriteSpy).not.toHaveBeenCalled();
+    expect(cookieReadSpy).not.toHaveBeenCalled();
+
+    // Both values live in component state for the dialog's lifetime and nowhere else.
+    expect({ ...window.localStorage }).toEqual(localBefore);
+    expect({ ...window.sessionStorage }).toEqual(sessionBefore);
+
+    const stored = JSON.stringify({
+      local: { ...window.localStorage },
+      session: { ...window.sessionStorage },
+    });
+
+    expect(stored).not.toContain(SHARING_ADDRESS);
+    expect(stored).not.toContain(TOKEN_NAME);
+    expect(document.cookie).not.toContain(SHARING_ADDRESS);
+    expect(document.cookie).not.toContain(TOKEN_NAME);
+  });
+
+  it('reports a dialog opened without a query instead of issuing a request', () => {
+    const { container } = mountModal({ query: null });
+
+    expect(requestedKeys()).toContain(SETUP_ERROR_KEY);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    const toast = requireElement<HTMLElement>(container, '.op-toast.-error');
+
+    expect(toast).toHaveTextContent(translationOf(SETUP_ERROR_KEY));
+  });
+});
+
