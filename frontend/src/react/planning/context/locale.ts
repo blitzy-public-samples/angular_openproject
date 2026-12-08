@@ -25,8 +25,6 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { useMemo } from 'react';
-
 export interface LocaleInfo {
   locale:string;
   firstDayOfWeek:number;
@@ -127,9 +125,4 @@ export function readLocale():LocaleInfo {
     ?? DEFAULT_FIRST_WEEK_OF_YEAR;
 
   return { locale, firstDayOfWeek, firstWeekOfYear };
-}
-
-// One snapshot per mount: a fresh mount (Turbo visit, element reconnect) reads the settings again.
-export function useLocale():LocaleInfo {
-  return useMemo(() => readLocale(), []);
 }

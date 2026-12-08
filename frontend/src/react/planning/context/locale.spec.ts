@@ -25,12 +25,8 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { renderHook } from '@testing-library/react';
 import * as localeModule from './locale';
-import {
-  readLocale,
-  useLocale,
-} from './locale';
+import { readLocale } from './locale';
 
 const INITIALIZER_SELECTOR = 'meta[name="openproject_initializer"]';
 
@@ -149,28 +145,6 @@ describe('planning locale context', () => {
     expect(Number.isInteger(info.firstWeekOfYear)).toBe(true);
   });
 
-  it('reads the settings once per mount', () => {
-    replaceInitializer({ 'data-firstdayofweek': '3', 'data-firstweekofyear': '2' });
-
-    const hook = renderHook(() => useLocale());
-    const mountValue = hook.result.current;
-
-    expect(mountValue.firstDayOfWeek).toBe(3);
-    expect(mountValue.firstWeekOfYear).toBe(2);
-
-    replaceInitializer({ 'data-firstdayofweek': '5', 'data-firstweekofyear': '4' });
-    hook.rerender();
-
-    expect(hook.result.current).toBe(mountValue);
-
-    hook.unmount();
-
-    const remount = renderHook(() => useLocale());
-
-    expect(remount.result.current.firstDayOfWeek).toBe(5);
-    expect(remount.result.current.firstWeekOfYear).toBe(4);
-  });
-
   it('never fetches the date format configuration', () => {
     // The closed list of endpoints this migration may call does not include
     // `GET /api/v3/configuration`, the endpoint behind the Angular calendar's date format. Reading
@@ -180,7 +154,6 @@ describe('planning locale context', () => {
 
     readLocale();
     readLocale();
-    renderHook(() => useLocale());
 
     expect(fetchSpy).not.toHaveBeenCalled();
   });
@@ -191,15 +164,14 @@ describe('planning locale context', () => {
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
 
     readLocale();
-    renderHook(() => useLocale());
 
     expect(setItemSpy).not.toHaveBeenCalled();
   });
 
   it('exposes no date-format API', () => {
     // A date format could only come from the configuration endpoint, which is outside the closed
-    // list, so the export surface stays at these two readers and nothing may be added silently.
-    expect(Object.keys(localeModule).sort()).toEqual(['readLocale', 'useLocale']);
+    // list, so the export surface stays at this one reader and nothing may be added silently.
+    expect(Object.keys(localeModule).sort()).toEqual(['readLocale']);
     expect('default' in localeModule).toBe(false);
   });
 });

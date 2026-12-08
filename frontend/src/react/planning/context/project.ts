@@ -25,8 +25,6 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { useMemo } from 'react';
-
 /**
  * Identity of the project the current page was rendered for, as Rails wrote it
  * into the `current_project` meta tag.
@@ -80,23 +78,4 @@ export function readProject():ProjectIdentity|undefined {
     identifier: element.dataset.projectIdentifier ?? '',
     name: element.dataset.projectName ?? '',
   };
-}
-
-/**
- * Whether the page runs without a project, which is the absence of the
- * `current_project` meta tag.
- */
-export function isGlobalMode():boolean {
-  return readProject() === undefined;
-}
-
-/**
- * Snapshot the current project's identity for the lifetime of one mount.
- *
- * A fresh mount — a Turbo visit, or an element reconnecting — reads the tag
- * again, so the value follows the page, while re-renders within a mount see the
- * same object and consumers' dependency arrays stay stable.
- */
-export function useProject():ProjectIdentity|undefined {
-  return useMemo(() => readProject(), []);
 }
