@@ -50,12 +50,15 @@ function goTo(location:string) {
 }
 
 describe('planning URL state', () => {
+  let hrefBefore:string;
   let appBasePathBefore:string;
   let visitSpy:Mock<NavigationPort['visit']>;
   let navigateSpy:Mock<NavigationPort['navigate']>;
   let navigation:NavigationPort;
 
   beforeEach(() => {
+    // Every case drives the real location, and all specs share one page.
+    hrefBefore = window.location.href;
     appBasePathBefore = window.appBasePath;
     window.appBasePath = '';
     visitSpy = vi.fn<NavigationPort['visit']>();
@@ -66,7 +69,7 @@ describe('planning URL state', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     window.appBasePath = appBasePathBefore;
-    goTo('/');
+    window.history.replaceState(null, '', hrefBefore);
   });
 
   describe('readUrlState', () => {
@@ -94,6 +97,17 @@ describe('planning URL state', () => {
         queryId: '7',
         queryProps: 'abc',
         cdate: '2026-01-05',
+        cview: 'resourceTimelineWeek',
+      });
+    });
+
+    it('decodes a percent-encoded query_props payload', () => {
+      const search = '?query_props=%7B%22c%22%3A%5B%22id%22%5D%7D&cdate=2025-03-04&cview=resourceTimelineWeek';
+
+      expect(readUrlState(PLANNER_PATH, search)).toEqual({
+        queryId: '7',
+        queryProps: '{"c":["id"]}',
+        cdate: '2025-03-04',
         cview: 'resourceTimelineWeek',
       });
     });
@@ -305,6 +319,20 @@ describe('planning URL state', () => {
       expect(added).toBeDefined();
       expect(removed?.[1]).toBe(added?.[1]);
     });
+
+    it('subscribes and unsubscribes on the target it is given', () => {
+      const target = new EventTarget();
+      const listener = vi.fn();
+      const unsubscribe = subscribeToPopState(listener, target as unknown as Window);
+
+      target.dispatchEvent(new PopStateEvent('popstate'));
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      unsubscribe();
+
+      target.dispatchEvent(new PopStateEvent('popstate'));
+      expect(listener).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('useUrlState', () => {
@@ -355,6 +383,19 @@ describe('planning URL state', () => {
       const removed = removeSpy.mock.calls.find(([type]) => type === 'popstate');
       expect(added).toBeDefined();
       expect(removed?.[1]).toBe(added?.[1]);
+    });
+
+    it('does nothing when the browser navigates after unmount', () => {
+      goTo(`${CALENDAR_PATH}?cdate=2026-01-05`);
+      const consoleError = vi.spyOn(console, 'error');
+      const { unmount } = renderHook(() => useUrlState());
+
+      unmount();
+
+      goTo('/projects/demo/team_planners/9?cdate=2026-02-02');
+      expect(() => window.dispatchEvent(new PopStateEvent('popstate'))).not.toThrow();
+      // A state update on the unmounted hook would be reported here.
+      expect(consoleError).not.toHaveBeenCalled();
     });
   });
 });
