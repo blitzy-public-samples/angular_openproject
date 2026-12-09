@@ -269,13 +269,26 @@ describe('the query id the page is handed', () => {
 
     connect(element);
 
-    // All three mean "no saved calendar", so the page mounts and asks the API for the rest of what it
-    // draws, and reads no query at all: with no calendar named in the address and none in the attribute
-    // there is nothing to read, and loading a query anyway would be one this host invented.
-    await waitFor(() => expect(api.urls().length).toBeGreaterThan(0));
+    const mountNode = mountNodeOf(element);
 
-    expect(queryRequestPaths(api.urls())).toHaveLength(0);
+    // All three mean "no saved calendar", and none of them is a reason to read nothing: an element that
+    // carries no usable id leaves the page on its unsaved calendar — the address Rails gave it stays, it
+    // is not moved to a saved calendar's path — and the view reads the project's default query, exactly
+    // as the Angular page did for a URL that names no query. The id is the only thing the attribute can
+    // take away, so the page still renders, and renders itself rather than a fallback.
+    await waitFor(() => expect(mountNode.childElementCount).toBeGreaterThan(0));
+    await waitFor(() => expect(queryRequestPaths(api.urls())).toHaveLength(1));
+
+    // `queryRequestPaths` collects every request the page made to the query resource, so these two
+    // assertions together say the whole of it: the one query read is the default one, and no request
+    // addresses a saved query id — this page had no id to name one with.
+    const queryRequests = queryRequestPaths(api.urls());
+
+    expect(queryRequests).toHaveLength(1);
+    expect(queryRequests[0]).toBe(`${QUERY_API_PREFIX}default`);
     expect(window.location.pathname).toBe(CALENDAR_PATH);
+    expect(mountNode.querySelector('.op-planning-error')).toBeNull();
+    expect(mountNode.querySelector('[role="alert"]')).toBeNull();
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
@@ -294,11 +307,16 @@ describe('the query id the page is handed', () => {
     // The page still renders, and renders itself rather than a fallback: a bad attribute costs the id,
     // never the calendar.
     await waitFor(() => expect(mountNode.childElementCount).toBeGreaterThan(0));
-    await waitFor(() => expect(api.urls().length).toBeGreaterThan(0));
+    // The value is treated as absent, so the page behaves as one that was handed no id at all: it stays
+    // on its unsaved calendar and reads the default query, and no request addresses a saved query id.
+    await waitFor(() => expect(queryRequestPaths(api.urls())).toHaveLength(1));
 
+    const queryRequests = queryRequestPaths(api.urls());
+
+    expect(queryRequests).toHaveLength(1);
+    expect(queryRequests[0]).toBe(`${QUERY_API_PREFIX}default`);
     expect(mountNode.querySelector('.op-planning-error')).toBeNull();
     expect(mountNode.querySelector('[role="alert"]')).toBeNull();
-    expect(queryRequestPaths(api.urls())).toHaveLength(0);
     expect(window.location.pathname).toBe(CALENDAR_PATH);
 
     // Reported once, naming the attribute, so a page carrying several of them says which one is wrong.

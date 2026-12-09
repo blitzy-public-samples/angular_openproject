@@ -56,7 +56,9 @@ import { useToast } from '../components/Toast';
  *   `sameOriginHref`. It holds the allowed operators (`operator._links.allowedValues`) and, per
  *   operator, the value schema (`_dependencies[0].dependencies[<operator href>].values`) with its
  *   `type` and its `_links.allowedValues`. `values` being absent for the selected operator is what
- *   makes the value cell empty, as `isValueRequired()` decides today.
+ *   makes the value cell empty, as `isValueRequired()` decides today. A row handed the `schema` the
+ *   query form published uses that document and reads nothing: the API only inlines a schema's
+ *   allowed values while it renders one for a form, so the form's copy is the one worth having.
  * - `values` (or `_links.values` for the custom-field list filters) of the filter instance — the
  *   values in force, and their names where the document carries them.
  *
@@ -97,8 +99,17 @@ export interface FilterValueChange {
 }
 
 export interface FilterValueProps {
-  /** The filter instance as the query document embeds it. */
+  /** The filter instance as the query document carries it. */
   filter:HalResourceShape;
+  /**
+   * The filter's schema as the query form publishes it, which is the document that carries the
+   * operators the filter allows and the source of their values.
+   *
+   * Absent, the row reads the schema its own `schema` relation names. That document lists the
+   * operators but holds no allowed values, because the API only inlines those for a form, so a row
+   * given no schema offers no operator it could switch to.
+   */
+  schema?:HalResourceShape;
   /** Reports a change of the operator or of the values. */
   onChange:(next:FilterValueChange) => void;
   /** Removes the filter from the query. */
@@ -180,7 +191,7 @@ const VALUE_SEPARATOR = '\u0000';
  * the panel renders these rows as its items and owns nothing of the row's own markup.
  */
 export function FilterValue({
-  filter, onChange, onRemove, shouldFocus = false,
+  filter, schema: publishedSchema, onChange, onRemove, shouldFocus = false,
 }:FilterValueProps):ReactElement {
   const { t } = useI18n();
   const toast = useToast();
@@ -194,10 +205,19 @@ export function FilterValue({
   }, [onChange]);
   const [operator, setOperator] = useDraftValue(instance.operator ?? '', changeOperator);
 
-  const schemaState = useHalDocument(instance.schemaHref, 'schema', identityDocument);
+  // The schema the form published wins. A row mounted without one reads the schema its own relation
+  // names instead of asking the form for it, which keeps the row usable on its own.
+  const schemaState = useHalDocument(
+    publishedSchema === undefined ? instance.schemaHref : null,
+    'schema',
+    identityDocument,
+  );
+  const schemaDocument:unknown = publishedSchema ?? schemaState.document;
   const schema = useMemo(
-    () => (schemaState.document === null ? null : readFilterSchema(schemaState.document, operator)),
-    [schemaState.document, operator],
+    () => (schemaDocument === null || schemaDocument === undefined
+      ? null
+      : readFilterSchema(schemaDocument, operator)),
+    [schemaDocument, operator],
   );
 
   const allowedValues:AllowedValues = schema?.allowedValues ?? { kind: 'none' };
@@ -982,6 +1002,22 @@ function readOperatorOptions(document:unknown):SelectOption[] {
   return allowed
     .map(readSelectOption)
     .filter((option):option is SelectOption => option !== undefined);
+}
+
+/**
+ * Whether the operator a filter is on demands at least one value, as the filter's schema describes it.
+ *
+ * The panel asks this of a filter it is about to hand to the view, because the API refuses a query
+ * carrying a filter that demands a value and holds none; the row asks it to know whether to render a
+ * value editor at all. A filter no schema describes answers `false`: nothing then states that its
+ * operator takes a value, and such a filter was itself read from a query the API had accepted.
+ */
+export function operatorNeedsValues(schema:HalResourceShape|undefined, operator:string):boolean {
+  if (schema === undefined) {
+    return false;
+  }
+
+  return readFilterSchema(schema, operator).valueRequired;
 }
 
 /**

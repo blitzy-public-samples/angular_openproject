@@ -50,7 +50,7 @@ import type { Mock } from 'vitest';
 import { ToastProvider } from '../components/Toast';
 import { PageContextProvider } from '../context/pageContext';
 import type { PageContext } from '../context/pageContext';
-import { ProjectInclude, projectsCollectionUrl } from './ProjectInclude';
+import { ProjectInclude, projectsByIdsUrl, projectsCollectionUrl } from './ProjectInclude';
 import type {
   ProjectIncludeProps, ProjectIncludeSelection, ProjectResource,
 } from './ProjectInclude';
@@ -70,6 +70,7 @@ const ROW_SELECTOR = 'input[data-qa-project-include-id]';
 const ALL_SUBPROJECTS_SELECTOR = 'input[data-qa-project-include-all-subprojects]';
 const MODE_OPTION_SELECTOR = '[data-test-selector="spot-toggle--option"]';
 const LOADING_SELECTOR = '[data-test-selector="op-project-include--loading"]';
+const NO_RESULTS_SELECTOR = '.op-project-list-modal--no-results';
 const ERROR_TOAST_SELECTOR = '.op-toast.-error';
 const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 
@@ -80,6 +81,8 @@ const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 const MODE_ALL_KEY = 'js.include_projects.selected_filter.all';
 const MODE_SELECTED_KEY = 'js.include_projects.selected_filter.selected';
 const APPLY_KEY = 'js.include_projects.apply';
+const CLEAR_KEY = 'js.include_projects.clear_selection';
+const NO_RESULTS_KEY = 'js.include_projects.no_results';
 const TOGGLE_TITLE_KEY = 'js.include_projects.toggle_title';
 const CURRENT_PROJECT_HINT_KEY = 'js.include_projects.tooltip.current_project';
 
@@ -108,6 +111,29 @@ const HOSTILE_ID = '9';
 /** A project name shaped like markup, as a user could name one (AAP 0.11.4). */
 const HOSTILE_NAME = '<img src=x onerror="window.__pwned = true">';
 const PWNED_FLAG = '__pwned';
+
+/**
+ * A parent and its child, as a `typeahead` search answers them: the child alone carries the link to the
+ * project above it, which the answer of that search leaves out.
+ */
+const PARENT_ID = '43';
+const PARENT_HREF = `/api/v3/projects/${PARENT_ID}`;
+const GAMMA_ID = '44';
+const GAMMA_HREF = `/api/v3/projects/${GAMMA_ID}`;
+const PARENT_PROJECT:ProjectResource = {
+  id: PARENT_ID,
+  name: 'Parent',
+  identifier: 'parent',
+  _type: 'Project',
+  _links: { self: { href: PARENT_HREF } },
+};
+const GAMMA_PROJECT:ProjectResource = {
+  id: GAMMA_ID,
+  name: 'Gamma',
+  identifier: 'gamma',
+  _type: 'Project',
+  _links: { self: { href: GAMMA_HREF }, ancestors: [{ href: PARENT_HREF }] },
+};
 
 /** One element of the HAL project collection, shaped as the endpoint answers it. */
 function project(id:string, name:string, identifier:string):ProjectResource {
@@ -386,6 +412,11 @@ function applyButtonOf(container:HTMLElement):HTMLButtonElement {
   return buttonLabelled(queryOrFail<HTMLElement>(container, BODY_SELECTOR), echoKey(APPLY_KEY));
 }
 
+/** Clear selection sits beside Apply, in the same action bar. */
+function clearButtonOf(container:HTMLElement):HTMLButtonElement {
+  return buttonLabelled(queryOrFail<HTMLElement>(container, BODY_SELECTOR), echoKey(CLEAR_KEY));
+}
+
 function typeSearch(container:HTMLElement, term:string):void {
   fireEvent.change(searchInputOf(container), { target: { value: term } });
 }
@@ -567,6 +598,58 @@ describe('ProjectInclude', () => {
         includeSubprojects: false,
       });
     });
+
+    it('returns the selection to the page own project when Clear selection is chosen', () => {
+      const { container, onApply } = renderInclude({
+        projects: PROJECTS,
+        selectedProjectHrefs: CURRENT_AND_BETA,
+      });
+
+      openDropdown(container);
+
+      expect(checkedMarkerOf(rowOf(container, BETA_ID))).toBe('1');
+      expect(clearButtonOf(container).disabled).toBe(false);
+
+      fireEvent.click(clearButtonOf(container));
+
+      // Every other project is dropped; the page's own project stays checked and disabled.
+      expect(checkedMarkerOf(rowOf(container, BETA_ID))).toBe('0');
+      expect(checkedMarkerOf(rowOf(container, CURRENT_PROJECT_ID))).toBe('1');
+      expect(labelOf(rowOf(container, CURRENT_PROJECT_ID)).getAttribute('data-list-disabled')).toBe('true');
+
+      fireEvent.click(applyButtonOf(container));
+
+      expect(onApply).toHaveBeenCalledTimes(1);
+      expect(onApply).toHaveBeenCalledWith({
+        projectHrefs: [CURRENT_PROJECT_HREF],
+        includeSubprojects: true,
+      });
+    });
+
+    it('clears a selection the query named nothing of back to the page own project', () => {
+      // The seeded selection is the page's own project alone, so clearing it changes no row and the
+      // control still reports that project: an empty filter would leave the page's own scope.
+      const { container, onApply } = renderInclude({ projects: PROJECTS });
+
+      openDropdown(container);
+      fireEvent.click(rowOf(container, BETA_ID));
+
+      expect(checkedMarkerOf(rowOf(container, BETA_ID))).toBe('1');
+      expect(badgeOf(container).textContent).toBe('2');
+
+      fireEvent.click(clearButtonOf(container));
+
+      expect(checkedMarkerOf(rowOf(container, BETA_ID))).toBe('0');
+      expect(checkedMarkerOf(rowOf(container, CURRENT_PROJECT_ID))).toBe('1');
+      expect(badgeOf(container).textContent).toBe('1');
+
+      fireEvent.click(applyButtonOf(container));
+
+      expect(onApply).toHaveBeenCalledWith({
+        projectHrefs: [CURRENT_PROJECT_HREF],
+        includeSubprojects: true,
+      });
+    });
   });
 
   describe('the search', () => {
@@ -595,6 +678,81 @@ describe('ProjectInclude', () => {
       expect(rowIdsOf(container)).toEqual(PROJECT_IDS_BY_NAME);
       // A list the view supplies is filtered locally, so no request is needed for any of it.
       expect(collectionStub.mock).not.toHaveBeenCalled();
+    });
+
+    it('shows the no-results state, and no loading indicator, when nothing matches', () => {
+      const { container } = renderInclude({ projects: PROJECTS });
+
+      openDropdown(container);
+      typeSearch(container, 'Nonexistent');
+
+      expect(rowIdsOf(container)).toEqual([]);
+      expect(listOf(container)).toBeNull();
+      // Regression #42908: an empty result must not leave the list waiting on its skeleton.
+      expect(container.querySelector(LOADING_SELECTOR)).toBeNull();
+      expect(queryOrFail<HTMLElement>(container, NO_RESULTS_SELECTOR).textContent).toBe(echoKey(NO_RESULTS_KEY));
+    });
+
+    it('nests a search result under the project above it, which the answer leaves out', async () => {
+      // A `typeahead` search answers with the projects the term matches and nothing else, so the project
+      // a match belongs under is missing and its row would be drawn at the top level. The Angular list
+      // service asks for those projects by id from the same collection, and so does the control: the
+      // Rails page object reads the checked state of rows below a project that no answer carried.
+      installCsrfMeta();
+      const stub = stubProjectCollection(
+        [projectsCollectionUrl('Gamma'), projectsByIdsUrl([PARENT_ID])],
+        (url) => halResponse({
+          _embedded: { elements: url === projectsCollectionUrl('Gamma') ? [GAMMA_PROJECT] : [PARENT_PROJECT] },
+        }),
+      );
+      const { container } = renderInclude();
+
+      openDropdown(container);
+      typeSearch(container, 'Gamma');
+
+      await waitFor(
+        () => { expect(rowIdsOf(container)).toEqual([PARENT_ID, GAMMA_ID]); },
+        { timeout: REQUEST_TIMEOUT_MS },
+      );
+
+      // The project above the match is there to nest it, so it says why it cannot be picked.
+      expect(labelOf(rowOf(container, PARENT_ID)).getAttribute('data-list-disabled')).toBe('true');
+      expect(checkedMarkerOf(rowOf(container, GAMMA_ID))).toBe('0');
+      expect(stub.urls()).toEqual([projectsCollectionUrl('Gamma'), projectsByIdsUrl([PARENT_ID])]);
+    });
+
+    it('keeps the rows of the answered term until a cleared search is answered', async () => {
+      // The rows on screen are the rows of the last answer, not of what the field holds: the Angular
+      // control renders from its debounced search stream, so clearing the field leaves the previous
+      // answer's rows standing — which is what the Rails page object reads between a search and its
+      // answer — and the next answer replaces them.
+      installCsrfMeta();
+      const stub = stubProjectCollection(
+        [projectsCollectionUrl('Beta'), projectsCollectionUrl('')],
+        (url) => halResponse({
+          _embedded: { elements: url === projectsCollectionUrl('Beta') ? [BETA_PROJECT] : PROJECTS },
+        }),
+      );
+      const { container } = renderInclude();
+
+      openDropdown(container);
+      typeSearch(container, 'Beta');
+
+      await waitFor(
+        () => { expect(rowIdsOf(container)).toEqual([BETA_ID]); },
+        { timeout: REQUEST_TIMEOUT_MS },
+      );
+
+      typeSearch(container, '');
+
+      expect(searchInputOf(container).value).toBe('');
+      expect(rowIdsOf(container)).toEqual([BETA_ID]);
+      expect(stub.urls()).toEqual([projectsCollectionUrl('Beta')]);
+
+      await waitFor(
+        () => { expect(rowIdsOf(container)).toEqual(PROJECT_IDS_BY_NAME); },
+        { timeout: REQUEST_TIMEOUT_MS },
+      );
     });
   });
 
@@ -655,6 +813,47 @@ describe('ProjectInclude', () => {
       expect(listOf(container)).toBeNull();
     });
 
+    it('reports the page own project with the project the user added even when the query names none', () => {
+      // The calendar page's shape: its URL names no query, so the query document carries no project
+      // filter and `selectedProjectHrefs` is empty. The page's own project still belongs to the
+      // selection the view writes, as `projectsInFilter$` keeps it in the Angular control's.
+      const { container, onApply } = renderInclude({ projects: PROJECTS });
+
+      expect(badgeOf(container).textContent).toBe('1');
+
+      openDropdown(container);
+      fireEvent.click(rowOf(container, BETA_ID));
+
+      expect(badgeOf(container).textContent).toBe('2');
+
+      fireEvent.click(applyButtonOf(container));
+
+      expect(onApply).toHaveBeenCalledTimes(1);
+      expect(onApply).toHaveBeenCalledWith({
+        projectHrefs: [BETA_HREF, CURRENT_PROJECT_HREF],
+        includeSubprojects: true,
+      });
+    });
+
+    it('keeps the page own project in the applied selection after a search that hides its row', () => {
+      const { container, onApply } = renderInclude({ projects: PROJECTS });
+
+      openDropdown(container);
+      typeSearch(container, 'Beta');
+
+      // The row survives the term only as the match itself: the page's project is not on screen.
+      expect(rowIdsOf(container)).toEqual([BETA_ID]);
+      expect(badgeOf(container).textContent).toBe('1');
+
+      fireEvent.click(rowOf(container, BETA_ID));
+      fireEvent.click(applyButtonOf(container));
+
+      expect(onApply).toHaveBeenCalledWith({
+        projectHrefs: [BETA_HREF, CURRENT_PROJECT_HREF],
+        includeSubprojects: true,
+      });
+    });
+
     it('reports the same selection again without duplicating a project when the view hands it back', () => {
       const { container, onApply, rerender } = renderInclude({ projects: PROJECTS });
 
@@ -664,7 +863,7 @@ describe('ProjectInclude', () => {
 
       const applied = onApply.mock.calls[0][0];
 
-      expect(applied.projectHrefs).toEqual([BETA_HREF]);
+      expect(applied.projectHrefs).toEqual([BETA_HREF, CURRENT_PROJECT_HREF]);
 
       // The view writes what it was told into the query and hands it back as the selection.
       rerender({ selectedProjectHrefs: applied.projectHrefs });
@@ -674,10 +873,10 @@ describe('ProjectInclude', () => {
 
       expect(onApply).toHaveBeenCalledTimes(2);
       expect(onApply.mock.calls[1][0]).toEqual({
-        projectHrefs: [BETA_HREF],
+        projectHrefs: [BETA_HREF, CURRENT_PROJECT_HREF],
         includeSubprojects: true,
       });
-      expect(onApply.mock.calls[1][0].projectHrefs).toHaveLength(1);
+      expect(onApply.mock.calls[1][0].projectHrefs).toHaveLength(2);
     });
   });
 
@@ -700,6 +899,31 @@ describe('ProjectInclude', () => {
       expect(applyButtonOf(container).disabled).toBe(false);
       // The list came from the view, so nothing was requested.
       expect(collectionStub.mock).not.toHaveBeenCalled();
+    });
+
+    it('renders its own list while the page keeps reporting that the view is loading', async () => {
+      installCsrfMeta();
+      const stub = stubProjectCollection(
+        [projectsCollectionUrl('')],
+        () => halResponse({ _embedded: { elements: PROJECTS } }),
+      );
+      // The calendar page's shape: its URL names no query, so no query document ever arrives and
+      // the chrome reports the view as loading for as long as it is open. That is not this
+      // control's loading, and it must not hold the list, its rows or its actions back.
+      const { container } = renderInclude({ loading: true });
+
+      openDropdown(container);
+
+      await waitFor(
+        () => { expect(rowIdsOf(container)).toEqual(PROJECT_IDS_BY_NAME); },
+        { timeout: REQUEST_TIMEOUT_MS },
+      );
+
+      expect(container.querySelector(LOADING_SELECTOR)).toBeNull();
+      expect(listOf(container)).not.toBeNull();
+      expect(clearButtonOf(container).disabled).toBe(false);
+      expect(applyButtonOf(container).disabled).toBe(false);
+      expect(stub.urls()).toEqual([projectsCollectionUrl('')]);
     });
 
     it('loads the project collection itself when neither a list nor a loader is supplied', async () => {

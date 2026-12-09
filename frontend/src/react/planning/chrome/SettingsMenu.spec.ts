@@ -71,6 +71,8 @@ const SHARING_TITLE_KEY = 'js.ical_sharing_modal.title';
 /** The query's own form action and the write the form offers, as the API publishes them (AAP 0.14.2). */
 const QUERY_FORM_URL = '/api/v3/queries/7/form';
 const QUERY_WRITE_URL = '/api/v3/queries/7';
+/** The sharing action the query publishes once the server will mint a token for it (AAP 0.14.2, row 14). */
+const ICAL_URL = '/api/v3/queries/7/ical_url';
 
 /** The name field the save dialog asks for, which the page object fills in by that name. */
 const SAVE_NAME_FIELD = 'save-query-name';
@@ -94,6 +96,20 @@ const SAVED_QUERY = {
 
 /** The query a view shows before it has been saved: no identifier, so Save can only ask for a name. */
 const UNSAVED_QUERY = { name: '' } as HalResourceShape;
+
+/**
+ * The same saved query once the server will mint a sharing token for it: the relation is what makes the sharing
+ * entry pressable, and a query that publishes none — an unsaved one, one the caller may not share — cannot be.
+ */
+const SHAREABLE_QUERY = {
+  id: '7',
+  name: 'My calendar',
+  public: false,
+  _links: {
+    update: { href: QUERY_FORM_URL, method: 'post' },
+    icalUrl: { href: ICAL_URL, method: 'post' },
+  },
+} as HalResourceShape;
 
 /** The form the API projects for a save, carrying the write its `commit` action offers. */
 const QUERY_FORM:HalResourceShape = {
@@ -495,6 +511,52 @@ describe('SettingsMenu', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(menu()).not.toBeNull();
+  });
+
+  // The calendar's unsaved page holds no query document at all, so its caller passes no decision on sharing; the
+  // recorded sharing spec opens the menu there and expects the entry to be closed (calendar_sharing_spec.rb:139).
+  it.each<{ situation:string; query?:HalResourceShape }>([
+    { situation: 'the query publishes no sharing action', query: SAVED_QUERY },
+    { situation: 'the page holds no query at all' },
+  ])(
+    'renders the sharing entry inactive when $situation and the caller decided nothing, and pressing it opens no dialog',
+    ({ query }) => {
+      mountMenu({ query, showCalendarSharing: true });
+      openMenu();
+
+      const shareEntry = entry(translationOf(SHARE_KEY));
+
+      expect(shareEntry.classList.contains('menu-item')).toBe(true);
+      expect(shareEntry.classList.contains('inactive')).toBe(true);
+      expect(shareEntry.getAttribute('aria-disabled')).toBe('true');
+      // Not the native attribute: the recorded spec clicks the entry, which a disabled button would refuse.
+      expect(shareEntry.hasAttribute('disabled')).toBe(false);
+
+      fireEvent.click(shareEntry);
+
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(menu()).not.toBeNull();
+    },
+  );
+
+  it('offers the sharing entry the query publishes as an active entry when the caller decides nothing', () => {
+    mountMenu({ query: SHAREABLE_QUERY, showCalendarSharing: true });
+    openMenu();
+
+    const shareEntry = entry(translationOf(SHARE_KEY));
+
+    expect(shareEntry.classList.contains('menu-item')).toBe(true);
+    expect(shareEntry.classList.contains('inactive')).toBe(false);
+    expect(shareEntry.getAttribute('aria-disabled')).toBe('false');
+
+    fireEvent.click(shareEntry);
+
+    // The relation the server published is what lets the dialog open, and opening it writes nothing.
+    expect(requireElement(document.body, '[role="dialog"]')).not.toBeNull();
+    expect(screen.getByText(translationOf(SHARING_TITLE_KEY))).toBeDefined();
+    expect(menu()).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('closes the menu on a press outside it and keeps it open for a press inside it', () => {

@@ -75,7 +75,11 @@ const COPY_LABEL_KEY = 'js.ical_sharing_modal.copy_url_label';
 const CANCEL_KEY = 'js.button_cancel';
 const SUCCESS_KEY = 'js.ical_sharing_modal.success_message';
 const CLIPBOARD_ERROR_KEY = 'js.clipboard.browser_error';
+const GENERATION_ERROR_KEY = 'js.ical_sharing_modal.ical_generation_error_text';
 const SETUP_ERROR_KEY = 'js.ical_sharing_modal.inital_setup_error_message';
+
+/** The label of the spec's own re-open control, which only exists to open the dialog a second time. */
+const REOPEN_LABEL = 'open the sharing dialog again';
 
 // The messages the API writes when it refuses the name. These are the stub's fixtures rather than
 // translations, which is why they are asserted as the strings the stub returned.
@@ -118,6 +122,17 @@ function jsonResponse(status:number, body:unknown):Response {
   });
 }
 
+/**
+ * The document the `icalUrl` action answers with once it has minted a token: the address in the relation the
+ * representer publishes it under (`lib/api/v3/queries/ical_url/query_ical_url_representer.rb`).
+ */
+function mintedBody(href = SHARING_ADDRESS):unknown {
+  return {
+    _type: 'QueryICalUrl',
+    _links: { icalUrl: { href, method: 'get', type: 'text/calendar' } },
+  };
+}
+
 let fetchMock:Mock;
 
 /**
@@ -151,29 +166,37 @@ function deferred<T>():Deferred<T> {
 }
 
 interface ClipboardStub {
-  /** The texts handed to the browser's copy command, in the order they were copied. */
+  /** The texts handed to the browser's clipboard, in the order they were copied. */
   copied:string[];
 }
 
 /**
- * Takes the seam `copy-text-to-clipboard` actually uses.
- *
- * The module appends a textarea holding the text, selects it and calls `document.execCommand('copy')`,
- * returning what that call answered. The browser-mode runner this repository uses does not apply
- * `vi.mock()` (see `live-region-stream-action.spec.ts`), so the default export cannot be replaced;
- * spying the real command drives both of the dialog's branches, and reading the textarea the module
- * appended captures exactly the text the clipboard would receive.
+ * How a browser refuses a copy: with a rejected write, which is the answer a denied permission produces, or by
+ * throwing before it returns a promise at all.
  */
-function stubClipboard(result:boolean):ClipboardStub {
+type ClipboardRefusal = 'rejects' | 'throws';
+
+/**
+ * Takes the seam the dialog's copy goes through.
+ *
+ * `navigator.clipboard.writeText` is the call the dialog makes — the same one the replaced implementation and
+ * the rest of this tree make — so the spec records the text it is handed and answers it the way the browser
+ * would: a resolved write is a copy it accepted, and `refusal` names how it refuses one. `refusal` omitted
+ * means accepted.
+ */
+function stubClipboard(refusal?:ClipboardRefusal):ClipboardStub {
   const copied:string[] = [];
 
-  vi.spyOn(Document.prototype, 'execCommand').mockImplementation((command:string) => {
-    if (command === 'copy') {
-      const textarea = document.querySelector('textarea');
-      copied.push(textarea === null ? '' : textarea.value);
+  vi.spyOn(navigator.clipboard, 'writeText').mockImplementation((text:string) => {
+    copied.push(text);
+
+    if (refusal === 'throws') {
+      throw new Error('the browser refused the copy before answering');
     }
 
-    return result;
+    return refusal === 'rejects'
+      ? Promise.reject(new Error('the browser refused the copy'))
+      : Promise.resolve();
   });
 
   return { copied };
@@ -241,6 +264,25 @@ function mountModal({ open = true, query = SAVED_QUERY }:MountOptions = {}):Moun
   ));
 
   return { container, onClose };
+}
+
+/**
+ * A dialog its owner can open again after it closed, which is what the settings menu does between the two
+ * submissions the recorded uniqueness example makes: share the calendar, then share it under the same name.
+ */
+function ReopeningHost({ query }:{ query:HalResourceShape }):ReactElement {
+  const [open, setOpen] = useState(true);
+
+  return createElement(
+    'div',
+    null,
+    createElement('button', { type: 'button', onClick: () => setOpen(true) }, REOPEN_LABEL),
+    createElement(IcalSharingModal, {
+      open,
+      query,
+      onClose: () => setOpen(false),
+    }),
+  );
 }
 
 /** The dialog as the browser exposes it to a reader: the form the component renders. */
@@ -330,12 +372,12 @@ describe('IcalSharingModal', () => {
     csrfMeta.content = CSRF_TOKEN;
     document.head.append(csrfMeta);
 
-    stubFetch(() => Promise.resolve(jsonResponse(200, { icalUrl: { href: SHARING_ADDRESS } })));
-    stubClipboard(true);
+    stubFetch(() => Promise.resolve(jsonResponse(201, mintedBody())));
+    stubClipboard();
   });
 
   afterEach(() => {
-    // The rendered tree, the page-globals, the command and cookie spies and the meta tag all belong
+    // The rendered tree, the page-globals, the clipboard and cookie spies and the meta tag all belong
     // to a single case and leave with it.
     cleanup();
     csrfMeta.remove();
@@ -424,39 +466,46 @@ describe('IcalSharingModal', () => {
   });
 
   it('copies the address the API minted, reports the name and closes the dialog', async () => {
-    const clipboard = stubClipboard(true);
-    const { container, onClose } = mountModal();
-
-    enterTokenName(TOKEN_NAME);
-    submitDialog();
-
-    await waitFor(() => { expect(onClose).toHaveBeenCalledTimes(1); });
-
-    // The href the API published is what reaches the clipboard, unchanged.
-    expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
-    expect(requestedKeys()).toContain(SUCCESS_KEY);
-    expect(tMock).toHaveBeenCalledWith(SUCCESS_KEY, { name: TOKEN_NAME });
-    expect(screen.queryByRole('dialog')).toBeNull();
-
-    const toast = requireElement<HTMLElement>(container, '.op-toast.-success');
-
-    expect(toast).toHaveTextContent(translationOf(SUCCESS_KEY));
-  });
-
-  it('reports a refused clipboard write with the address itself and still closes', async () => {
-    const clipboard = stubClipboard(false);
+    const clipboard = stubClipboard();
     const { onClose } = mountModal();
 
     enterTokenName(TOKEN_NAME);
     submitDialog();
 
-    await waitFor(() => { expect(onClose).toHaveBeenCalledTimes(1); });
+    // The clipboard's answer arrives after the close, so the report is what proves the copy was applied.
+    const toast = await screen.findByText(translationOf(SUCCESS_KEY));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // The href the API published is what reaches the clipboard, unchanged.
+    expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
+    expect(tMock).toHaveBeenCalledWith(SUCCESS_KEY, { name: TOKEN_NAME });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(toast.closest('.op-toast')?.classList.contains('-success')).toBe(true);
+  });
+
+  // The browser refuses a copy in one of these two ways, and neither may leave the dialog standing on a
+  // subscription the API has already created: the address still reaches the user through the fallback
+  // message the replaced implementation showed when a copy is not possible.
+  it.each<{ situation:string; refusal:ClipboardRefusal }>([
+    { situation: 'rejects the write', refusal: 'rejects' },
+    { situation: 'throws instead of answering', refusal: 'throws' },
+  ])('reports a clipboard that $situation with the address itself and still closes', async ({ refusal }) => {
+    const clipboard = stubClipboard(refusal);
+    const { onClose } = mountModal();
+
+    enterTokenName(TOKEN_NAME);
+    submitDialog();
+
+    const toast = await screen.findByText(translationOf(CLIPBOARD_ERROR_KEY));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
 
     // The address is the fallback the replaced dialog showed, so the subscription can still be
     // completed by hand when the browser refuses the clipboard.
     expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
     expect(tMock).toHaveBeenCalledWith(CLIPBOARD_ERROR_KEY, { content: SHARING_ADDRESS });
     expect(tMock).not.toHaveBeenCalledWith(SUCCESS_KEY, expect.anything());
+    expect(toast.closest('.op-toast')?.classList.contains('-error')).toBe(true);
   });
 
   it.each<Refusal>(REFUSALS)(
@@ -520,7 +569,7 @@ describe('IcalSharingModal', () => {
   });
 
   it('keeps the address and the token name out of storage and cookies', async () => {
-    const clipboard = stubClipboard(true);
+    const clipboard = stubClipboard();
     // Spies on the prototype write paths cover every web storage instance without either being named
     // in this tree, and both cookie accessors cover the cookie jar the same way.
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
@@ -560,6 +609,61 @@ describe('IcalSharingModal', () => {
     expect(stored).not.toContain(TOKEN_NAME);
     expect(document.cookie).not.toContain(SHARING_ADDRESS);
     expect(document.cookie).not.toContain(TOKEN_NAME);
+  });
+
+  it('reports an answer carrying no icalUrl relation instead of closing on an address it never read', async () => {
+    // The address outside `_links` is not the document the action answers with, so it is not a success: the
+    // dialog stays open with its failure rather than closing on an address it could not read.
+    stubFetch(() => Promise.resolve(jsonResponse(201, { icalUrl: { href: SHARING_ADDRESS } })));
+    const clipboard = stubClipboard();
+    const { container, onClose } = mountModal();
+
+    enterTokenName(TOKEN_NAME);
+    submitDialog();
+
+    await waitFor(() => {
+      expect(container.querySelector('.spot-form-field--error')).not.toBeNull();
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).not.toBeNull();
+    expect(clipboard.copied).toEqual([]);
+    expect(requireElement<HTMLElement>(container, '.spot-form-field--error').textContent)
+      .toBe(translationOf(GENERATION_ERROR_KEY));
+  });
+
+  it('keeps a second submission of the same name open with the API refusal, after the first closed the dialog', async () => {
+    let answer:(url:string) => Promise<Response> = () => Promise.resolve(jsonResponse(201, mintedBody()));
+    stubFetch((url) => answer(url));
+    const clipboard = stubClipboard();
+
+    const { container } = render(createElement(
+      ToastProvider,
+      null,
+      createElement(ReopeningHost, { query: SAVED_QUERY }),
+    ));
+
+    enterTokenName(TOKEN_NAME);
+    submitDialog();
+
+    await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull(); });
+    expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
+
+    // The same name for the same user and the same query is a refusal, and the reopened dialog has to report it.
+    answer = () => Promise.resolve(jsonResponse(422, { message: NAME_IN_USE }));
+    fireEvent.click(screen.getByRole('button', { name: REOPEN_LABEL }));
+
+    enterTokenName(TOKEN_NAME);
+    submitDialog();
+
+    await waitFor(() => {
+      expect(container.querySelector('.spot-form-field--error')).not.toBeNull();
+    });
+
+    expect(screen.queryByRole('dialog')).not.toBeNull();
+    expect(requireElement<HTMLElement>(container, '.spot-form-field--error').textContent).toBe(NAME_IN_USE);
+    // The refused attempt copied nothing: only the address the API minted ever reached the clipboard.
+    expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
   });
 
   it('reports a dialog opened without a query instead of issuing a request', () => {

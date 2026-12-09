@@ -51,16 +51,20 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import {
-  API_V3_BASE, meetingsPath, nonWorkingDaysPath, queryFormPath, queryPath, weekDaysPath, workPackagesPath,
+  API_V3_BASE, defaultQueryPath, meetingsPath, nonWorkingDaysPath, queryFormPath, queryPath, weekDaysPath,
+  workPackagesPath,
 } from '../api/endpoints';
 import type { HalResourceShape } from '../api/hal';
 import { PageContextProvider } from '../context/pageContext';
 import type { PageContext } from '../context/pageContext';
 import { parseQueryProps, serializeQueryProps } from '../query/useQueryProps';
 import type { QueryProps } from '../query/useQueryProps';
+import type { NavigationPort } from '../query/useUrlState';
 import { QueryProvider, createQueryClient } from '../state/QueryProvider';
 import type { QueryClient } from '../state/QueryProvider';
-import { applyQueryProps, CalendarView } from './CalendarView';
+import {
+  adoptSavedQuery, applyQueryProps, CalendarView, reloadSideMenu, unsavedQueryUrl,
+} from './CalendarView';
 import type { CalendarAreaProps, CalendarViewProps } from './CalendarView';
 
 const LOCALE = 'en';
@@ -79,8 +83,14 @@ const QUERY_NAME = 'My calendar';
 const CALENDAR_PATH = `${CALENDAR_LIST_PATH}/${QUERY_ID}`;
 /** The calendar path that names no query, which is the one state the element's attribute fills. */
 const CALENDAR_PATH_WITHOUT_QUERY = CALENDAR_LIST_PATH;
+/** The page of the module's unsaved calendar, which is where a creation starts and a delete ends. */
+const UNSAVED_CALENDAR_PATH = `${CALENDAR_LIST_PATH}/new`;
 /** The path a split view opens under, where a URL write would add a spurious history entry. */
 const DETAILS_PATH = `${CALENDAR_PATH}/details/42`;
+
+/** The id of the Turbo frame Rails renders the calendar list into, and the address it is served at. */
+const SIDE_MENU_FRAME_ID = 'calendar_sidemenu';
+const SIDE_MENU_SRC = `${CALENDAR_LIST_PATH}/menu?id=${QUERY_ID}`;
 
 /** The date and view the calendar area writes, which a settings edit has to leave in place. */
 const CALENDAR_DATE = '2024-06-10';
@@ -93,6 +103,9 @@ const CALENDAR_VIEW = 'dayGridMonth';
  * and an address the page invented would fail the stub instead of passing quietly (AAP 0.10.2).
  */
 const QUERY_REQUEST_PREFIX = queryPath(QUERY_ID);
+const QUERIES_REQUEST_PREFIX = `${API_V3_BASE}/queries`;
+const DEFAULT_QUERY_REQUEST_PREFIX = defaultQueryPath(undefined, PROJECT_IDENTIFIER);
+const VIEWS_REQUEST_PREFIX = `${API_V3_BASE}/views`;
 const PROJECTS_REQUEST_PREFIX = `${API_V3_BASE}/projects`;
 const QUERY_FORM_PATH = queryFormPath();
 const QUERY_ICAL_HREF = `${queryPath(QUERY_ID)}/ical_url`;
@@ -137,8 +150,12 @@ const API_FAILURE_MESSAGE = 'The query could not be loaded.';
 
 /** The entries of the settings menu the calendar page reaches, and the notice a save reports. */
 const SAVE_ENTRY_KEY = 'js.toolbar.settings.save';
+const DELETE_ENTRY_KEY = 'js.toolbar.settings.delete';
 const SHARE_CALENDAR_KEY = 'js.toolbar.settings.share_calendar';
 const SAVED_NOTICE_KEY = 'js.notice_successful_update';
+
+/** The name field of the "Save as" dialog, which the settings-menu page object fills in by that name. */
+const SAVE_MODAL_NAME_ID = 'save-query-name';
 
 /** The filter panel's toggle, its one row per applied filter, and the row that adds another. */
 const FILTER_TOGGLE_ID = 'work-packages-filter-toggle-button';
@@ -170,6 +187,15 @@ const QUERY_FORM_DOCUMENT = {
   _links: { commit: { href: queryPath(QUERY_ID), method: 'patch' } },
 };
 
+/**
+ * The answer the form route gives a query the cases are not about: a schema that publishes no filter,
+ * which is the panel with nothing left to offer. The filter panel reads the same route for the filters
+ * it may add, so every case that renders the chrome reaches it.
+ */
+const EMPTY_FILTER_FORM = {
+  _embedded: { schema: { _embedded: { filtersSchemas: { _embedded: { elements: [] } } } } },
+};
+
 /** A stored query as the API answers it, carrying the three actions the settings menu offers. */
 const QUERY_DOCUMENT = {
   id: QUERY_ID,
@@ -185,21 +211,38 @@ const QUERY_DOCUMENT = {
 const QUERY_WITHOUT_ACTIONS = { id: QUERY_ID, name: QUERY_NAME } as HalResourceShape;
 
 /**
+ * The document the API answers an unsaved calendar with: no identifier, no name, and the form that can
+ * create one. It is the state `Pages::Calendar#expect_title` defaults to — "Unnamed calendar" — before any
+ * save has named the view.
+ */
+const UNSAVED_QUERY_DOCUMENT = {
+  filters: [],
+  _links: { update: { href: QUERY_FORM_PATH, method: 'post' } },
+} as HalResourceShape;
+
+/** The form the API answers a creation with: the action the created query is posted to. */
+const CREATE_FORM_DOCUMENT = {
+  _embedded: { payload: { name: QUERY_NAME } },
+  _links: { create_new: { href: QUERIES_REQUEST_PREFIX, method: 'post' } },
+};
+
+/**
  * A stored query carrying the two filters the page applies, so the filter panel renders one row per
  * filter: the project row is the one the page tells the chrome to hide.
+ *
+ * The filters are the top-level array the API renders (`QueryRepresenter#filters`), not an embedded
+ * collection.
  */
 const QUERY_WITH_FILTER_ROWS = {
   id: QUERY_ID,
   name: QUERY_NAME,
-  _embedded: {
-    filters: [
-      {
-        values: [{ href: `${API_V3_BASE}/projects/${PROJECT_ID}` }],
-        _links: { filter: { href: `${API_V3_BASE}/queries/filters/project` } },
-      },
-      { values: [], _links: { filter: { href: `${API_V3_BASE}/queries/filters/status` } } },
-    ],
-  },
+  filters: [
+    {
+      values: [{ href: `${API_V3_BASE}/projects/${PROJECT_ID}` }],
+      _links: { filter: { href: `${API_V3_BASE}/queries/filters/project` } },
+    },
+    { values: [], _links: { filter: { href: `${API_V3_BASE}/queries/filters/status` } } },
+  ],
 } as HalResourceShape;
 
 /** The page context of a calendar inside a project, injected rather than written into the document. */
@@ -309,14 +352,15 @@ function StubCalendarArea(props:CalendarAreaProps) {
 }
 
 /**
- * Answers the query load and the projects collection the project include reads — and, when a case supplies
- * them, the two requests a save makes — and rejects any other address instead of letting it pass quietly:
- * the page's endpoint set is closed (AAP 0.10.2).
+ * Answers the query load, the form the filter panel reads its schemas from and the projects collection the
+ * project include reads — and, when a case supplies them, the two requests a save makes — and rejects any
+ * other address instead of letting it pass quietly: the page's endpoint set is closed (AAP 0.10.2).
  */
 function stubApi(options?:{
   queryDocument?:unknown;
   queryStatus?:number;
   queryResponder?:() => Promise<Response>;
+  defaultQueryDocument?:unknown;
   projects?:unknown;
   saveForm?:unknown;
   saveWrite?:unknown;
@@ -325,6 +369,7 @@ function stubApi(options?:{
   queryLoads = 0;
 
   const document = options?.queryDocument ?? QUERY_DOCUMENT;
+  const defaultDocument = options?.defaultQueryDocument ?? UNSAVED_QUERY_DOCUMENT;
   const status = options?.queryStatus ?? 200;
   const projects = options?.projects ?? collection([]);
 
@@ -340,13 +385,33 @@ function stubApi(options?:{
       return options?.queryResponder?.() ?? Promise.resolve(jsonResponse(status, document));
     }
 
+    // The default query a page with no query id shows, which is the state a creation starts from. It is
+    // asked for here rather than by the projects route below, because both are project-scoped addresses.
+    if (method === 'GET' && url.startsWith(DEFAULT_QUERY_REQUEST_PREFIX)) {
+      queryLoads += 1;
+
+      return Promise.resolve(jsonResponse(status, defaultDocument));
+    }
+
     // The one save the settings menu performs on a stored query: the form it projects onto the query,
-    // addressed at the builder that owns it, then the write the form's own commit link names.
-    if (method === 'POST' && url.startsWith(QUERY_FORM_PATH) && options?.saveForm !== undefined) {
-      return Promise.resolve(jsonResponse(200, options.saveForm));
+    // addressed at the builder that owns it, then the write the form's own commit link names. The
+    // filter panel reads the same form for the filters it may add, so a case that supplies no save is
+    // answered with a schema publishing none of them.
+    if (method === 'POST' && url.startsWith(QUERY_FORM_PATH)) {
+      return Promise.resolve(jsonResponse(200, options?.saveForm ?? EMPTY_FILTER_FORM));
+    }
+
+    // The view that files a created query under the calendar module's list.
+    if (method === 'POST' && url.startsWith(VIEWS_REQUEST_PREFIX)) {
+      return Promise.resolve(jsonResponse(200, { id: 1, type: 'work_packages_calendar' }));
     }
 
     if (method !== 'GET' && url.startsWith(QUERY_REQUEST_PREFIX) && options?.saveWrite !== undefined) {
+      return Promise.resolve(jsonResponse(200, options.saveWrite));
+    }
+
+    // The write a creation travels to, which the form names and no builder of the page owns.
+    if (method === 'POST' && url.startsWith(QUERIES_REQUEST_PREFIX) && options?.saveWrite !== undefined) {
       return Promise.resolve(jsonResponse(200, options.saveWrite));
     }
 
@@ -389,6 +454,10 @@ function stubCalendarApi():void {
         return Promise.resolve(jsonResponse(200, collection([])));
       case QUERY_REQUEST_PREFIX:
         return Promise.resolve(jsonResponse(200, QUERY_DOCUMENT));
+      // The form the filter panel reads the filters it may add from. The chrome mounts on every case, so
+      // this one is reached even where the panel is not opened.
+      case QUERY_FORM_PATH:
+        return Promise.resolve(jsonResponse(200, EMPTY_FILTER_FORM));
       default:
         unexpectedRequests.push(url);
 
@@ -411,6 +480,36 @@ function requireElement<T extends Element>(element:T|null, description:string):T
   }
 
   return element;
+}
+
+/**
+ * The Turbo frame Rails renders the calendar list into.
+ *
+ * A plain element carrying the frame's id and `src`: these cases read the attribute the reload writes, and a
+ * real `<turbo-frame>` would start a request of its own for the address it is given.
+ */
+function addSideMenuFrame(src:string):HTMLElement {
+  const frame = document.createElement('div');
+
+  frame.id = SIDE_MENU_FRAME_ID;
+  frame.setAttribute('src', src);
+  document.body.append(frame);
+
+  return frame;
+}
+
+/**
+ * The title the page shows: the value of the field a rename is made in, or the fixed label the page renders
+ * for a query the API publishes no update action for. Both hooks are the ones the page objects select on.
+ */
+function titleOf(container:HTMLElement):string|undefined {
+  const fixed = container.querySelector<HTMLElement>(FIXED_TITLE_SELECTOR);
+
+  if (fixed !== null) {
+    return fixed.textContent ?? undefined;
+  }
+
+  return container.querySelector<HTMLInputElement>(INPUT_TITLE_SELECTOR)?.value;
 }
 
 /** Waits until a condition holds, without asserting, so a failure names what never arrived. */
@@ -497,6 +596,7 @@ describe('CalendarView', () => {
 
     queryClient.clear();
     csrfMeta.remove();
+    document.getElementById(SIDE_MENU_FRAME_ID)?.remove();
     window.appBasePath = appBasePathBefore;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -551,24 +651,38 @@ describe('CalendarView', () => {
       stubApi({ queryResponder: () => query.promise });
 
       const container = renderCalendar({ calendar: StubCalendarArea });
-      const title = requireElement(container.querySelector<HTMLElement>(FIXED_TITLE_SELECTOR), 'page title');
+      const title = requireElement(container.querySelector<HTMLInputElement>(INPUT_TITLE_SELECTOR), 'page title');
 
       // The key the page reads its title from, so a rename of the constant cannot pass silently.
       expect(tMock).toHaveBeenCalledWith(TITLE_KEY, expect.anything());
-      // `Pages::Calendar#expect_title` defaults to this string: the view carries its own name, and the
-      // stored query's name is not the title until that document has actually arrived.
-      expect(title.textContent).toBe(`i18n:${TITLE_KEY}`);
-      expect(title.textContent).not.toContain(QUERY_NAME);
-      // `Pages::Calendar#expect_title` asserts the fixed branch, so the editable field must not render.
-      expect(container.querySelector(INPUT_TITLE_SELECTOR)).toBeNull();
+      // The view carries its own name until the stored query arrives: `Pages::Calendar#expect_title` defaults
+      // to exactly this string, and the query's name is not the title before its document has arrived.
+      expect(title.value).toBe(`i18n:${TITLE_KEY}`);
+      expect(title.value).not.toContain(QUERY_NAME);
+      // Renaming the view is what the query's own `update` relation allows, so the title is the field a
+      // rename is made in and not the fixed label the same page object reads for a caller it withholds it from.
+      expect(container.querySelector(FIXED_TITLE_SELECTOR)).toBeNull();
 
       query.release(jsonResponse(200, QUERY_DOCUMENT));
 
       // The transition the replaced `queryTitle()` makes once the document is there: a persisted query
       // titles the page with its own name, and only an unsaved one keeps `staticQueryName`.
-      await waitUntil(() => title.textContent === QUERY_NAME, 'the stored query to title the page');
-      // It never becomes a field the user may rename: the calendar opens its title fixed.
+      await waitUntil(() => titleOf(container) === QUERY_NAME, 'the stored query to title the page');
+      expect(container.querySelector(FIXED_TITLE_SELECTOR)).toBeNull();
+    });
+
+    it('renders the fixed title for a query the API withholds the update action from', async () => {
+      // `Components::WorkPackages::QueryTitle` drives `.editable-toolbar-title--input`, `--save` and the
+      // `-changed` modifier, and `Pages::Calendar#expect_title` reads `.editable-toolbar-title--fixed`: the
+      // two branches are the editability decision, so both have to be pinned against the same document.
+      stubApi({ queryDocument: QUERY_WITHOUT_ACTIONS });
+
+      const container = renderCalendar({ calendar: StubCalendarArea });
+
+      await waitUntil(() => titleOf(container) === QUERY_NAME, 'the stored query to title the page');
+
       expect(container.querySelector(INPUT_TITLE_SELECTOR)).toBeNull();
+      expect(container.querySelector(FIXED_TITLE_SELECTOR)?.textContent).toBe(QUERY_NAME);
     });
 
     it('renders the toolbar controls the calendar page object selects on', () => {
@@ -712,6 +826,32 @@ describe('CalendarView', () => {
 
       expect(container.querySelector(STUB_AREA_SELECTOR)).toBeNull();
     });
+
+    it('nests the calendar frame in the layout the calendar page stylesheet sizes', async () => {
+      goTo(calendarUrlWithProps());
+      stubCalendarApi();
+
+      const container = renderCalendar();
+
+      await waitUntil(
+        () => container.querySelector(CALENDAR_FRAME_SELECTOR) !== null,
+        'the calendar frame',
+      );
+
+      // `content/modules/_calendar.sass` gives the calendar its height through this chain alone: the
+      // partition container and the content column size the frame, and `.op-wp-calendar` fills them. A
+      // frame that left the chain would keep its node and lose its box -- the state the calendar's
+      // feature specs saw as an invisible grid and an invisible event -- which no assertion on the
+      // class name by itself can tell apart.
+      const frame = requireElement(
+        container.querySelector(CALENDAR_FRAME_SELECTOR),
+        'calendar frame',
+      );
+      const partition = frame.closest(SPLIT_PARTITION_SELECTOR);
+
+      expect(partition).not.toBeNull();
+      expect(partition?.querySelector(CONTENT_COLUMN_SELECTOR)?.contains(frame)).toBe(true);
+    });
   });
 
   describe('a filter edit', () => {
@@ -764,6 +904,167 @@ describe('CalendarView', () => {
       // The events the edit excluded have to leave the calendar, which the URL write alone does not do.
       expect(queryLoadCount()).toBeGreaterThan(loadsBefore);
       expect(areaProps?.queryProps?.f).toEqual([STATUS_FILTER]);
+    });
+  });
+
+  describe('a save', () => {
+    it('takes the page to the query it wrote, files it under the module and re-reads the calendar list', async () => {
+      goTo(UNSAVED_CALENDAR_PATH);
+      stubApi({
+        defaultQueryDocument: UNSAVED_QUERY_DOCUMENT,
+        saveForm: CREATE_FORM_DOCUMENT,
+        saveWrite: QUERY_DOCUMENT,
+      });
+      addSideMenuFrame(`${CALENDAR_LIST_PATH}/menu?id=new`);
+
+      const container = renderCalendar({ calendar: StubCalendarArea });
+
+      // The unsaved calendar keeps the localised title, and the settings menu is what saves it under a name.
+      await waitUntil(() => titleOf(container) === `i18n:${TITLE_KEY}`, 'the unsaved title');
+
+      fireEvent.click(requireElement(
+        container.querySelector<HTMLElement>(`#${SETTINGS_BUTTON_ID}`),
+        'settings button',
+      ));
+      fireEvent.click(screen.getByText(`i18n:${SAVE_ENTRY_KEY}`));
+
+      // "Save" on a query the API does not store yet asks for its name first, in the dialog the settings-menu
+      // page object opens and fills in. The dialog is reached by the field's id rather than by its role: the
+      // toolbar item that holds it is hidden at the spec viewport, and both hooks are the ones the page
+      // object drives anyway.
+      await waitUntil(
+        () => document.getElementById(SAVE_MODAL_NAME_ID) !== null,
+        'the save dialog',
+      );
+
+      const nameField = requireElement(
+        document.getElementById(SAVE_MODAL_NAME_ID) as HTMLInputElement|null,
+        'name field',
+      );
+
+      fireEvent.change(nameField, { target: { value: QUERY_NAME } });
+      fireEvent.click(requireElement(
+        nameField.closest('form')?.querySelector<HTMLButtonElement>('button[type="submit"]') ?? null,
+        'save button',
+      ));
+
+      // The created query is filed under the calendar module's view type, which is what its list joins on:
+      // without that record the calendar is stored and never listed.
+      await waitUntil(
+        () => requests.some((url) => url.startsWith(`${API_V3_BASE}/views/work_packages_calendar`)),
+        'the view that files the created query',
+      );
+
+      // The page adopts the query it wrote: the id is the address now, and the settings have left it.
+      await waitUntil(() => window.location.pathname === CALENDAR_PATH, 'the written query in the URL');
+      expect(new URLSearchParams(window.location.search).get('query_props')).toBeNull();
+
+      // The calendar list is re-read for the query that is now selected, which is how its entry, marked
+      // selected, appears in the side menu.
+      expect(document.getElementById(SIDE_MENU_FRAME_ID)?.getAttribute('src')).toBe(SIDE_MENU_SRC);
+    });
+  });
+
+  describe('a deleted query', () => {
+    it('returns the page to the module\'s unsaved calendar', async () => {
+      stubApi({ saveWrite: QUERY_DOCUMENT });
+      vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+      // The page leaves its own address only here, so what it navigates to is observed through the port it
+      // is given rather than by letting a spec navigate the document it runs in.
+      const visited = vi.fn();
+      const navigation:NavigationPort = { visit: visited };
+
+      const container = renderCalendar({ calendar: StubCalendarArea, navigation });
+
+      await waitUntil(() => titleOf(container) === QUERY_NAME, 'the stored query');
+
+      fireEvent.click(requireElement(
+        container.querySelector<HTMLElement>(`#${SETTINGS_BUTTON_ID}`),
+        'settings button',
+      ));
+      fireEvent.click(screen.getByText(`i18n:${DELETE_ENTRY_KEY}`));
+
+      // The deleted calendar was the page's own address, so the module's unsaved calendar is loaded in its
+      // place — the page the replaced view returned to, and the one Rails renders without the entry.
+      await waitUntil(() => visited.mock.calls.length > 0, 'the navigation to the unsaved calendar');
+      expect(visited).toHaveBeenCalledWith(unsavedQueryUrl());
+      expect(unsavedQueryUrl()).toBe(`${window.location.origin}${UNSAVED_CALENDAR_PATH}`);
+    });
+  });
+
+  describe('adoptSavedQuery', () => {
+    it('puts the query into the path and drops the settings and the query parameter', () => {
+      goTo(`${UNSAVED_CALENDAR_PATH}?query_props=${serializeQueryProps(QUERY_PROPS)}`
+        + `&query_id=99&cdate=${CALENDAR_DATE}&cview=${CALENDAR_VIEW}`);
+      const pushSpy = spyOnPushState();
+
+      adoptSavedQuery(QUERY_ID);
+
+      expect(pushSpy).toHaveBeenCalledTimes(1);
+
+      const [state, title, written] = pushSpy.mock.calls[0] as [unknown, string, URL];
+      const turboState = state as { turbo?:{ restorationIdentifier?:string } };
+      const url = new URL(String(written));
+
+      // The history state the calendar's own view-state writer uses, so browser-back triggers Turbo's
+      // restoration visit instead of restoring a stale snapshot.
+      expect(title).toBe('');
+      expect(typeof turboState.turbo?.restorationIdentifier).toBe('string');
+
+      expect(url.pathname).toBe(CALENDAR_PATH);
+      expect(url.searchParams.get('query_props')).toBeNull();
+      expect(url.searchParams.get('query_id')).toBeNull();
+      // The date and the view are the calendar's own state, so the save leaves the user on that window.
+      expect(url.searchParams.get('cdate')).toBe(CALENDAR_DATE);
+      expect(url.searchParams.get('cview')).toBe(CALENDAR_VIEW);
+
+      // The spy wrapped the real `pushState`, so the browser's address carries the save as well.
+      expect(window.location.pathname).toBe(CALENDAR_PATH);
+    });
+
+    it('leaves the history alone when the write leaves the page where it already is', () => {
+      goTo(CALENDAR_PATH);
+      const pushSpy = spyOnPushState();
+
+      adoptSavedQuery(QUERY_ID);
+
+      // A rename of the stored calendar changes no address, and an entry the user cannot tell apart from the
+      // one before it is not a step their back button should have to take.
+      expect(pushSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('unsavedQueryUrl', () => {
+    it('names the module\'s unsaved calendar with none of the settings', () => {
+      goTo(`${CALENDAR_PATH}?query_props=${serializeQueryProps(QUERY_PROPS)}&cdate=${CALENDAR_DATE}`);
+
+      expect(unsavedQueryUrl()).toBe(`${window.location.origin}${UNSAVED_CALENDAR_PATH}`);
+    });
+  });
+
+  describe('reloadSideMenu', () => {
+    it('asks a frame that shows another query for the one that was written', () => {
+      const frame = addSideMenuFrame(`${CALENDAR_LIST_PATH}/menu?id=new`);
+
+      reloadSideMenu(QUERY_ID);
+
+      expect(frame.getAttribute('src')).toBe(SIDE_MENU_SRC);
+    });
+
+    it('reloads a frame that already shows the query it is asked for', () => {
+      const frame = addSideMenuFrame(SIDE_MENU_SRC);
+      const reload = vi.fn();
+
+      Object.assign(frame, { reload });
+
+      reloadSideMenu(QUERY_ID);
+
+      expect(reload).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a page that renders no such frame alone', () => {
+      expect(() => reloadSideMenu(QUERY_ID)).not.toThrow();
     });
   });
 
@@ -865,8 +1166,7 @@ describe('CalendarView', () => {
 
       // The breadcrumb and the title are the page's, not the query's, so a refused load leaves both.
       expect(renderedHrefs(container)).toContain(PROJECT_PATH);
-      expect(requireElement(container.querySelector<HTMLElement>(FIXED_TITLE_SELECTOR), 'page title').textContent)
-        .toBe(`i18n:${TITLE_KEY}`);
+      expect(titleOf(container)).toBe(`i18n:${TITLE_KEY}`);
 
       // A refusal is the toast's business: the boundary only catches a render-time exception (AAP 0.12.4).
       expect(container.querySelector(ERROR_FALLBACK_SELECTOR)).toBeNull();
@@ -908,7 +1208,7 @@ describe('CalendarView', () => {
       // Unreadable settings are treated as absent, so the stored query is read as it was persisted.
       expect(requests).toContain(queryPath(QUERY_ID, { pageSize: 0 }));
       // The chrome and the calendar frame are both rendered: a bad parameter is a page state, not a crash.
-      expect(container.querySelector(FIXED_TITLE_SELECTOR)).not.toBeNull();
+      expect(container.querySelector(INPUT_TITLE_SELECTOR)).not.toBeNull();
       expect(container.querySelector(STUB_AREA_SELECTOR)).not.toBeNull();
       // Neither a render-time exception nor a reported failure: the settings were absent, not refused.
       expect(container.querySelector(ERROR_FALLBACK_SELECTOR)).toBeNull();
@@ -923,10 +1223,7 @@ describe('CalendarView', () => {
       const container = renderCalendar({ calendar: StubCalendarArea });
 
       // The entry's state is read off the query document, so the document has to have arrived first.
-      await waitUntil(
-        () => container.querySelector(FIXED_TITLE_SELECTOR)?.textContent === QUERY_NAME,
-        'the stored query',
-      );
+      await waitUntil(() => titleOf(container) === QUERY_NAME, 'the stored query');
 
       fireEvent.click(requireElement(
         container.querySelector<HTMLElement>(`#${SETTINGS_BUTTON_ID}`),
@@ -970,10 +1267,7 @@ describe('CalendarView', () => {
       await waitUntil(() => queryLoadCount() > 1, 'the reload the edit asked for');
       // The document the edit's reload answers with has to be the one the save projects onto: the title it
       // carries is the observable proof that the query the menu holds is the stored one again.
-      await waitUntil(
-        () => container.querySelector(FIXED_TITLE_SELECTOR)?.textContent === QUERY_NAME,
-        'the stored query the edit reloaded',
-      );
+      await waitUntil(() => titleOf(container) === QUERY_NAME, 'the stored query the edit reloaded');
 
       // A save of the stored query, which is the page's one write: the form, then the query itself.
       fireEvent.click(requireElement(
@@ -1000,10 +1294,7 @@ describe('CalendarView', () => {
       // The project name arrives in the breadcrumb exactly as the API spelled it.
       expect(breadcrumbs(container)[0].textContent).toBe(HOSTILE_TEXT);
 
-      await waitUntil(
-        () => container.querySelector(FIXED_TITLE_SELECTOR)?.textContent === HOSTILE_TEXT,
-        'the stored query to title the page',
-      );
+      await waitUntil(() => titleOf(container) === HOSTILE_TEXT, 'the stored query to title the page');
 
       // Nothing is built from it: the element the text describes never exists and its handler never runs.
       expect(container.querySelector('img')).toBeNull();

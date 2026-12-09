@@ -36,6 +36,7 @@ import {
 import type { Mock } from 'vitest';
 import { defaultQueryPath, queryPath } from '../api/endpoints';
 import type { HalResourceShape } from '../api/hal';
+import { PageContextProvider } from '../context/pageContext';
 import { QueryProvider } from '../state/QueryProvider';
 import { MAX_DISPLAYED, dateFilter, queryParamsFromProps } from './useQueryProps';
 import { deriveQueryPropsFromQuery, useQueryResource } from './useQueryResource';
@@ -46,6 +47,8 @@ const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 const CSRF_TOKEN = 'test-csrf-token';
 const SAVED_CALENDAR_PATH = '/projects/demo/calendars/7';
 const NEW_CALENDAR_PATH = '/projects/demo/calendars/new';
+/** The identifier the page's project meta tag carries, which is also the project the paths name. */
+const PROJECT_IDENTIFIER = 'demo';
 const WINDOW_START = '2026-01-05';
 const WINDOW_END = '2026-02-01';
 const OPERATOR_BETWEEN = '%3C%3Ed';
@@ -115,6 +118,37 @@ const SAVED_QUERY = halDocument({
   },
 });
 
+/**
+ * The default query of a project, as `GET /api/v3/projects/:identifier/queries/default` answers it: an
+ * unsaved document carrying the one filter `Query#add_default_filter` gives every query.
+ */
+const DEFAULT_QUERY = halDocument({
+  _type: 'Query',
+  id: null,
+  name: '',
+  showHierarchies: true,
+  includeSubprojects: false,
+  sums: false,
+  timelineVisible: false,
+  displayRepresentation: 'table',
+  filters: [
+    {
+      _type: 'StatusQueryFilter',
+      name: 'Status',
+      _links: {
+        filter: { href: '/api/v3/queries/filters/status', title: 'Status' },
+        operator: { href: '/api/v3/queries/operators/o', title: 'open' },
+        values: [],
+      },
+    },
+  ],
+  _links: {
+    self: { href: '/api/v3/projects/3/queries/default' },
+    schema: { href: '/api/v3/projects/3/queries/schema' },
+    update: { href: '/api/v3/queries/form', method: 'post' },
+  },
+});
+
 /** A query that shows sums, a timeline, a group-by, a sort and non-default highlighting. */
 const TIMELINE_QUERY = halDocument({
   sums: true,
@@ -173,7 +207,27 @@ const SHORTHAND_FILTER_QUERY = halDocument({
 
 /** Mounts one planning view, so the hook runs on the query client the view would own. */
 function wrapper({ children }:{ children:ReactNode }):ReactElement {
-  return createElement(QueryProvider, null, children);
+  return createElement(
+    PageContextProvider,
+    null,
+    createElement(QueryProvider, null, children),
+  );
+}
+
+/**
+ * The project the page was rendered for, as Rails writes it into the page head. A case that removes the
+ * tag drives the global, project-less mode.
+ */
+function installProjectMeta(identifier = PROJECT_IDENTIFIER):HTMLMetaElement {
+  const meta = document.createElement('meta');
+
+  meta.name = 'current_project';
+  meta.dataset.projectId = '3';
+  meta.dataset.projectIdentifier = identifier;
+  meta.dataset.projectName = 'Demo project';
+  document.head.append(meta);
+
+  return meta;
 }
 
 /** A HAL document, as API v3 answers a successful read. */
@@ -211,6 +265,7 @@ function statusOf(error:Error|undefined):unknown {
 describe('useQueryResource', () => {
   let hrefBefore:string;
   let csrfMeta:HTMLMetaElement;
+  let projectMeta:HTMLMetaElement;
   let fetchMock:Mock<typeof fetch>;
 
   beforeEach(() => {
@@ -223,6 +278,8 @@ describe('useQueryResource', () => {
     csrfMeta.content = CSRF_TOKEN;
     document.head.append(csrfMeta);
 
+    projectMeta = installProjectMeta();
+
     fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(jsonResponse(200, SAVED_QUERY)));
     vi.stubGlobal('fetch', fetchMock);
   });
@@ -232,6 +289,7 @@ describe('useQueryResource', () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     csrfMeta.remove();
+    projectMeta.remove();
     // A query id or a window a case wrote must not leak into the next case or the next spec file.
     window.history.replaceState({}, '', hrefBefore);
   });
@@ -347,17 +405,19 @@ describe('useQueryResource', () => {
       await waitFor(() => expect(result.current.query).toBeDefined());
 
       const url = requestUrlAt(0);
-      expect(url).toContain('/api/v3/queries/default?');
+      expect(url).toContain('/queries/default?');
       expect(url).toContain('columns%5B%5D=id');
       expect(url).toContain(`pageSize=${MAX_DISPLAYED}`);
       expect(url).toContain('offset=1');
-      // The address is the builder's answer for the mapped settings, and the raw blob was not sent.
+      // The address is the builder's answer for the mapped settings, scoped to the page's project, and the
+      // raw blob was not sent.
       expect(url).toBe(defaultQueryPath(queryParamsFromProps({
         c: ['id'],
         f: [{ n: 'status', o: '*', v: [] }, dateFilter(WINDOW_START, WINDOW_END)],
         pp: MAX_DISPLAYED,
         pa: 1,
-      })));
+      }), PROJECT_IDENTIFIER));
+      expect(url).toContain(`/projects/${PROJECT_IDENTIFIER}/queries/default`);
       expect(url).not.toContain('query_props');
       expect(result.current.queryProps).toEqual({
         c: ['id'],
@@ -368,6 +428,37 @@ describe('useQueryResource', () => {
         pp: MAX_DISPLAYED,
         pa: 1,
       });
+    });
+
+    it('reads the default query when the URL names neither a query nor settings', async () => {
+      // The calendar's unsaved page: `/calendars/new` names no query id, and its URL carries no settings,
+      // yet the chrome counts the filters the query applies and offers the ones it does not.
+      goTo(NEW_CALENDAR_PATH);
+      fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(200, DEFAULT_QUERY)));
+
+      const { result } = renderHook(() => useQueryResource(), { wrapper });
+
+      await waitFor(() => expect(result.current.query).toBeDefined());
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // `pageSize: 0` keeps the collection out: the chrome reads the document's own filters.
+      expect(requestUrlAt(0)).toBe(defaultQueryPath({ pageSize: 0 }, PROJECT_IDENTIFIER));
+      expect(result.current.query).toEqual(DEFAULT_QUERY);
+      // No window was given, so nothing is derived: the document's filters are what the view shows.
+      expect(result.current.queryProps).toBeUndefined();
+      expect(result.current.error).toBeUndefined();
+    });
+
+    it('reads the default query of the whole instance on a page that belongs to no project', async () => {
+      projectMeta.remove();
+      goTo(NEW_CALENDAR_PATH);
+      fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(200, DEFAULT_QUERY)));
+
+      const { result } = renderHook(() => useQueryResource(), { wrapper });
+
+      await waitFor(() => expect(result.current.query).toBeDefined());
+
+      expect(requestUrlAt(0)).toBe(defaultQueryPath({ pageSize: 0 }));
     });
 
     it('lets the URL settings win over a saved query the URL also names', async () => {
@@ -465,8 +556,9 @@ describe('useQueryResource', () => {
       expect(requestUrlAt(0)).toBe(queryPath('7', { pageSize: 0 }));
     });
 
+    // A URL naming neither a query nor settings is not a case here: it reads the page's default query, which
+    // the case above pins. What still issues nothing is a caller that disabled the hook.
     const noRequestCases:[string, string, QueryResourceOptions][] = [
-      ['the URL names neither a query nor settings', NEW_CALENDAR_PATH, {}],
       ['the caller disabled the hook', SAVED_CALENDAR_PATH, { enabled: false }],
     ];
 

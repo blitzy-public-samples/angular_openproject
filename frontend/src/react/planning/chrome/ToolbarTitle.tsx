@@ -26,7 +26,7 @@
 //++
 
 import { useEffect, useRef, useState } from 'react';
-import type { FocusEvent, KeyboardEvent } from 'react';
+import type { CSSProperties, FocusEvent, KeyboardEvent } from 'react';
 import { useI18n } from '../i18n/useI18n';
 
 /**
@@ -62,6 +62,17 @@ export interface ToolbarTitleProps {
 
 const INPUT_CLASSES = 'editable-toolbar-title--input -border-on-hover-only toolbar--editable-toolbar ellipsis';
 const SHIM_CLASSES = 'editable-toolbar-title--input editable-toolbar-title--input-shim toolbar--editable-toolbar';
+
+/**
+ * The two rules the shim needs and cannot get from a stylesheet here.
+ *
+ * The Angular component carried them in its own scoped stylesheet, which never reaches this markup, and the two
+ * are what make the shim a shim: `visibility` keeps its box — the cell stays wider than the text, so the field
+ * ellipsises only once the title has really outgrown the toolbar — while taking it out of everything a reader or
+ * a selector sees, because a visible second `.editable-toolbar-title--input` would be a second match for the
+ * element the page objects type into. `white-space: pre` keeps its trailing spaces measurable.
+ */
+const SHIM_STYLE:CSSProperties = { visibility: 'hidden', whiteSpace: 'pre' };
 
 /**
  * The hidden shim sits in the same grid cell as the field and keeps that cell a little wider
@@ -249,8 +260,8 @@ export function ToolbarTitle({
       {/* The Angular template uses an `<input-shim>` element so that its own rule carries
           lower specificity than the rules writing to this cell. React 19 rejects a tag the
           typings do not declare, and the shim needs none of the element's box: it is hidden
-          and only lends the cell its width, which the class below already reproduces. */}
-      <span className={SHIM_CLASSES} aria-hidden="true">
+          and only lends the cell its width, which the class and the style below reproduce. */}
+      <span className={SHIM_CLASSES} style={SHIM_STYLE} aria-hidden="true">
         {current === '' ? placeholder : current}
         {current === '' ? null : SHIM_TRAILING_SPACES}
       </span>

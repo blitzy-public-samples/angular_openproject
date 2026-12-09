@@ -40,9 +40,10 @@ import type { QueryProps } from '../query/useQueryProps';
 /*
  * The panel is mounted with its own rows, not with stubs: the row reports the operator and the
  * values it edits, and what this spec has to prove is that the panel hands the row the filter the
- * query carries and reports what comes back. The rows read the schema the API publishes for them,
- * so both reads are answered from fixtures below, and the view's toast provider wraps the panel
- * because a row reports a failed read through it.
+ * query carries and reports what comes back. The filter schemas come from the query form the
+ * document links to, and a row the form published none for reads its own `schema` relation, so both
+ * reads are answered from the fixtures below; the view's toast provider wraps the panel because a
+ * row reports a failed read through it.
  */
 
 /** The container the filter page object selects the panel by. */
@@ -73,9 +74,9 @@ const TEAM_PLANNER_HIDDEN_FILTERS = [
 const HOSTILE_FILTER_NAME = '<img src=x onerror="window.__filterContainerPwned = true">';
 const PWNED_FLAG = '__filterContainerPwned';
 
-/** The query schema the panel reads the filters it can add from. */
-const SCHEMA_HREF = '/api/v3/queries/schema';
-/** The schema of one applied filter, which each row reads for its operators. */
+/** The form the query document links to: the one document the API publishes filter schemas into. */
+const FORM_HREF = '/api/v3/queries/form';
+/** The schema of one applied filter, which a row reads when the form published none for it. */
 const INSTANCE_SCHEMA_PREFIX = '/api/v3/queries/filter_instance_schemas/';
 /** The first operator a filter allows, spelled as the API publishes it. */
 const STATUS_OPERATOR = '/api/v3/queries/operators/o';
@@ -96,46 +97,52 @@ interface CandidateEntry {
   id:string;
   /** The label the add-filter list shows. */
   name:string;
-  /** The href of the first operator the filter allows. */
+  /** The href of the first operator the filter allows: the one a filter added from the list starts on. */
   operator:string;
+  /** The operator whose values the row offers an editor for; absent leaves the row's value cell empty. */
+  valuesFor?:string;
 }
 
 function filterLink(id:string, title:string) {
   return { href: `/api/v3/queries/filters/${id}`, title };
 }
 
-/** A query document carrying the given applied filters, as the API embeds them. */
-function queryOf(entries:FilterEntry[], schemaHref:string|null = SCHEMA_HREF) {
+/** The label an operator link carries, which is the human name the API publishes for it. */
+function operatorTitle(href:string):string {
+  return href === IS_OPERATOR ? 'is' : 'open';
+}
+
+/**
+ * A query document carrying the given applied filters, as the API renders them: `filters` is a
+ * top-level array of the document, not an embedded collection, and the form it names is the document
+ * the filter schemas come from.
+ */
+function queryOf(entries:FilterEntry[], formHref:string|null = FORM_HREF) {
   return {
-    _links: schemaHref === null ? {} : { schema: { href: schemaHref } },
-    _embedded: {
-      filters: entries.map((entry) => ({
-        name: entry.name ?? entry.id,
-        _links: {
-          filter: filterLink(entry.id, entry.name ?? entry.id),
-          operator: { href: entry.operator ?? STATUS_OPERATOR },
-          schema: { href: `${INSTANCE_SCHEMA_PREFIX}${entry.id}` },
-        },
-        values: entry.values ?? [],
-      })),
-    },
+    _links: formHref === null ? {} : { update: { href: formHref, method: 'post' } },
+    filters: entries.map((entry) => ({
+      name: entry.name ?? entry.id,
+      _links: {
+        filter: filterLink(entry.id, entry.name ?? entry.id),
+        operator: { href: entry.operator ?? STATUS_OPERATOR },
+        schema: { href: `${INSTANCE_SCHEMA_PREFIX}${entry.id}` },
+      },
+      values: entry.values ?? [],
+    })),
   };
 }
 
-/** A query schema document publishing the given filters, as the API embeds them. */
-function schemaOf(entries:CandidateEntry[]) {
+/** The per-operator schemas of a filter: the values schema of the operator a row offers them for. */
+function valuesDependency(valuesFor:string|undefined):Record<string, unknown> {
+  if (valuesFor === undefined) {
+    return {};
+  }
+
   return {
-    _type: 'Schema',
-    _embedded: {
-      filtersSchemas: {
-        _type: 'Collection',
-        _embedded: {
-          elements: entries.map((entry) => ({
-            name: entry.id,
-            _links: { filter: filterLink(entry.id, entry.name) },
-            operator: { _links: { allowedValues: [{ href: entry.operator }] } },
-          })),
-        },
+    [valuesFor]: {
+      values: {
+        type: '[1]Status',
+        _links: { allowedValues: [{ href: '/api/v3/statuses/1', title: 'New' }] },
       },
     },
   };
@@ -146,51 +153,105 @@ interface InstanceSchemaOptions {
   valuesFor?:string;
 }
 
-/** The schema of one applied filter: the operators it allows and, optionally, their values. */
+/**
+ * The schema of one applied filter, in the form-embedded shape that carries its allowed operators and
+ * the values they take. It answers the read a row issues when the query form published none for it.
+ */
 function instanceSchemaOf({ valuesFor }:InstanceSchemaOptions = {}) {
-  const dependencies:Record<string, unknown> = {};
-
-  if (valuesFor !== undefined) {
-    dependencies[valuesFor] = {
-      values: {
-        type: '[1]Status',
-        _links: { allowedValues: [{ href: '/api/v3/statuses/1', title: 'New' }] },
-      },
-    };
-  }
-
   return {
     operator: {
       _links: {
         allowedValues: [
-          { href: STATUS_OPERATOR, title: 'Open' },
-          { href: IS_OPERATOR, title: 'is' },
+          { href: STATUS_OPERATOR, title: operatorTitle(STATUS_OPERATOR) },
+          { href: IS_OPERATOR, title: operatorTitle(IS_OPERATOR) },
         ],
       },
     },
-    _dependencies: [{ dependencies }],
+    _dependencies: [{ dependencies: valuesDependency(valuesFor) }],
+  };
+}
+
+/**
+ * One filter schema as a query form publishes it.
+ *
+ * The filter the schema describes is the single allowed value of its own `filter` property, and the
+ * operators it allows are the allowed values of `operator`; the values of each operator live under a
+ * dependency keyed by the operator's href. This is the shape `POST /api/v3/queries/:id/form` answers
+ * with under `_embedded.schema._embedded.filtersSchemas._embedded.elements`.
+ */
+function publishedSchemaOf(entry:CandidateEntry) {
+  const other = entry.operator === IS_OPERATOR ? STATUS_OPERATOR : IS_OPERATOR;
+
+  return {
+    _type: 'QueryFilterInstanceSchema',
+    name: { type: 'String', name: 'Name', required: true, hasDefault: true, writable: false },
+    filter: {
+      type: 'QueryFilter',
+      name: 'Filter',
+      required: true,
+      hasDefault: false,
+      writable: true,
+      location: '_links',
+      _links: { allowedValues: [filterLink(entry.id, entry.name)] },
+    },
+    operator: {
+      type: 'QueryOperator',
+      name: 'Operator',
+      location: '_links',
+      _links: {
+        allowedValues: [
+          { href: entry.operator, title: operatorTitle(entry.operator) },
+          { href: other, title: operatorTitle(other) },
+        ],
+      },
+    },
+    _dependencies: [{ _type: 'SchemaDependency', on: 'operator', dependencies: valuesDependency(entry.valuesFor) }],
+    _links: { self: { href: `${INSTANCE_SCHEMA_PREFIX}${entry.id}` } },
+  };
+}
+
+/** A query form publishing the given filter schemas, as the API embeds them. */
+function formOf(entries:CandidateEntry[]) {
+  return {
+    _type: 'QueryForm',
+    _embedded: {
+      schema: {
+        _type: 'Schema',
+        _embedded: {
+          filtersSchemas: {
+            _type: 'Collection',
+            _embedded: { elements: entries.map(publishedSchemaOf) },
+          },
+        },
+      },
+    },
   };
 }
 
 interface Responses {
-  /** The query schema the add-filter row offers. */
+  /** The query form the add-filter row and every row read their schemas from. */
   schema?:unknown;
-  /** The per-filter schema every row reads. */
+  /** The per-filter schema a row reads when the form published none for it. */
   row?:unknown;
   /** Whether every read should fail instead of being answered. */
   failing?:boolean;
 }
 
 /** Answers the API reads the panel and its rows make, and fails them when asked to. */
-function respondWith({ schema = schemaOf([]), row = instanceSchemaOf(), failing = false }:Responses = {}) {
-  const mock = vi.fn((url:string) => {
+function respondWith({ schema = formOf([]), row = instanceSchemaOf(), failing = false }:Responses = {}) {
+  const mock = vi.fn((url:string, init?:RequestInit) => {
     if (failing) {
       return Promise.reject(new Error('the read failed'));
     }
 
-    const document = url === SCHEMA_HREF
-      ? schema
-      : (url.startsWith(INSTANCE_SCHEMA_PREFIX) ? row : undefined);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    let document:unknown;
+
+    if (url.startsWith(FORM_HREF) && method === 'POST') {
+      document = schema;
+    } else if (url.startsWith(INSTANCE_SCHEMA_PREFIX)) {
+      document = row;
+    }
 
     if (document === undefined) {
       return Promise.resolve({
@@ -496,7 +557,7 @@ describe('FilterContainer', () => {
   it('drops a filter the query schema no longer publishes, once the schema has arrived', async () => {
     const { container } = await mountContainer({
       query: queryOf([{ id: 'status' }, { id: 'ghost' }]),
-      schema: schemaOf([{ id: 'status', name: 'Status', operator: STATUS_OPERATOR }]),
+      schema: formOf([{ id: 'status', name: 'Status', operator: STATUS_OPERATOR }]),
     });
 
     await waitFor(() => {
@@ -509,7 +570,7 @@ describe('FilterContainer', () => {
     const { container } = await mountContainer({
       query: queryOf([{ id: 'status' }]),
       hiddenFilters: ['startDate', 'assignee'],
-      schema: schemaOf([
+      schema: formOf([
         { id: 'status', name: 'Status', operator: STATUS_OPERATOR },
         { id: 'subject', name: 'Subject', operator: IS_OPERATOR },
         { id: 'author', name: 'Author', operator: IS_OPERATOR },
@@ -545,11 +606,27 @@ describe('FilterContainer', () => {
     expect(element?.getAttribute('data-focus-directly')).toBe('false');
   });
 
+  it('reads the filters it can add from the query form, which is the document that publishes them', async () => {
+    await mountContainer({
+      query: queryOf([]),
+      schema: formOf([{ id: 'author', name: 'Author', operator: IS_OPERATOR }]),
+    });
+
+    const fetchMock = vi.mocked(globalThis.fetch);
+    const [address, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+
+    // The form the query links to, asked for the way the replaced implementation asks for it: a POST
+    // naming the query, so the schemas it answers describe the same project and filters.
+    expect(address).toBe(FORM_HREF);
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string)).toEqual({ name: '!!!__O__O__!!!' });
+  });
+
   it('adds the selected filter with the operator its schema lists first', async () => {
     const { container, onFiltersChange } = await mountContainer({
       query: queryOf([]),
       queryProps: { c: ['id'] },
-      schema: schemaOf([{ id: 'author', name: 'Author', operator: IS_OPERATOR }]),
+      schema: formOf([{ id: 'author', name: 'Author', operator: IS_OPERATOR }]),
     });
 
     await waitFor(() => {
@@ -560,6 +637,83 @@ describe('FilterContainer', () => {
 
     // The operator is published percent-encoded and written decoded, as the query payload spells it.
     expect(reportedFilters(onFiltersChange)).toEqual([{ n: 'author', o: '=', v: [] }]);
+  });
+
+  it('keeps the picker element and updates its inputs when a filter is added', async () => {
+    const { container, onFiltersChange, rerender } = await mountContainer({
+      query: queryOf([]),
+      queryProps: { c: ['id'] },
+      schema: formOf([
+        { id: 'author', name: 'Author', operator: IS_OPERATOR },
+        { id: 'subject', name: 'Subject', operator: IS_OPERATOR },
+      ]),
+    });
+
+    await waitFor(() => {
+      expect(offeredFilters(container)).toHaveLength(2);
+    });
+
+    /** The element as its inputs reach it: as properties, which is what a custom element exposes. */
+    type Picker = HTMLElement & { items?:unknown; model?:unknown };
+    const element = container.querySelector<Picker>(AUTOCOMPLETER)!;
+
+    act(() => {
+      element.dispatchEvent(new CustomEvent('change', { detail: { id: 'author' } }));
+    });
+    await settle();
+
+    // The very node that was selected from keeps rendering the row. Replacing it would tear down the
+    // ng-select dropdown the filter page object clicks an option in, mid-click.
+    expect(container.querySelector(AUTOCOMPLETER)).toBe(element);
+    expect(reportedFilters(onFiltersChange)).toEqual([{ n: 'author', o: '=', v: [] }]);
+    // The entry it showed as selected is cleared, the way the ng-select of the replaced component
+    // cleared it, so the next filter is added from an empty field.
+    expect(element.model).toBeNull();
+
+    // The view writes the settings the edit produced back to the panel. The list loses the filter that
+    // was added, and the element is told so through its own `items` input rather than by a replacement.
+    await rerender({ queryProps: { c: ['id'], f: [{ n: 'author', o: '=', v: [] }] } });
+
+    expect(container.querySelector(AUTOCOMPLETER)).toBe(element);
+    expect(offeredFilters(container)).toEqual([{ id: 'subject', name: 'Subject' }]);
+    expect(element.items).toEqual([{ id: 'subject', name: 'Subject' }]);
+  });
+
+  it('shows a filter that still needs a value and reports the set only once it has one', async () => {
+    const { container, onFiltersChange } = await mountContainer({
+      query: queryOf([{ id: 'status' }]),
+      queryProps: { c: ['id'], f: [{ n: 'status', o: 'o', v: [] }] },
+      schema: formOf([
+        { id: 'status', name: 'Status', operator: STATUS_OPERATOR },
+        {
+          id: 'type', name: 'Type', operator: IS_OPERATOR, valuesFor: IS_OPERATOR,
+        },
+      ]),
+    });
+
+    await waitFor(() => {
+      expect(offeredFilters(container)).toHaveLength(1);
+    });
+    selectOfferedFilter(container, 'type');
+
+    // The row of the filter just added shows at once, so the page object finds it before the query that
+    // carries it has been loaded, and the list it was picked from offers it no longer.
+    expect(container.querySelector('#filter_type')).not.toBeNull();
+    expect(offeredFilters(container.querySelector<HTMLElement>(ADD_FILTER_VALUE)!)).toEqual([]);
+    // Its operator demands a value and it has none yet. The API refuses a query over such a filter and
+    // would drop every row with it, so nothing is reported until the filter is filled in.
+    expect(onFiltersChange).not.toHaveBeenCalled();
+
+    const editor = container.querySelector('#filter_type opce-autocompleter');
+
+    act(() => {
+      editor!.dispatchEvent(new CustomEvent('change', { detail: [{ id: '1' }] }));
+    });
+
+    expect(reportedFilters(onFiltersChange)).toEqual([
+      { n: 'status', o: 'o', v: [] },
+      { n: 'type', o: '=', v: ['1'] },
+    ]);
   });
 
   it('keeps the add-filter row when the schema cannot be read', async () => {
@@ -586,6 +740,10 @@ describe('FilterContainer', () => {
     const { container, onFiltersChange } = await mountContainer({
       query: queryOf([{ id: 'status', values: ['1'] }]),
       queryProps: { f: [{ n: 'status', o: 'o', v: ['1'] }] },
+      // The row's operators are the ones the query form publishes for its filter.
+      schema: formOf([{
+        id: 'status', name: 'Status', operator: STATUS_OPERATOR, valuesFor: STATUS_OPERATOR,
+      }]),
     });
 
     const operator = await waitFor(() => {
@@ -633,8 +791,14 @@ describe('FilterContainer', () => {
   it('asks the row of the filter just added for the focus', async () => {
     const { container, rerender } = await mountContainer({
       query: queryOf([{ id: 'status' }]),
-      row: instanceSchemaOf({ valuesFor: IS_OPERATOR }),
-      schema: schemaOf([{ id: 'author', name: 'Author', operator: IS_OPERATOR }]),
+      // The form publishes both filters, and only the one being added takes values: the row that was
+      // already there hosts no editor whose focus could be asked for.
+      schema: formOf([
+        { id: 'status', name: 'Status', operator: STATUS_OPERATOR },
+        {
+          id: 'author', name: 'Author', operator: IS_OPERATOR, valuesFor: IS_OPERATOR,
+        },
+      ]),
     });
 
     await waitFor(() => {

@@ -69,6 +69,7 @@ import {
 } from './useCalendarEvents';
 import type { CalendarEventInput, CalendarEventProps, WorkPackageLike } from './useCalendarEvents';
 import { useCalendarNavigation } from './useCalendarNavigation';
+import { useSplitViewRefresh } from './useSplitViewRefresh';
 
 /*
  * The calendar area of the calendar page: one FullCalendar instance over the work packages
@@ -160,6 +161,14 @@ const MEETINGS_SOURCE_ID = 'meetings';
 const NO_RANGE:VisibleRange = {};
 
 /**
+ * The answer a source gives before the first request has returned.
+ *
+ * One empty array for every mount, so a source that has no events yet hands FullCalendar the same
+ * value on every read instead of a new one.
+ */
+const NO_EVENTS:CalendarEventInput[] = [];
+
+/**
  * The calendar area: a FullCalendar month or week grid over the query's work packages and
  * meetings, draggable and resizable where the API lets the work package be changed.
  *
@@ -208,7 +217,16 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     isNonWorkingDay,
     error: loadError,
     tooManyResultsText,
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    refetch: refetchEvents,
   } = eventsState;
+
+  // The work packages the calendar draws can change without the calendar doing anything: a work
+  // package is created from a dragged day range, or one is edited and closed, in the split pane
+  // Rails renders beside it. Re-reading when that pane finishes loading is what makes the grid
+  // agree with the server, which is the refresh the replaced Angular page performed on every
+  // navigation.
+  useSplitViewRefresh(refetchEvents);
 
   /** The calendar instance, or `null` before it has rendered. */
   const calendarApi = useCallback(():CalendarApi | null => calendarRef.current?.getApi() ?? null, []);
@@ -433,16 +451,49 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
   );
 
   /*
-   * The three event sources, held on one array and on objects of their own for as long as their
-   * contents are unchanged. FullCalendar recognises a source by the identity of its definition,
-   * so a fresh object per render would make it drop and re-add every source on every render —
-   * taking with them the shading a drag has just laid down.
+   * The events the two sources answer with, as of the latest render.
+   *
+   * The sources read this rather than being handed their events. FullCalendar keeps a source for the
+   * definition it was given, and a definition it did not have before replaces that source: it drops
+   * the old one and adds the new one, which rebuilds every event it held. A gesture already begun on
+   * one of those events is lost with them, which is what made a second drag made straight after a
+   * change reach nothing at all.
+   */
+  const suppliedEvents = useRef<{ workPackages:CalendarEventInput[]; meetings:CalendarEventInput[] }>({
+    workPackages: NO_EVENTS,
+    meetings: NO_EVENTS,
+  });
+
+  /*
+   * The three event sources, declared once and never redefined. The two beside the module's own
+   * background source answer through a function, so a change is read into the calendar by asking
+   * that source to re-read itself — the refresh the Angular calendar performed with
+   * `refetchEvents()`, which leaves the calendar's other sources and a gesture in progress alone.
    */
   const eventSources = useMemo<EventSourceInput[]>(() => [
-    { id: WORK_PACKAGES_SOURCE_ID, events: workPackageEvents },
-    { id: MEETINGS_SOURCE_ID, events: meetingEvents, eventDisplay: 'block' },
+    {
+      id: WORK_PACKAGES_SOURCE_ID,
+      events: (_fetchInfo, successCallback) => { successCallback(suppliedEvents.current.workPackages); },
+    },
+    {
+      id: MEETINGS_SOURCE_ID,
+      eventDisplay: 'block',
+      events: (_fetchInfo, successCallback) => { successCallback(suppliedEvents.current.meetings); },
+    },
     BACKGROUND_EVENT_SOURCE,
-  ], [workPackageEvents, meetingEvents]);
+  ], []);
+
+  /*
+   * Hand the sources the events this render produced and ask the calendar to re-read them. This is
+   * the only path a change takes to the grid, so nothing else about the calendar is rebuilt with it.
+   */
+  useEffect(() => {
+    suppliedEvents.current = { workPackages: workPackageEvents, meetings: meetingEvents };
+
+    const api = calendarApi();
+    api?.getEventSourceById(WORK_PACKAGES_SOURCE_ID)?.refetch();
+    api?.getEventSourceById(MEETINGS_SOURCE_ID)?.refetch();
+  }, [workPackageEvents, meetingEvents, calendarApi]);
 
   const options = useMemo(() => buildCalendarOptions({
     initialDate: navigation.initialDate,

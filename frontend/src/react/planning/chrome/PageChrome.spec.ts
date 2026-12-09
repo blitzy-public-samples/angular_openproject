@@ -89,39 +89,43 @@ const QUERY_FORM_URL = '/api/v3/queries/form';
 const QUERY_CREATE_URL = '/api/v3/queries';
 const QUERY_UPDATE_URL = '/api/v3/queries/7';
 
-/** A stored query: its name, the project it filters by and the form a save projects onto it. */
+/**
+ * A stored query: its name, the filters it applies and the form a save projects onto it.
+ *
+ * The filters are a top-level array of the document, as `QueryRepresenter#filters` renders them, and the
+ * project filter publishes its values as links because it is a filter on records.
+ */
 const SAVED_QUERY = {
   id: '7',
   name: 'My calendar',
   includeSubprojects: true,
-  _links: { update: { href: QUERY_FORM_URL, method: 'post' } },
-  _embedded: {
-    filters: [
-      {
+  filters: [
+    {
+      _links: {
+        filter: { href: '/api/v3/queries/filters/project' },
+        operator: { href: '/api/v3/queries/operators/%3D' },
         values: [{ href: '/api/v3/projects/1' }, { href: '/api/v3/projects/2' }],
-        _links: { filter: { href: '/api/v3/queries/filters/project' } },
       },
-      { values: ['t'], _links: { filter: { href: '/api/v3/queries/filters/status' } } },
-    ],
-  },
+    },
+    { values: ['t'], _links: { filter: { href: '/api/v3/queries/filters/status' } } },
+  ],
+  _links: { update: { href: QUERY_FORM_URL, method: 'post' } },
 } as HalResourceShape;
 
 /** A stored query holding no filter at all, which the panel opens without a row to read a schema for. */
 const BARE_QUERY = { id: '7', name: 'My calendar' } as HalResourceShape;
 
 /**
- * A stored query carrying two applied filters and no schema link of its own, so the panel renders a row
- * per filter and reads nothing: the planner hides one of these because it models assignees as lanes.
+ * A stored query carrying two applied filters, so the panel renders a row per filter: the planner hides
+ * one of these because it models assignees as lanes.
  */
 const LANE_QUERY = {
   id: '7',
   name: 'My planner',
-  _embedded: {
-    filters: [
-      { values: ['t'], _links: { filter: { href: '/api/v3/queries/filters/status' } } },
-      { values: ['1'], _links: { filter: { href: '/api/v3/queries/filters/assignee' } } },
-    ],
-  },
+  filters: [
+    { values: ['t'], _links: { filter: { href: '/api/v3/queries/filters/status' } } },
+    { values: ['1'], _links: { filter: { href: '/api/v3/queries/filters/assignee' } } },
+  ],
 } as HalResourceShape;
 
 /** The query a planning page shows before it has been saved: no identifier, so only a name can save it. */
@@ -184,6 +188,35 @@ function stubSaveRequests(
   });
 
   vi.stubGlobal('fetch', fetchMock);
+}
+
+/**
+ * The requests a save issued.
+ *
+ * A mount also reads the query form once for the filter schemas the panel offers, so a save case looks
+ * past that first read instead of counting it among the requests it asserts on.
+ */
+function saveRequests():CapturedRequest[] {
+  return requests.slice(1);
+}
+
+/**
+ * Answers the query form the filter panel reads the schemas of the filters it offers from, and rejects
+ * every other address: a case that drives the save path or the project list stubs its own fetch.
+ */
+function stubFilterSchemas():void {
+  vi.stubGlobal('fetch', vi.fn((input:string, init?:RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+
+    if (url === QUERY_FORM_URL && method === 'POST') {
+      return Promise.resolve(jsonResponse(200, {
+        _embedded: { schema: { _embedded: { filtersSchemas: { _embedded: { elements: [] } } } } },
+      }));
+    }
+
+    return Promise.reject(new Error(`the chrome requested an address outside its endpoints: ${method} ${url}`));
+  }));
 }
 
 function queryForm(links:Record<string, unknown>, name:string):unknown {
@@ -280,6 +313,10 @@ describe('PageChrome', () => {
     document.head.append(csrfMeta);
 
     window.history.replaceState(null, '', '/calendars/7');
+
+    // The filter panel reads the schemas of the filters it offers from the query's form, as the page it
+    // replaces does, so every mount answers that one read. A case that stubs its own fetch replaces it.
+    stubFilterSchemas();
   });
 
   afterEach(() => {
@@ -467,6 +504,14 @@ describe('PageChrome', () => {
     expect(container.querySelector(`#${FILTER_BUTTON_ID} .badge`)?.textContent).toBe(expected);
   });
 
+  it('seeds the project include with the projects the query\'s project filter names as links', () => {
+    // The `project` filter is a filter on records, so the API publishes its values as `_links.values`
+    // rather than as a `values` array; the include control counts the hrefs it is handed.
+    const container = mountChrome({ query: SAVED_QUERY });
+
+    expect(container.querySelector(`${PROJECT_INCLUDE_SELECTOR} .badge`)?.textContent).toBe('2');
+  });
+
   it('titles the page with the stored query, falling back to the string the caller supplied', () => {
     const stored = mountChrome({ query: SAVED_QUERY });
 
@@ -523,12 +568,14 @@ describe('PageChrome', () => {
     await waitFor(() => expect(onQuerySaved).toHaveBeenCalledWith(created));
 
     // The form is asked first, carrying the name; the write then creates the query under it.
-    expect(requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+    const save = saveRequests();
+
+    expect(save.map((request) => `${request.method} ${request.url}`)).toEqual([
       'POST /api/v3/queries/form',
       `POST ${QUERY_CREATE_URL}`,
     ]);
-    expect(requests[0].body).toMatchObject({ name: 'My calendar' });
-    expect(requests[1].body).toMatchObject({ name: 'My calendar', public: false });
+    expect(save[0].body).toMatchObject({ name: 'My calendar' });
+    expect(save[1].body).toMatchObject({ name: 'My calendar', public: false });
     expect(document.body.textContent).toContain(translationOf(CREATE_NOTICE_KEY));
   });
 
@@ -547,13 +594,15 @@ describe('PageChrome', () => {
 
     await waitFor(() => expect(onQuerySaved).toHaveBeenCalledWith(renamed));
 
-    expect(requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+    const save = saveRequests();
+
+    expect(save.map((request) => `${request.method} ${request.url}`)).toEqual([
       'POST /api/v3/queries/form',
       `PATCH ${QUERY_UPDATE_URL}`,
     ]);
     // The name travels on the document the view holds, which is what keeps the write an update.
-    expect(requests[0].body).toMatchObject({ name: renamed.name });
-    expect(requests[1].body).toMatchObject({ name: renamed.name });
+    expect(save[0].body).toMatchObject({ name: renamed.name });
+    expect(save[1].body).toMatchObject({ name: renamed.name });
     expect(document.body.textContent).toContain(translationOf(UPDATE_NOTICE_KEY));
   });
 
@@ -574,20 +623,31 @@ describe('PageChrome', () => {
     expect(container.querySelector(`#${FILTER_BUTTON_ID}`)).not.toBeNull();
   });
 
-  it('issues no request of its own while it mounts', () => {
-    const fetchMock = vi.fn(() => Promise.resolve(jsonResponse(200, {})));
+  it('issues no request of its own while it mounts, beyond the form the filter panel reads', async () => {
+    const calls:[string, RequestInit][] = [];
+    const fetchMock = vi.fn((input:string, init?:RequestInit) => {
+      calls.push([String(input), init ?? {}]);
+
+      return Promise.resolve(jsonResponse(200, {}));
+    });
 
     vi.stubGlobal('fetch', fetchMock);
 
     // The richest mount: a stored query, the settings of the view and every control that can reach the
-    // API. None of them reads anything until the user acts, so nothing may be requested here — the
-    // shell composes controls and owns no request of its own.
+    // API. The only read it issues is the filter panel's, of the form the API publishes the filter
+    // schemas into — the shell composes its controls and requests nothing itself, and the toolbar, the
+    // settings menu and the project include all wait for the user to act.
     mountChrome({
       query: SAVED_QUERY,
       queryProps: { f: [{ n: 'status', o: '=', v: ['1'] }] },
     });
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    const [address, init] = calls[0];
+
+    expect(address).toBe(QUERY_FORM_URL);
+    expect((init.method ?? 'GET').toUpperCase()).toBe('POST');
   });
 
   it('reports a project include selection as the settings the view should apply', async () => {

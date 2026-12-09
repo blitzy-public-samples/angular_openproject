@@ -272,9 +272,14 @@ function distinctIdsOf(raw:unknown):string[] {
   return [...new Set(ids)];
 }
 
-/** The filter documents a query embeds, or none while the query has not loaded. */
-function embeddedFiltersOf(query:HalResourceShape|undefined):unknown[] {
-  const filters = query?._embedded?.filters;
+/**
+ * The filter documents a query document carries, or none while the query has not loaded.
+ *
+ * The filters are a top-level array of the document (`QueryRepresenter#filters`), not an embedded
+ * collection, so a reader that looked under `_embedded` would find none of them.
+ */
+function queryFiltersOf(query:HalResourceShape|undefined):unknown[] {
+  const filters = asRecord(query)?.filters;
 
   return Array.isArray(filters) ? filters : [];
 }
@@ -300,7 +305,7 @@ function filterNameOf(document:unknown):string {
  * kind of filter it asked for.
  */
 function documentFilterValuesOf(query:HalResourceShape|undefined, name:string):unknown[] {
-  const document = embeddedFiltersOf(query).find((filter) => filterNameOf(filter) === name);
+  const document = queryFiltersOf(query).find((filter) => filterNameOf(filter) === name);
   const record = asRecord(document);
   const values = record?.values;
 
@@ -491,11 +496,12 @@ function TeamPlannerScreen():ReactElement {
    * Whether the view may be changed.
    *
    * The query document's `updateImmediately` link is the only source, and until a document has loaded
-   * nothing has stated the permission either way: the unsaved planner (`/team_planners/new`) requests
-   * no query at all, yet it is the page its title field and "Add assignee" controls are recorded
-   * against. Those controls are therefore offered until a document withholds the link, and a write the
-   * API refuses is reported in its own words and rolled back by the write path. No role is read and no
-   * permission is evaluated here.
+   * nothing has stated the permission either way: the unsaved planner (`/team_planners/new`) reads the
+   * project's default query, which publishes that link for a user who may create one, and it is the
+   * page its title field and "Add assignee" controls are recorded against. Those controls are
+   * therefore offered until a document withholds the link, and a write the API refuses is reported in
+   * its own words and rolled back by the write path. No role is read and no permission is evaluated
+   * here.
    */
   const canUpdateQuery = canUpdateQueryFrom(query) || (query === undefined && !isLoading);
   const effectiveQueryProps = queryProps ?? NO_QUERY_PROPS;

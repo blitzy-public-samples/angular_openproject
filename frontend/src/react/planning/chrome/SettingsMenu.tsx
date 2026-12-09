@@ -31,6 +31,7 @@ import {
 import type { CSSProperties, ReactElement } from 'react';
 import { apiFetch } from '../api/client';
 import { queryPath } from '../api/endpoints';
+import { findLink } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import type { QueryProps } from '../query/useQueryProps';
 import { useI18n } from '../i18n/useI18n';
@@ -45,9 +46,11 @@ import { IcalSharingModal } from './IcalSharingModal';
  * The entry set is the one both views keep, because the entries the Angular menu hides for a table are
  * hidden for the calendar and the planner as well: Save, Save as, Rename view, Delete, and Subscribe to
  * calendar on the calendar only. Whether a user may act on the query arrives as a prop — nothing here
- * reads a role, asks an authorisation service or infers a permission from the query document — and an
- * entry the caller withholds is rendered `inactive` and does nothing when pressed, which is what the
- * recorded specs click to prove the action is closed to that user.
+ * reads a role, asks an authorisation service or infers a permission from the server — and an entry the
+ * caller withholds is rendered `inactive` and does nothing when pressed, which is what the recorded specs
+ * click to prove the action is closed to that user. Sharing is the one entry whose decision may also arrive
+ * in the query document itself, because the server publishes that action only for a query it will mint a
+ * token for; a caller that decides nothing therefore leaves that relation to answer.
  */
 
 /** The trigger's id, which is how the settings-menu page object opens the menu. */
@@ -94,6 +97,10 @@ const SAVE_AS_KEY = 'js.toolbar.settings.save_as';
 const RENAME_KEY = 'js.toolbar.settings.page_settings';
 const DELETE_KEY = 'js.toolbar.settings.delete';
 const SHARE_CALENDAR_KEY = 'js.toolbar.settings.share_calendar';
+
+/** The query relation the calendar's sharing action is published under; the dialog's one write follows it. */
+const ICAL_REL = 'icalUrl';
+
 const SAVED_NOTICE_KEY = 'js.notice_successful_update';
 const DELETED_NOTICE_KEY = 'js.notice_successful_delete';
 const CONFIRM_DELETE_KEY = 'js.text_query_destroy_confirmation';
@@ -110,7 +117,10 @@ export interface SettingsMenuProps {
   canDeleteQuery?:boolean;
   /** Whether this view offers calendar sharing at all; the calendar does, the planner does not. */
   showCalendarSharing?:boolean;
-  /** Decided by the caller. Absent means the caller has not withheld the action. */
+  /**
+   * Decided by the caller. When the caller decides nothing, the query document's own `icalUrl` relation answers:
+   * a query that publishes none cannot be shared.
+   */
   canShareCalendar?:boolean;
   onQuerySaved?:(query:HalResourceShape) => void;
   onQueryDeleted?:() => void;
@@ -155,6 +165,20 @@ function isPersistedQuery(query:HalResourceShape|undefined):boolean {
 }
 
 /**
+ * Whether the query document publishes `rel` as an action that can be followed.
+ *
+ * API v3 omits `icalUrl` for every query it will not mint a sharing token for — one it has not stored yet, one
+ * the caller may not share, a server with sharing switched off — so an absent relation is the closed state, and
+ * a document that has not arrived publishes nothing either. Reading the relation is not evaluating a permission:
+ * the server took that decision and wrote its result into the document, which is the input the chrome is given.
+ */
+function publishesAction(query:HalResourceShape|undefined, rel:string):boolean {
+  const link = findLink(query, rel);
+
+  return link !== undefined && typeof link.href === 'string' && link.href.trim() !== '';
+}
+
+/**
  * The settings button and its menu.
  *
  * Presentational about permissions and about the query: the view hands it the query document, the
@@ -167,7 +191,7 @@ export function SettingsMenu({
   canUpdateQuery,
   canDeleteQuery = true,
   showCalendarSharing = false,
-  canShareCalendar = true,
+  canShareCalendar,
   onQuerySaved,
   onQueryDeleted,
 }:SettingsMenuProps):ReactElement | null {
@@ -358,10 +382,20 @@ export function SettingsMenu({
     void deleteStoredQuery(id);
   };
 
+  /**
+   * Whether the sharing entry may be used: the caller's decision where it made one, the query document's own
+   * answer where it did not.
+   *
+   * The calendar's unsaved page is the case that needs the second half. It holds no query document at all, so
+   * its caller passes no decision, and reading that silence as consent offered an action the server never
+   * published — an active entry on the page whose calendar cannot be shared yet.
+   */
+  const sharingAllowed = canShareCalendar ?? publishesAction(query, ICAL_REL);
+
   const share = ():void => {
     closeMenu();
 
-    if (!canShareCalendar) {
+    if (!sharingAllowed) {
       return;
     }
 
@@ -394,7 +428,7 @@ export function SettingsMenu({
       key: 'share-calendar',
       label: t(SHARE_CALENDAR_KEY),
       icon: 'icon-link',
-      inactive: !canShareCalendar,
+      inactive: !sharingAllowed,
       activate: share,
     });
   }

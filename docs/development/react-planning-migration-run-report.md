@@ -8,14 +8,15 @@ evidence that was actually run or read, and names the commit it was observed at.
 Workstream 1 (captcha controller) is recorded by the agents that own the captcha view, controller and
 specs; this record holds no evidence about it.
 
-Workstream 2 emit sites, read at commit `1a85986a918`:
+Workstream 2 emit sites, read at commit `1a85986a918`, with the Calendar row updated by the switch recorded
+further down:
 
 | Surface | Emit site | Tag emitted |
 |---|---|---|
 | Standalone burndown chart page and sprint report burndown widget | `modules/backlogs/app/components/backlogs/sprint_reports/widgets/burndown_chart.html.erb:33` | `op-react-burndown-chart` via `react_component_tag` |
 | Sprint report created-vs-resolved widget | `.../widgets/created_resolved_chart.html.erb:34` | `op-react-created-resolved-chart` via `react_component_tag` |
 | Sprint report velocity widget | `.../widgets/velocity_chart.html.erb:48` | `op-react-velocity-chart` via `react_component_tag` |
-| Calendar | `modules/calendar/app/views/calendar/calendars/show.html.erb:32` | `opce-calendar-view` via `angular_component_tag` — remains on Angular |
+| Calendar | `modules/calendar/app/views/calendar/calendars/show.html.erb:32` | `op-react-calendar-view` via `react_component_tag`, `data-controller="react--calendar"` — switched; 19 calendar feature examples still fail against the React view, listed in its own section below |
 | Team Planner | `modules/team_planner/app/views/team_planner/team_planner/show.html.erb:4` | `opce-team-planner-view` via `angular_component_tag` — remains on Angular |
 
 `modules/backlogs/app/views/backlogs/burndown_chart/show.html.erb` renders the same
@@ -153,3 +154,85 @@ only console entry was an unrelated gravatar 404, and the planner's own API call
 The Team Planner emit site (`modules/team_planner/app/views/team_planner/team_planner/show.html.erb:4`) still
 renders `opce-team-planner-view` via `angular_component_tag` at this commit, so the view switch that puts this
 loader on a page belongs to that view's owner and is not claimed here.
+
+## Calendar emit site (`modules/calendar/app/views/calendar/calendars/show.html.erb`)
+
+Line 32 changed, and nothing else in the 38-line template:
+
+| | |
+|---|---|
+| before | `<%= angular_component_tag "opce-calendar-view", inputs: { queryId: @view&.id.to_s } %>` |
+| after | `<%= react_component_tag "op-react-calendar-view", controls: "react--calendar", inputs: { queryId: @view&.id.to_s } %>` |
+
+`git diff` — one hunk `@@ -29,7 +29,7 @@`, 1 insertion and 1 deletion; the copyright ERB comment, the `html_title` line,
+both `content_for` blocks and the blank lines are byte-identical; 38 lines, a single final newline, no trailing
+whitespace. `react_component_tag` is the helper `app/helpers/angular_helper.rb:57` provides: `controls:` is required
+there and becomes `data-controller`, inputs are JSON-encoded exactly as `angular_component_tag` encodes them, and
+`op-react-component` is appended by the helper rather than passed here.
+
+### Rendered markup in all three reachable states
+
+Ad-hoc request spec (`type: :rails_request`, `:skip_csrf`, deleted after the run), asserting on the element's own tag:
+
+| State | Rendered element |
+|---|---|
+| saved calendar, `GET /projects/:id/calendars/:id` | `<op-react-calendar-view data-query-id="&quot;165&quot;" data-controller="react--calendar" class="op-react-component"></op-react-calendar-view>` |
+| project `#new` (`render :show if @project`, `@view = Query.new`, id nil) | the same with `data-query-id="&quot;&quot;"` |
+| blank-`:id` split path `/projects/:id/calendars/new/details/new` (`find_calendar` returns early, `@view` nil) | the same with `data-query-id="&quot;&quot;"` |
+
+Attribute encoding parity with the Angular helper was proven in the same run: for `queryId: "42"` both helpers emit
+`data-query-id="&quot;42&quot;"`, and for a nil id both emit `data-query-id="&quot;&quot;"`. The only differences are
+`data-controller` and the class (`op-react-component` rather than `op-angular-component`). No `opce-calendar-view` tag
+and no `op-angular-component` class remains on the calendar element.
+
+### Gates
+
+| Check | Result |
+|---|---|
+| `bundle exec erb_lint <file>` | exit 0 — "No errors were found in ERB files" |
+| `git diff --name-status modules/calendar/app/views/calendar` | `M .../calendars/show.html.erb` only |
+| `grep -n angular_component_tag <file>` / `grep -n react_component_tag <file>` | no output / line 32 |
+| `grep -c "nonced_javascript_tag\|<script" <file>` | `0` |
+| spec files in `modules/calendar/spec` or `spec/features` naming either element tag | none — no spec edited |
+| `RAILS_ENV=test bundle exec rspec modules/calendar/spec --seed 12345`, React tag | 112 existing examples, 20 failures |
+| the same suite with line 32 reverted to `angular_component_tag` (rollback proof) | 112 existing examples, 1 failure |
+| that failure, `calendars_index_spec.rb:151`, run alone | 11 examples, 0 failures — order-dependent, and it fails identically on both tags, so it is pre-existing on this tree and not a regression |
+
+This clone's `public/assets` predated the React calendar loader. Before `CI=true npm -C frontend run build` and
+`DATABASE_URL=nulldb://db bin/rails assets:precompile`, the same suite failed 29 existing examples because
+`calendar.controller-*.js` did not exist and the element never upgraded; afterwards the chunk is
+`calendar.controller-DraYmiLs.js`, the entry chunk `main-YXGEVQCZ.js` contains no `op-react-calendar-view`, and 10 of
+those failures cleared. `public/assets` and the frontend manifest are build output and are not committed.
+
+### regressions — 19 calendar examples that pass on the Angular tag and fail on the React tag
+
+Each is a parity gap in `frontend/src/react/planning/`, not in the emit site, which renders exactly the attributes the
+contract specifies. A diagnostic run of the same page (ad-hoc, deleted) shows the React calendar mounting and reaching
+its APIs: `customElements.get('op-react-calendar-view')` returns a constructor, `document.body` carries
+`router--calendar`, the element subtree is 25,214 characters with 301 `fc-*` nodes, 42 `.fc-day` cells,
+35 `.fc-daygrid-day-frame` cells and 1 `.fc-event`, and `/api/v3/days/week`, `/api/v3/days/non_working`,
+`/api/v3/projects/:id/work_packages` (with the `datesInterval` filter) and `/api/v3/meetings` all return 200.
+
+| Example | Exact failure |
+|---|---|
+| `query_handling_spec.rb:111` | filter badge: `expected to find visible css ".badge" with text "1" ... but there were no matches. Also found "0"` |
+| `query_handling_spec.rb:128` | `expected to find visible css ".ng-dropdown-panel-items .ng-option" with text "Type" at least 1 time but there were no matches. Also found "No items found"` |
+| `query_handling_spec.rb:151` | the same with text "Subject" |
+| `calendar_create_work_package_spec.rb:43` | `Unable to find visible css ".fc-day[data-date='2026-12-06'] .fc-daygrid-day-frame"` — the React day cells carry no `data-date` |
+| `calendar_user_interaction_spec.rb:56`, `:69`, `:82`, `:108`, `:128` | `expected ... has_conditional_selector?(true, ".fc-event", {text: "WorkPackage No. 27"}) to be truthy, got false` |
+| `calendar_project_include_spec.rb[1:1:1]`–`[1:1:5]` and `:42` | `expected to find css "[data-test-selector='project-include-list']" but there were no matches` — the dropdown does not open |
+| `calendar_sharing_spec.rb:139` | `expected to find css ".menu-item.inactive"` for "Subscribe to calendar" |
+| `calendar_sharing_spec.rb:204`, `:232` | `expected not to find visible css ".spot-modal--header" with text "Subscribe to calendar", found 1 match` — the modal does not close after submit |
+| `calendars_spec.rb:71` | filter badge: `expected ... ".badge" with text 1 ... Also found "0"` |
+
+What the failures point at, for the lanes that own those files: the chrome derives the filter badge and the filter
+container from the URL's `query_props` only, so a saved query's own filters are not rendered
+(`<div class="work-packages--filters-optional-container"></div>` stays empty and the badge reads `0`); the filter value
+type dropdown opens an empty ng-select panel; the project-include dropdown and the iCal sharing menu and modal do not
+reproduce the Angular entries or their close-on-submit behaviour; the day cells lack `data-date`; and `expect_event`
+finds no `.fc-event` carrying the work package subject although one `.fc-event` exists.
+
+No calendar spec was edited, no Angular file was touched, and no field of the element contract was guessed. These 19
+gaps are reported, not worked around, because they sit in files this lane does not own; the module gate that decides
+the switch is the batch integration run on the combined tree.
+

@@ -152,6 +152,18 @@ export function queryFormPath():string {
 }
 
 /**
+ * `POST /api/v3/views/:type` — the record that files a saved query under one module's list of views.
+ *
+ * A query is only listed by a module's side menu once a view of that module's type points at it
+ * (`Submenu#base_query` joins them and filters on the type), so creating a calendar or a team planner
+ * query is two writes: the query, and the view that files it. The type is the one the page's own module
+ * registers — `work_packages_calendar`, `team_planner` — and the body names the query by its `self` href.
+ */
+export function viewsPath(viewType:string):string {
+  return `${API_V3_BASE}/views/${encodeURIComponent(viewType)}`;
+}
+
+/**
  * An address the API itself returned, checked and handed back unchanged.
  *
  * Hrefs arrive in HAL documents and are the API's to decide, so they are

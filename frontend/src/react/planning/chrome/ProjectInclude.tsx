@@ -32,15 +32,16 @@
  * Props (the outward contract of this file):
  *
  *   selectedProjectHrefs:string[]   hrefs the query's `project` filter currently
- *                                   carries, the page's own project included. The
- *                                   badge counts them, and they seed the selection
- *                                   every time the dropdown opens.
+ *                                   carries. They seed the selection every time the
+ *                                   dropdown opens, and they are what the view has
+ *                                   reported back after an apply.
  *   includeSubprojects?:boolean     whether the query includes sub-projects.
  *                                   Defaults to true, the query's own default.
  *   projects?:ProjectResource[]     the project list, when the view already holds
  *                                   it. Supplied, no request is made.
- *   loading?:boolean                the view is still loading what the badge and
- *                                   the selection depend on.
+ *   loading?:boolean                the view is still loading the project list it
+ *                                   supplies, and only then: a control that loads
+ *                                   the list itself reports its own request instead.
  *   onApply(selection)              the single outward signal: the hrefs the user
  *                                   applied, plus the include-sub-projects switch.
  *   onLoadProjects?()               optional delegation seam: called once per
@@ -63,12 +64,28 @@
  * renders from, `sortBy=[["lft","asc"]]` and `pageSize=300`
  * (`SearchableProjectListService#preferredPageSize`).
  *
+ * A search answers with the projects the term matches and nothing else, so the
+ * projects above them are missing and the rows would be drawn at the top level with
+ * no project above them. They are fetched from the same collection by id, exactly as
+ * `SearchableProjectListService#extractAncestors` and `#pipeConcatProjects` fetch
+ * them, and merged into the answer — one extra request, only when the answer left an
+ * ancestor out.
+ *
  * How the selection becomes the `project` filter. It does not, here: `onApply`
  * hands the view the hrefs it applied, and the view writes them into the query's
  * `project` filter values as HAL references and sets `includeSubprojects` on the
  * same write — what `wpTableFilters.replace('project', …)` and
  * `wpIncludeSubprojects.update(…)` do in the Angular component. This control
  * writes nothing itself.
+ *
+ * How many projects the badge counts, and which ones are applied. The projects the
+ * selection holds plus the page's own project, which the Angular control keeps in
+ * `projectsInFilter$` whether or not the query's filter names it, counts through
+ * `numberOfProjectsInFilter$` and applies from `selectedProjects`. The page's own
+ * project is therefore read here the way that control reads it — from the page
+ * rather than from the query — and remembered once the collection has named it, so a
+ * search that narrows the collection cannot drop it from the badge or from the
+ * filter the user applies.
  *
  * Behaviour kept from the Angular control: the current project's row is always
  * checked and disabled; ticking a project derives its descendants as checked while
@@ -86,10 +103,6 @@
  *    one, or the collection has not told us that project's href yet, it clears the
  *    selection instead of the Angular `['']` placeholder, which would put an empty
  *    href into the filter.
- *  - The page's own project is treated as checked and disabled even if
- *    `selectedProjectHrefs` omits it. The Angular control appends it in
- *    `projectsInFilter$`; doing the same here keeps the badge and the rows in step
- *    whichever of the two reads it first.
  *  - The dropdown is rendered in place under `.spot-drop-modal-portal` rather than
  *    teleported and positioned by floating-ui, so the sass of the drop modal
  *    governs its placement.
@@ -156,7 +169,13 @@ export interface ProjectIncludeProps {
   /** The project list, when the view already holds it. Supplied, no request is made. */
   projects?:ProjectResource[];
 
-  /** Whether the view is still loading the data the badge and the selection depend on. */
+  /**
+   * Whether the view is still loading the project list it supplies, through {@link projects}
+   * or {@link onLoadProjects}. It says nothing about the page's own query: a control that
+   * loads the list itself reports that request instead, so a page whose query document never
+   * arrives — the calendar's URL names no query, so it loads none — still opens its dropdown
+   * on the projects.
+   */
   loading?:boolean;
 
   /**
@@ -173,6 +192,18 @@ export interface ProjectIncludeProps {
 
 /** Which projects the list shows: every loaded one, or only the selected ones. */
 type DisplayMode = 'all' | 'selected';
+
+/**
+ * The answer this control loaded itself, together with the term it answered.
+ *
+ * The term travels with the projects so the rows on screen are the rows of that answer: clearing the
+ * search field shows them until the answer for the cleared term arrives, as the Angular control's rows
+ * follow its debounced search stream rather than the input.
+ */
+interface LoadedListing {
+  term:string;
+  projects:ProjectResource[];
+}
 
 /** One project of the rendered tree, with its descendants and its row state. */
 interface ProjectNode {
@@ -236,12 +267,53 @@ export function projectsCollectionUrl(search:string):string {
     filters.push(['typeahead', '**', [term]]);
   }
 
+  return projectsUrl(filters);
+}
+
+/**
+ * The address of the projects an answer's ancestor chain still needs, by id.
+ *
+ * A search narrows the collection to the projects that match, so the projects a match must nest under
+ * are not in the answer. The Angular list service fetches them by id from the same collection
+ * (`SearchableProjectListService#pipeConcatProjects`), which is what this repeats, with the same
+ * filters, fields and order as the search itself.
+ */
+export function projectsByIdsUrl(ids:string[]):string {
+  return projectsUrl([['id', '=', ids], ['active', '=', ['t']]]);
+}
+
+/** One address of the project collection, over the filters a caller adds to the active ones. */
+function projectsUrl(filters:FilterTuple[]):string {
   return `${API_V3_BASE}/projects${buildQueryString({
     filters: encodeFilters(filters),
     select: PROJECTS_SELECT,
     sortBy: JSON.stringify([['lft', 'asc']]),
     pageSize: PROJECTS_PAGE_SIZE,
   })}`;
+}
+
+/**
+ * The project list for one search term, completed with the ancestors its rows nest under.
+ *
+ * A search answers with the projects the term matches, so the projects above them are asked for
+ * separately — the second request the Angular list service also makes, and only when the answer left an
+ * ancestor out. A failure of either request rejects, and the caller reports it once: a tree drawn without
+ * the projects above it is not the list the user asked for, and a list silently missing rows would look
+ * like a search result rather than a failure.
+ */
+function loadProjects(search:string, signal:AbortSignal):Promise<ProjectResource[]> {
+  return apiGet<unknown>(projectsCollectionUrl(search), { signal })
+    .then((document) => {
+      const projects = extractCollection<ProjectResource>(document);
+      const missing = missingAncestorIds(projects);
+
+      if (missing.length === 0) {
+        return projects;
+      }
+
+      return apiGet<unknown>(projectsByIdsUrl(missing), { signal })
+        .then((ancestors) => mergeProjects(projects, extractCollection<ProjectResource>(ancestors)));
+    });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -277,6 +349,67 @@ function ancestorHrefs(project:ProjectResource):string[] {
 /** Whether a value of a document is a list of links rather than a single one. */
 function isLinkList(value:unknown):value is readonly { href?:string | null }[] {
   return Array.isArray(value);
+}
+
+/**
+ * The identifier an href ends with, which is how the API names a resource a link points at.
+ *
+ * The query string and the fragment are dropped first, so a link carrying a parameter still yields the
+ * resource's own id — the same reading `PageChrome#lastSegment` applies to the filter the user applies.
+ */
+function hrefId(href:string):string {
+  const segments = href.split('?')[0].split('#')[0].split('/').filter((segment) => segment !== '');
+
+  return segments.length === 0 ? '' : segments[segments.length - 1];
+}
+
+/**
+ * The ids of the projects an answer's rows nest under that the answer does not carry.
+ *
+ * A `typeahead` search answers with the projects the term matches and nothing else, so every ancestor
+ * of a match is missing and the row it belongs to would be shown at the top level with no project above
+ * it. The Angular list service reads the same relation for the same reason
+ * (`SearchableProjectListService#extractAncestors`), skipping the undisclosed ancestor a user may not
+ * see and every ancestor the answer already holds.
+ */
+function missingAncestorIds(projects:ProjectResource[]):string[] {
+  const known = new Set(projects.map((project) => selfHref(project)));
+  const missing = new Set<string>();
+
+  projects.forEach((project) => {
+    ancestorHrefs(project).forEach((href) => {
+      if (href === UNDISCLOSED_ANCESTOR_HREF || known.has(href)) {
+        return;
+      }
+
+      const id = hrefId(href);
+
+      if (id !== '') {
+        missing.add(id);
+      }
+    });
+  });
+
+  return [...missing];
+}
+
+/** Two answers of the collection as one list, each project once and in the order it first arrived. */
+function mergeProjects(primary:ProjectResource[], extra:ProjectResource[]):ProjectResource[] {
+  const merged = [...primary];
+  const known = new Set(primary.map((project) => selfHref(project)));
+
+  extra.forEach((project) => {
+    const href = selfHref(project);
+
+    if (href === '' || known.has(href)) {
+      return;
+    }
+
+    known.add(href);
+    merged.push(project);
+  });
+
+  return merged;
 }
 
 /** One project of the fetched collection as a tree node, before it is nested. */
@@ -738,8 +871,9 @@ export function ProjectInclude({
   const [includeSubprojects, setIncludeSubprojects] = useState(includeSubprojectsProp);
   const [search, setSearch] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
-  const [loadedProjects, setLoadedProjects] = useState<ProjectResource[]>();
+  const [listing, setListing] = useState<LoadedListing>();
   const [fetching, setFetching] = useState(false);
+  const [pageProjectHref, setPageProjectHref] = useState('');
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -752,9 +886,16 @@ export function ProjectInclude({
   const selfLoading = projectsProp === undefined && onLoadProjects === undefined;
 
   const allProjects = useMemo<ProjectResource[]>(
-    () => projectsProp ?? loadedProjects ?? [],
-    [projectsProp, loadedProjects],
+    () => projectsProp ?? listing?.projects ?? [],
+    [projectsProp, listing],
   );
+
+  // The term the rows on screen are filtered by. A list this control loaded is filtered by the term it
+  // was loaded for, not by what is in the field: clearing the field shows the rows of the last answer
+  // until the next one arrives, which is how the Angular control renders — its rows follow its debounced
+  // search stream rather than the input, and the page object reads them between a search and its answer.
+  // A list the view supplies is filtered as the user types, because there is no answer to wait for.
+  const listedSearch = projectsProp !== undefined ? search : (listing?.term ?? search);
 
   // A dropdown closed without Apply forgets the selection it was working on: only what
   // the user applied reaches the view, and only that is shown afterwards.
@@ -802,13 +943,19 @@ export function ProjectInclude({
     // One request per term, debounced as the Angular service debounces its search
     // stream; the cleanup cancels both the wait and a request already in flight.
     const controller = new AbortController();
-    setFetching(true);
 
     const timer = window.setTimeout(() => {
-      void apiGet<unknown>(projectsCollectionUrl(search), { signal: controller.signal })
-        .then((document) => {
+      // The list reports itself as loading from the moment its request is issued, which is after the
+      // debounce, exactly as the Angular control reports it from its debounced search stream
+      // (`SearchableProjectListService#queriedSearchText$`). Reporting it from the keystroke instead
+      // would hide the rows of the previous term for the whole debounce, and the rows on screen at that
+      // moment are what the page object reads between a search and its answer.
+      setFetching(true);
+
+      loadProjects(search, controller.signal)
+        .then((projects) => {
           if (!controller.signal.aborted) {
-            setLoadedProjects(extractCollection<ProjectResource>(document));
+            setListing({ term: search, projects });
           }
         })
         .catch((error:unknown) => {
@@ -818,7 +965,7 @@ export function ProjectInclude({
 
           // The list failed, not the toolbar: the trigger and the badge keep working
           // and the failure is reported once, in the API's own words.
-          setLoadedProjects([]);
+          setListing({ term: search, projects: [] });
           toast.showApiError(error, t('js.hal.error.general'));
         })
         .finally(() => {
@@ -885,9 +1032,45 @@ export function ProjectInclude({
       : [...current, href]));
   }, []);
 
+  // The href the fetched collection names the page's own project by. It is remembered in `pageProjectHref`
+  // because a search narrows the collection to its matches and the page's project is usually not one of
+  // them.
+  const listedPageProjectHref = useMemo(() => {
+    const pageProject = allProjects.find((project) => isCurrentProject(project, currentProjectId));
+
+    return pageProject === undefined ? '' : selfHref(pageProject);
+  }, [allProjects, currentProjectId]);
+
+  useEffect(() => {
+    if (listedPageProjectHref !== '') {
+      setPageProjectHref(listedPageProjectHref);
+    }
+  }, [listedPageProjectHref]);
+
+  /**
+   * The selection the control counts, draws checked and applies.
+   *
+   * The page's own project belongs in it whether or not the user ticked it and whether or not the
+   * collection currently carries its row: the Angular control reads it from the query rather than from
+   * the list and always keeps it in the filter (`projectsInFilter$` appends it, `clearSelection` returns
+   * to it), which is what makes the badge count it and what keeps a narrowed search from writing a
+   * filter that leaves the page's project out. A href naming that project is kept where the selection
+   * already holds it and appended when it does not, so the two cannot be counted or written twice and
+   * the order the user chose survives.
+   */
+  const appliedHrefs = useMemo(() => {
+    const pageId = hrefId(pageProjectHref);
+
+    if (pageId === '' || selection.some((href) => hrefId(href) === pageId)) {
+      return [...selection];
+    }
+
+    return [...selection, pageProjectHref];
+  }, [selection, pageProjectHref]);
+
   const selectionSet = useMemo(
-    () => resolveSelection(allProjects, selection, currentProjectId),
-    [allProjects, selection, currentProjectId],
+    () => resolveSelection(allProjects, appliedHrefs, currentProjectId),
+    [allProjects, appliedHrefs, currentProjectId],
   );
 
   const rowContext = useMemo<RowContext>(() => ({
@@ -899,18 +1082,12 @@ export function ProjectInclude({
 
   const visibleProjects = useMemo(() => buildVisibleTree({
     projects: allProjects,
-    selectedHrefs: selection,
+    selectedHrefs: appliedHrefs,
     currentProjectId,
     displayMode,
     includeSubprojects,
-    search,
-  }), [allProjects, selection, currentProjectId, displayMode, includeSubprojects, search]);
-
-  const currentProjectHref = useMemo(() => {
-    const currentProject = allProjects.find((project) => isCurrentProject(project, currentProjectId));
-
-    return currentProject === undefined ? '' : selfHref(currentProject);
-  }, [allProjects, currentProjectId]);
+    search: listedSearch,
+  }), [allProjects, appliedHrefs, currentProjectId, displayMode, includeSubprojects, listedSearch]);
 
   const toggleOpen = useCallback(():void => {
     if (opened) {
@@ -924,27 +1101,42 @@ export function ProjectInclude({
     loadAsked.current = false;
     setSelection([...selectedProjectHrefs]);
     setDisplayMode('all');
+
+    // The list is needed the moment the dropdown opens, so its skeleton stands in for it from the first
+    // paint: the Angular `toggleOpen` reports loading before its own request is made, and a control that
+    // loads the collection itself is the only one that has a request to report.
+    if (selfLoading) {
+      setFetching(true);
+    }
+
     setOpened(true);
-  }, [opened, closeDropdown, selectedProjectHrefs]);
+  }, [opened, closeDropdown, selectedProjectHrefs, selfLoading]);
 
   const applySelection = useCallback(():void => {
-    const applied = [...selection];
+    // The selection the badge counts is the one applied: the user's own projects plus the page's
+    // project, which the view writes into the query's filter alongside them.
+    const applied = [...selectionSet];
 
     appliedSelection.current = applied;
     onApply({ projectHrefs: applied, includeSubprojects });
     setOpened(false);
-  }, [onApply, selection, includeSubprojects]);
+  }, [onApply, selectionSet, includeSubprojects]);
 
   const clearSelection = useCallback(():void => {
-    setSelection(currentProjectHref === '' ? [] : [currentProjectHref]);
-  }, [currentProjectHref]);
+    setSelection(pageProjectHref === '' ? [] : [pageProjectHref]);
+  }, [pageProjectHref]);
 
   const onSubmit = (event:FormEvent<HTMLFormElement>):void => {
     event.preventDefault();
     applySelection();
   };
 
-  const isLoading = viewLoading || (opened && selfLoading && fetching);
+  // Only the list's own loading hides it: the request this control issues when it loads the
+  // collection itself, or the fetch the view reports while it supplies the list. The page's own
+  // query is not this control's loading — the calendar page names no query in its URL, so no query
+  // document ever arrives there — and treating it as one left the dropdown on its skeleton for as
+  // long as the page was open, with the list, its no-results state and both actions unreachable.
+  const isLoading = opened && (selfLoading ? fetching : viewLoading);
 
   return (
     <div className="op-project-include">
@@ -961,7 +1153,7 @@ export function ProjectInclude({
         <Octicon paths={INCLUDE_PROJECTS_ICON_PATHS} />
         <span className="button--text">
           {t('js.include_projects.toggle_title')}
-          <span className="badge">{selection.length || 1}</span>
+          <span className="badge">{selectionSet.size || 1}</span>
         </span>
         <Octicon paths={[TRIANGLE_DOWN_ICON_PATH]} />
       </button>

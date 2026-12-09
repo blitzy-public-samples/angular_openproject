@@ -25,8 +25,11 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
+import type { FrameElement } from '@hotwired/turbo';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentType, ReactElement } from 'react';
+import { apiPost } from '../api/client';
+import { queryPath, viewsPath } from '../api/endpoints';
 import { findLink } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import type { BreadcrumbItem } from '../chrome/Breadcrumb';
@@ -39,7 +42,8 @@ import { useI18n } from '../i18n/useI18n';
 import { serializeQueryProps } from '../query/useQueryProps';
 import type { QueryProps } from '../query/useQueryProps';
 import { useQueryResource } from '../query/useQueryResource';
-import { readUrlState } from '../query/useUrlState';
+import { readUrlState, turboNavigation } from '../query/useUrlState';
+import type { NavigationPort } from '../query/useUrlState';
 import { FullCalendarView } from './FullCalendarView';
 
 /*
@@ -106,6 +110,14 @@ export interface CalendarViewProps {
    * real calendar.
    */
   calendar?:ComponentType<CalendarAreaProps>;
+
+  /**
+   * The navigation the page leaves itself with. Defaults to a Turbo visit of the full document, which is
+   * the one place this page leaves its own address: deleting the calendar it shows. The knob exists so that
+   * departure can be observed without a spec navigating the document it runs in, the way the query hooks
+   * take the same port.
+   */
+  navigation?:NavigationPort;
 }
 
 /** The title the calendar page shows, and the one `Pages::Calendar#expect_title` defaults to. */
@@ -119,6 +131,22 @@ const GENERIC_ERROR_KEY = 'js.error.internal';
 
 /** The URL parameter the query settings travel in, shared with the Angular views these replace. */
 const QUERY_PROPS_PARAM = 'query_props';
+
+/**
+ * The query identifier the list-based pages of the Angular views carry in the query string. A view page
+ * names its query in its path instead, so a save removes this parameter rather than writing it.
+ */
+const QUERY_ID_PARAM = 'query_id';
+
+/** The literal path segment the module's unsaved view is served under, as `readUrlState` knows it. */
+const UNSAVED_QUERY_SEGMENT = 'new';
+
+/** The path segment the page's query id sits behind: `…/calendars/<id>`, with anything after it kept. */
+const CALENDAR_QUERY_SEGMENT = /(\/calendars\/)[^/?]+/;
+
+/** The Turbo frame Rails renders the calendar list into, and the parameter it marks its entry by. */
+const SIDE_MENU_FRAME_ID = 'calendar_sidemenu';
+const SIDE_MENU_QUERY_PARAM = 'id';
 
 /**
  * The path segment a split view opens under. A write issued from inside one must not add a history
@@ -141,6 +169,18 @@ const SPLIT_PARTITION = '-split';
 const UPDATE_REL = 'update';
 const DELETE_REL = 'delete';
 const ICAL_REL = 'icalUrl';
+
+/** The relation a document names its own address by, which the view that files a query points back at. */
+const SELF_REL = 'self';
+
+/**
+ * The view type the calendar module registers and its own list is built from
+ * (`add_view :WorkPackagesCalendar`). A query is listed by the module once a view of this type points at it.
+ */
+const CALENDAR_VIEW_TYPE = 'work_packages_calendar';
+
+/** What a write the page could not complete reports when the API's own wording is unavailable. */
+const SAVE_FAILURE_KEY = 'js.hal.error.general';
 
 /**
  * Where `readUrlState` looks for a calendar's query id: the path segment after `calendars`. A path that
@@ -220,6 +260,108 @@ function adoptAttributeQueryId(queryId:string):void {
 }
 
 /**
+ * File a saved query under the calendar module's list of views.
+ *
+ * The module's list is built from the queries a view of its own type points at (`Calendar::Menu#base_query`
+ * joins them and filters on the type), so a calendar created from this page is stored and yet unlisted until
+ * that record exists. The replaced page made the same write, right after creating the query and before it
+ * re-read the list, which is why this is a request of its own rather than part of the save.
+ */
+async function fileQueryUnderCalendarList(
+  saved:HalResourceShape|undefined,
+  queryId:string,
+):Promise<void> {
+  const self = findLink(saved, SELF_REL)?.href;
+  const queryHref = typeof self === 'string' && self.trim() !== '' ? self : queryPath(queryId);
+
+  await apiPost(viewsPath(CALENDAR_VIEW_TYPE), { _links: { query: { href: queryHref } } });
+}
+
+/** The identifier of a stored document, or `undefined` when it carries none. */
+function documentIdOf(resource:HalResourceShape|undefined):string|undefined {
+  const value = (resource as Record<string, unknown>|undefined)?.id;
+
+  if (typeof value === 'string' && value !== '') {
+    return value;
+  }
+
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined;
+}
+
+/**
+ * Take the page to the query a save has just written, the way the replaced list service does.
+ *
+ * A calendar page names its query in its path, so the query that was just created or written becomes the
+ * address the page shows: the id replaces the segment the query sits behind, and the settings and the query
+ * parameter leave it, because the document now carries them itself. Anything after that segment — an open
+ * split view — and the date and the view the calendar wrote are kept, so the user stays where they were.
+ *
+ * A `pushState` with Turbo's restoration identifier rather than a visit: the page already shows the query it
+ * has just written, so re-rendering the document would only throw away the notice the save reports, and
+ * browser-back has to restore the page as Turbo expects.
+ */
+export function adoptSavedQuery(queryId:string, location:Location = window.location):void {
+  const url = new URL(location.href);
+
+  url.pathname = url.pathname.replace(CALENDAR_QUERY_SEGMENT, `$1${encodeURIComponent(queryId)}`);
+  url.searchParams.delete(QUERY_ID_PARAM);
+  url.searchParams.delete(QUERY_PROPS_PARAM);
+
+  // A write that leaves the page where it already is — a rename of the stored calendar — adds no entry the
+  // user cannot tell apart from the one before it.
+  if (url.href === location.href) {
+    return;
+  }
+
+  window.history.pushState({ turbo: { restorationIdentifier: crypto.randomUUID() } }, '', url);
+}
+
+/**
+ * Re-read the Turbo frame Rails renders the calendar list into, asked for the query that is now selected.
+ *
+ * The list is server-rendered into `#calendar_sidemenu` and decides which entry is selected from the `id`
+ * the frame was requested with (`Calendar::Menu#selected?`), so a calendar created or renamed in the view
+ * reaches the list only by asking the frame for it again. This is the reload the replaced page's
+ * `SubmenuService` performs: rewriting the frame's `src` makes Turbo fetch it, and a frame that already
+ * shows the address it is asked for is reloaded instead.
+ *
+ * A page that renders no such frame — a global calendar, or a build without the module menu — is left
+ * alone rather than given a frame of its own.
+ */
+export function reloadSideMenu(queryId:string):void {
+  const frame = document.getElementById(SIDE_MENU_FRAME_ID) as FrameElement|null;
+  const source = frame?.getAttribute('src');
+
+  if (frame === null || source === null || source === undefined) {
+    return;
+  }
+
+  const wanted = `${new URL(source, window.location.origin).pathname}`
+    + `?${SIDE_MENU_QUERY_PARAM}=${encodeURIComponent(queryId)}`;
+
+  if (source === wanted) {
+    void frame.reload();
+
+    return;
+  }
+
+  frame.setAttribute('src', wanted);
+}
+
+/**
+ * The address of the module's unsaved calendar: the same page with its query segment replaced by `new` and
+ * none of the settings, which is the page the replaced view returned to once the query it showed was gone.
+ */
+export function unsavedQueryUrl(location:Location = window.location):string {
+  const url = new URL(location.href);
+
+  url.pathname = url.pathname.replace(CALENDAR_QUERY_SEGMENT, `$1${UNSAVED_QUERY_SEGMENT}`);
+  url.search = '';
+
+  return url.href;
+}
+
+/**
  * The breadcrumb of the calendar page: the project, the calendar list and the page itself, or the page
  * alone on a global, project-less page.
  *
@@ -260,6 +402,7 @@ function calendarBreadcrumbItems(
 function CalendarPage({
   queryId,
   calendar: CalendarArea = FullCalendarView,
+  navigation = turboNavigation,
 }:CalendarViewProps):ReactElement {
   const { t } = useI18n();
   const { project } = usePageContext();
@@ -316,6 +459,58 @@ function CalendarPage({
     refetch();
   }, [refetch]);
 
+  /**
+   * Follow the query a save wrote: the page adopts it, and the calendar list is re-read for it.
+   *
+   * A save that created the query is filed under the module's list of views first, because the list is
+   * built from those views and would otherwise answer without the calendar the user just created.
+   *
+   * The settings the URL carried have become the stored query's own — a save projects them onto the form and
+   * the document that answers carries them — so the page renders the document from here on rather than the
+   * settings it had applied, which is also what withdraws the save button: that button belongs to settings
+   * the URL carries, and the URL carries none once the query has been written.
+   *
+   * The re-read asks for the document the API answered the write with, which is what brings the stored
+   * name into the title, the stored query's relations into the settings menu, and the events the calendar
+   * draws in step with the query that was just saved.
+   */
+  const handleQuerySaved = useCallback((saved?:HalResourceShape):void => {
+    const savedQueryId = documentIdOf(saved);
+    // A save that created a query leaves this page's own document behind: the write answered with an
+    // identifier the page was not showing, and a calendar the module does not list yet is what it is.
+    const created = savedQueryId !== undefined && savedQueryId !== documentIdOf(query);
+    const filed = created
+      ? fileQueryUnderCalendarList(saved, savedQueryId).catch((error:unknown) => {
+        // The calendar is stored either way, so the failed filing is reported in the API's own words rather
+        // than the save being reported as unsuccessful.
+        toast.showApiError(error, t(SAVE_FAILURE_KEY));
+      })
+      : Promise.resolve();
+
+    // The list is re-read once the query is filed, because it is built from the views: asking for it first
+    // would answer without the calendar that was just created.
+    void filed.then(() => {
+      if (savedQueryId !== undefined) {
+        adoptSavedQuery(savedQueryId);
+        reloadSideMenu(savedQueryId);
+      }
+
+      setAppliedProps(undefined);
+      refetch();
+    });
+  }, [query, refetch, t, toast]);
+
+  /**
+   * Follow the deletion of the query the page showed.
+   *
+   * The calendar that was deleted is the page's own address, so there is nothing here left to show: the
+   * module's unsaved calendar is, and Rails renders it as its own document. That is the page the replaced
+   * view returned to, and it is where the list of calendars is re-read without the deleted entry.
+   */
+  const handleQueryDeleted = useCallback(():void => {
+    navigation.visit(unsavedQueryUrl());
+  }, [navigation]);
+
   const title = t(TITLE_KEY);
   const breadcrumbItems = useMemo<BreadcrumbItem[]>(
     () => calendarBreadcrumbItems(title, t(CALENDAR_LIST_KEY), project),
@@ -330,22 +525,33 @@ function CalendarPage({
   const canDeleteQuery = publishedAction(query, DELETE_REL);
   const canShareCalendar = publishedAction(query, ICAL_REL);
 
+  // Sharing is offered once the document that decides it has arrived. API v3 answers the query's `icalUrl`
+  // relation for the queries it will mint a token for and says nothing before then, so a menu opened
+  // during the load could only offer the entry as closed: the replaced page built its entries after the
+  // query had loaded, and the press that opens the sharing dialog never fell in that window. Offering the
+  // entry from the moment the document exists keeps that order without changing what the document says.
+  const shareCalendarOffered = query !== undefined;
+
   return (
     <PageChrome
       title={title}
-      titleEditable={false}
+      // The calendar's title is a field the user renames the view in, exactly as it is on the replaced page:
+      // the query document publishes the action that writes it, and that relation is the whole decision. A
+      // query the server publishes no `update` for keeps the fixed label, which is the branch
+      // `Pages::Calendar#expect_title` selects on.
+      titleEditable={canUpdateQuery}
       breadcrumbItems={breadcrumbItems}
       query={query}
       queryProps={appliedProps}
       hiddenFilters={HIDDEN_FILTERS}
       canUpdateQuery={canUpdateQuery}
       canDeleteQuery={canDeleteQuery}
-      showCalendarSharing
+      showCalendarSharing={shareCalendarOffered}
       canShareCalendar={canShareCalendar}
       partition={SPLIT_PARTITION}
       onFiltersChange={handleFiltersChange}
-      onQuerySaved={refetch}
-      onQueryDeleted={refetch}
+      onQuerySaved={handleQuerySaved}
+      onQueryDeleted={handleQueryDeleted}
     >
       <LoadingSkeleton loading={isLoading} />
       <CalendarArea projectId={project?.id} queryProps={appliedProps} />

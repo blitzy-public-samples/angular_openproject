@@ -34,9 +34,10 @@ import type { HalLink } from './hal';
  * The endpoint module is the only producer of URLs in the React planning tree,
  * so this spec is the executable record of the closed set it covers: an exported
  * builder cannot be added, renamed or re-encoded without a failure here. The
- * fifteen endpoints the Angular views call are exactly the fifteen rows the
- * module answers — the saved query and the default query, the two query paths
- * that carry a HAL action (the save form and the iCal action), the work package
+ * sixteen endpoints the Angular views call are exactly the sixteen rows the
+ * module answers — the saved query and the default query, the three query paths
+ * that carry a HAL action or file the created query (the save form, the iCal
+ * action and the view of the page's module), the work package
  * collection, form, resource and schema, the working week and non-working days,
  * the principal and user autocompletes, the status list, the application
  * configuration and the meetings.
@@ -79,7 +80,7 @@ const ICAL_TEMPLATE = `${ICAL_HREF}{?token_name}`;
 type PathCase = [label:string, actual:string, expected:string];
 
 /**
- * Everything the module exports at runtime, and nothing else: the fourteen API
+ * Everything the module exports at runtime, and nothing else: the fifteen API
  * builders and the base they are rooted at, the filter and query-string
  * encoders, and the two functions that hand a HAL href back or expand it.
  */
@@ -98,6 +99,7 @@ const EXPORTED_NAMES:string[] = [
   'sameOriginHref',
   'statusesPath',
   'usersPath',
+  'viewsPath',
   'weekDaysPath',
   'workPackageFormPath',
   'workPackagePath',
@@ -163,6 +165,11 @@ const API_PATH_CASES:PathCase[] = [
     'the query form the save actions are built from',
     endpoints.queryFormPath(),
     '/api/v3/queries/form',
+  ],
+  [
+    'the view that files a created calendar query under the module list',
+    endpoints.viewsPath('work_packages_calendar'),
+    '/api/v3/views/work_packages_calendar',
   ],
   [
     'the iCal sharing action as the API publishes it',

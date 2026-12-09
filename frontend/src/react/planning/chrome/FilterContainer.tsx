@@ -29,13 +29,13 @@ import {
   useCallback, useEffect, useMemo, useRef, useState,
 } from 'react';
 import type { ChangeEvent, ReactElement } from 'react';
-import { apiGet } from '../api/client';
-import { sameOriginHref } from '../api/endpoints';
+import { apiPost } from '../api/client';
+import { queryFormPath, sameOriginHref } from '../api/endpoints';
 import { extractCollection, extractEmbedded, findLink } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import { useI18n } from '../i18n/useI18n';
 import type { QueryProps, QueryPropsFilter } from '../query/useQueryProps';
-import { FilterValue } from './FilterValue';
+import { FilterValue, operatorNeedsValues } from './FilterValue';
 import type { FilterValueChange } from './FilterValue';
 
 /*
@@ -52,22 +52,28 @@ import type { FilterValueChange } from './FilterValue';
  * - The search row writes the `search` filter of the query payload, debounced as the Angular
  *   component debounces it, and removes the filter when the term empties.
  * - One `FilterValue` row per applied filter, which renders the row and its editors itself.
- * - The add-filter row, which offers the filters the query schema publishes and the query does not
+ * - The add-filter row, which offers the filters the query form publishes and the query does not
  *   use yet. Its list is an `<opce-autocompleter>`: the specs select from ng-select markup, so the
- *   element that produces it is hosted rather than reproduced. Angular elements read their inputs
- *   once, when they are created, so the element is remounted whenever the list it offers changes.
+ *   element that produces it is hosted rather than reproduced. The element reads its attributes once,
+ *   when Angular creates the component behind it, so the list it offers is afterwards written back as
+ *   a property — the same input through the API a custom element exposes — and never by replacing the
+ *   element: a replacement closes the dropdown the user is in the middle of selecting from.
  *
  * The container never decides which filters a view hides, never writes a URL and never counts the
  * filters: the view passes the hidden list, owns navigation, and shows the count. It reports a
  * change as the next `QueryProps` and lets the view persist it, which is also what makes a refused
- * write roll back in one place.
+ * write roll back in one place. A change is reported once every filter it leaves behind can be
+ * written: a filter that was just added demands a value it does not hold yet, and the API refuses a
+ * query over one such filter, so the row of that filter is shown while the set is held.
  *
- * The applied filters come from the query document's `_embedded.filters`; the filters that can still
- * be added come from the query schema the document links to. That document is read here, once per
- * query, with its own `AbortController` rather than through a cache key: no other component wants a
- * filter schema, and the same shape of read happens per row inside `FilterValue`. A failed read is
- * not an error state of the panel — the applied filters still render and the add-filter row is
- * offered empty — because the messaging belongs to the view's toast, not to a container.
+ * The applied filters come from the query document's top-level `filters` array. The schemas of the
+ * filters — which can be added, the operators each allows and where its values come from — come from
+ * the query's form, which is the one document the API renders them into: both schema endpoints answer
+ * with `form_embedded: false` and so publish no allowed values at all. The form is read here, once per
+ * query, with its own `AbortController` rather than through a cache key, and each row is handed the
+ * schema the form published for it. A failed read is not an error state of the panel — the applied
+ * filters still render and the add-filter row is offered empty — because the messaging belongs to the
+ * view's toast, not to a container.
  */
 
 /** The container the filter page object selects the panel by. */
@@ -90,6 +96,19 @@ const ADD_FILTER_ID = 'add_filter_select';
 const ADD_FILTER_CLASS = 'add_filter_select';
 /** The relation the query schema embeds its per-filter schemas under. */
 const FILTER_SCHEMAS_RELATION = 'filtersSchemas';
+/** The collection the API publishes the filter instances under. */
+const FILTERS_HREF = '/api/v3/queries/filters';
+/** The collection the API publishes the operators under. */
+const OPERATORS_HREF = '/api/v3/queries/operators';
+/** The relation the query document names its form by, which is the document the filter schemas come from. */
+const FORM_REL = 'update';
+/** The relation the query form embeds its schema under. */
+const FORM_SCHEMA_RELATION = 'schema';
+/**
+ * The name the form is given when the query carries none of its own, so the API answers a document it
+ * considers valid. It is the placeholder the replaced implementation and the save path both send.
+ */
+const FORM_PLACEHOLDER_NAME = '!!!__O__O__!!!';
 /** The octicon glyph of the close control of the panel. */
 const CLOSE_ICON_PATH = 'M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.75.75 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.75.75 0 0 1-.734-.215L8 9.06l-3.22 3.22a.75.75 0 0 1-1.042-.018.75.75 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06';
 
@@ -155,12 +174,62 @@ interface CandidateFilter {
   operator:string;
 }
 
+/** One entry of the list the add-filter row's picker offers, as the hosted element carries it. */
+interface PickerItem {
+  id:string;
+  name:string;
+}
+
+/**
+ * The hosted add-filter picker, as a custom element exposes its inputs as properties.
+ *
+ * `items` is the list it offers and `model` the entry it currently shows as selected. Writing them
+ * after the element has been created is the documented way to change an input of a custom element, and
+ * it is the one the replaced ng-select used, where the list and the selection were plain bindings.
+ */
+interface HostedPicker extends HTMLElement {
+  /** The filters the picker offers. */
+  items?:PickerItem[];
+  /** The filter the picker shows as selected, or `null` for none. */
+  model?:PickerItem|null;
+}
+
+/** The filters the query form publishes: the ones that can be added, and each one's schema. */
+interface FilterSchemas {
+  /** The filters that can be added, ordered the way the list shows them. */
+  candidates:CandidateFilter[];
+  /** The schema document of each filter, by the id the query payload names it by. */
+  byFilter:Map<string, HalResourceShape>;
+}
+
+/** One filter the form publishes: the entry the list offers, and the schema a row reads it from. */
+interface PublishedFilter {
+  candidate:CandidateFilter;
+  document:HalResourceShape;
+}
+
+/** The schemas of a form that publishes none, or of a read that could not be answered. */
+function emptyFilterSchemas():FilterSchemas {
+  return { candidates: [], byFilter: new Map() };
+}
+
 /** One applied filter: its payload name, and the document that carries the row's own links. */
 interface AppliedFilter {
   /** The id the query payload names the filter by. */
   id:string;
   /** The filter instance document, handed to the row unchanged. */
   document:HalResourceShape;
+}
+
+/**
+ * The filter instance document the panel writes for a filter the query does not carry yet.
+ *
+ * Its members are the ones a row reads off an instance: the name it shows, the values it edits, and
+ * the links naming the filter, its operator and its schema.
+ */
+interface StandInFilter extends HalResourceShape {
+  name:string;
+  values:unknown[];
 }
 
 /**
@@ -187,9 +256,8 @@ export function FilterContainer({
   );
 
   const applied = useMemo(() => appliedFilters(query), [query]);
-  const candidates = useCandidateFilters(query);
+  const { candidates, byFilter } = useFilterSchemas(query);
   const published = useMemo(() => new Set(candidates.map((candidate) => candidate.id)), [candidates]);
-
   // The list an edit writes from: the settings the view holds, or, while the URL carries none, the
   // filters the query document was loaded with. Both are needed, because a saved query opens with
   // its filters in the document and an edited one carries them in the URL.
@@ -198,21 +266,67 @@ export function FilterContainer({
     [applied, queryProps],
   );
 
-  const rows = useMemo(
-    () => applied.filter((entry) => !hidden.has(entry.id)
-      && !isTemplated(entry.document)
-      // A filter the schema no longer publishes is dropped once the schema has arrived. While the
-      // schema is loading, or after its read failed, the applied filters still render.
-      && (published.size === 0 || published.has(entry.id))),
+  // The filters the panel shows, which is that list plus the edits the view has not been told about.
+  // An edit that leaves a filter unfilled — a filter that was just added demands a value it does not
+  // hold yet — stays here: the API refuses a query as a whole over one such filter, so writing it
+  // would drop the rows the user is working on and report the refusal instead. Holding the set back
+  // is the guard the replaced panel puts on the same edit (`WpTableFiltersService#replaceIfComplete`),
+  // and the row of the filter being filled in shows at once, as it does there.
+  const [draft, setDraft] = useState<QueryPropsFilter[]|null>(null);
+
+  const current = draft ?? baseline;
+
+  // A document that arrives is the set of filters the query holds now, and the panel follows it from
+  // then on: the draft was written to the view by then, or the view was asked for another query and
+  // the panel shows that one rather than the edits made for the query before.
+  useEffect(() => {
+    if (query !== undefined) {
+      setDraft(null);
+    }
+  }, [query]);
+
+  /** The label of each filter the form publishes, which is the name a stand-in row shows. */
+  const labels = useMemo(
+    () => new Map(candidates.map((candidate) => [candidate.id, candidate.name])),
+    [candidates],
+  );
+
+  const documentRows = useMemo(
+    () => applied.filter((entry) => rowVisible(entry.id, hidden, published)
+      && !isTemplated(entry.document)),
     [applied, hidden, published],
   );
+
+  // While the panel holds edits of its own, its rows follow those: a filter the edit added has no row
+  // of the query yet, and one the edit removed keeps none.
+  const rows = useMemo<AppliedFilter[]>(() => {
+    if (draft === null) {
+      return documentRows;
+    }
+
+    const held = new Set(draft.map((filter) => filter.n));
+    const documented = new Set(applied.map((entry) => entry.id));
+
+    return [
+      ...documentRows.filter((row) => held.has(row.id)),
+      // A filter the query does not carry yet renders from the set the panel holds, until the query
+      // that carries it arrives and describes it — the filter that was just added, and, while a reload
+      // is in flight, every row the panel shows, so that the row a user is typing in is not torn down
+      // under the keystrokes. Its own schema is the one the form published for it, so the row needs no
+      // request of its own.
+      ...draft
+        .filter((filter) => !documented.has(filter.n) && byFilter.has(filter.n)
+          && rowVisible(filter.n, hidden, published))
+        .map((filter) => ({ id: filter.n, document: standInFilter(filter, labels.get(filter.n)) })),
+    ];
+  }, [applied, byFilter, documentRows, draft, hidden, labels, published]);
 
   const used = useMemo(
     () => new Set([
       ...applied.map((entry) => entry.id),
-      ...(queryProps?.f ?? []).map((filter) => filter.n),
+      ...current.map((filter) => filter.n),
     ]),
-    [applied, queryProps],
+    [applied, current],
   );
 
   const remaining = useMemo(
@@ -229,13 +343,26 @@ export function FilterContainer({
     onFiltersChange({ ...queryProps, f: filters });
   }, [onFiltersChange, queryProps]);
 
+  /**
+   * Applies an edit of the panel: the row shows at once, and the view is told once every filter of the
+   * set can be written. A set that still holds an unfilled filter stays in the draft, because the API
+   * refuses such a query as a whole and the view could only report that refusal over the rows.
+   */
+  const commit = useCallback((filters:QueryPropsFilter[]) => {
+    setDraft(filters);
+
+    if (isComplete(filters, byFilter)) {
+      emit(filters);
+    }
+  }, [byFilter, emit]);
+
   const changeFilter = useCallback((name:string, change:FilterValueChange) => {
-    emit(upsertFilter(baseline, name, change));
-  }, [baseline, emit]);
+    commit(upsertFilter(current, name, change));
+  }, [commit, current]);
 
   const removeFilter = useCallback((name:string) => {
-    emit(baseline.filter((filter) => filter.n !== name));
-  }, [baseline, emit]);
+    commit(current.filter((filter) => filter.n !== name));
+  }, [commit, current]);
 
   const addFilter = useCallback((candidate:CandidateFilter) => {
     if (candidate.operator === '') {
@@ -245,35 +372,70 @@ export function FilterContainer({
     }
 
     setFocused(candidate.id);
-    emit(upsertFilter(baseline, candidate.id, { operator: candidate.operator, values: [] }));
-  }, [baseline, emit]);
+    commit(upsertFilter(current, candidate.id, { operator: candidate.operator, values: [] }));
+  }, [commit, current]);
+
+  // The element the add-filter row hosts, held so the list it offers can be written back to it.
+  const pickerRef = useRef<HostedPicker|null>(null);
 
   const selectCandidate = useCallback((detail:unknown) => {
     const id = idOf(detail);
     const candidate = remaining.find((entry) => entry.id === id);
 
-    if (candidate !== undefined) {
-      addFilter(candidate);
-    }
-  }, [addFilter, remaining]);
-
-  const completer = useCustomElementEvent<HTMLElement>('change', selectCandidate);
-
-  const searchTerm = useMemo(() => searchValueOf(baseline), [baseline]);
-
-  const changeSearchTerm = useCallback((term:string) => {
-    if (term === searchValueOf(baseline)) {
+    if (candidate === undefined) {
       return;
     }
 
-    emit(term === ''
-      ? baseline.filter((filter) => filter.n !== SEARCH_FILTER)
-      : upsertFilter(baseline, SEARCH_FILTER, { operator: SEARCH_OPERATOR, values: [term] }));
-  }, [baseline, emit]);
+    addFilter(candidate);
+
+    // The picker keeps the filter it just reported as its own value; the replaced ng-select cleared it
+    // as soon as the filter was added, so the next one is added from an empty field here as well.
+    const picker = pickerRef.current;
+
+    if (picker !== null) {
+      picker.model = null;
+    }
+  }, [addFilter, remaining]);
+
+  const completer = useCustomElementEvent<HostedPicker>('change', selectCandidate);
+
+  const attachPicker = useCallback((node:HostedPicker|null) => {
+    pickerRef.current = node;
+    completer.ref(node);
+  }, [completer.ref]);
+
+  // The list the picker offers, in the shape its entries carry: the filter's payload name and the label
+  // the user reads and the specs search for. It is the same list the row rendered from `remaining`.
+  const offered = useMemo(
+    () => remaining.map((candidate):PickerItem => ({ id: candidate.id, name: candidate.name })),
+    [remaining],
+  );
+
+  // A filter that was added is offered no longer, and the element is told so through its `items` input
+  // rather than by being replaced: replacing it would destroy the dropdown a selection is made in.
+  useEffect(() => {
+    const picker = pickerRef.current;
+
+    if (picker !== null) {
+      picker.items = offered;
+    }
+  }, [offered]);
+
+  const searchTerm = useMemo(() => searchValueOf(current), [current]);
+
+  const changeSearchTerm = useCallback((term:string) => {
+    if (term === searchValueOf(current)) {
+      return;
+    }
+
+    commit(term === ''
+      ? current.filter((filter) => filter.n !== SEARCH_FILTER)
+      : upsertFilter(current, SEARCH_FILTER, { operator: SEARCH_OPERATOR, values: [term] }));
+  }, [commit, current]);
 
   // The second separator appears between the applied filters and the add-filter row only while the
   // search filter is in force, which is the condition the Angular component computes.
-  const separated = rows.length > 0 && applied.some((entry) => entry.id === SEARCH_FILTER);
+  const separated = rows.length > 0 && current.some((filter) => filter.n === SEARCH_FILTER);
 
   const closeControl = onCloseRequest === undefined ? null : (
     <button
@@ -326,10 +488,13 @@ export function FilterContainer({
 
               <li className="advanced-filters--spacer" />
 
+              {/* Each row is handed the schema the query form published for its filter: that is the
+                  document that carries the operators the filter allows and the source of its values. */}
               {rows.map((entry) => (
                 <FilterValue
                   key={entry.id}
                   filter={entry.document}
+                  schema={byFilter.get(entry.id)}
                   shouldFocus={focused === entry.id}
                   onChange={(change:FilterValueChange) => changeFilter(entry.id, change)}
                   onRemove={() => removeFilter(entry.id)}
@@ -353,14 +518,15 @@ export function FilterContainer({
                   {`${t('js.work_packages.label_filter_add')} ${t('js.filter.description.text_open_filter')} ${t('js.filter.description.text_close_filter')}`}
                 </label>
                 <div className="advanced-filters--add-filter-value">
-                  {/* Keyed by the list it offers: a hosted element reads its inputs once, so a new
-                      list — and the reset a selection needs — is a new element. */}
+                  {/* One element for the life of the row. Its list is written back as the `items`
+                      input whenever a filter is added, which is what the ng-select it wraps changed
+                      through a binding; replacing the element instead would close the dropdown a
+                      selection is being made in. */}
                   <opce-autocompleter
-                    key={remaining.map((candidate) => candidate.id).join(',')}
-                    ref={completer.ref}
+                    ref={attachPicker}
                     data-id={jsonAttribute(ADD_FILTER_ID)}
                     data-classes={jsonAttribute(ADD_FILTER_CLASS)}
-                    data-items={jsonAttribute(remaining.map((candidate) => ({ id: candidate.id, name: candidate.name })))}
+                    data-items={jsonAttribute(offered)}
                     data-bind-label={jsonAttribute('name')}
                     data-multiple="false"
                     data-clearable="true"
@@ -494,27 +660,41 @@ function useCustomElementEvent<T extends HTMLElement>(
 }
 
 /**
- * The filters the query schema publishes, read once per query document.
+ * The schemas of the filters the query form publishes, read once per query document.
  *
- * The address is the one the query document links to, so no URL is built here, and a query that
- * links to no schema simply offers no filter. A request in flight when the document changes is
- * aborted instead of resolving into a panel that no longer shows that query.
+ * The form is the only document that carries them usefully. The API inlines the operators a filter
+ * allows and the source of its values only while it renders a schema for a form (`SchemaRepresenter`
+ * sets `allowed_values` and `allowed_values_href` under `form_embedded`, and both schema endpoints
+ * answer with `form_embedded: false`), which is why the replaced implementation reads the form as well
+ * (`ApiV3QueryForm#load` -> `QueryFiltersService#setSchemas`).
+ *
+ * The address is the form the query document links to, so no URL is built here, and a document that
+ * links to none is read at the create form. A request in flight when the document changes is aborted
+ * instead of resolving into a panel that no longer shows that query.
  */
-function useCandidateFilters(query?:HalResourceShape):CandidateFilter[] {
-  const href = findLink(query, 'schema')?.href ?? null;
-  const [candidates, setCandidates] = useState<CandidateFilter[]>([]);
+function useFilterSchemas(query?:HalResourceShape):FilterSchemas {
+  const [schemas, setSchemas] = useState<FilterSchemas>(emptyFilterSchemas);
+  const address = formAddressOf(query);
+  const projectHref = findLink(query, 'project')?.href ?? null;
+  const queryName = readString(asRecord(query), 'name');
+  // A query with no name of its own is asked about under the placeholder, so the API answers a document
+  // it considers valid rather than one it reports a missing name for.
+  const name = queryName === undefined || queryName === '' ? FORM_PLACEHOLDER_NAME : queryName;
 
   useEffect(() => {
-    setCandidates([]);
-
-    if (href === null) {
+    if (address === null) {
+      // A document that is momentarily gone is a reload in flight, not another form: the schemas of the
+      // form the last document named still describe the filters the panel shows, and dropping them
+      // would take the value editors off the rows the user is editing, mid-edit.
       return undefined;
     }
+
+    setSchemas(emptyFilterSchemas());
 
     let target:string;
 
     try {
-      target = sameOriginHref(href, 'schema');
+      target = sameOriginHref(address, FORM_REL);
     } catch {
       return undefined;
     }
@@ -522,18 +702,18 @@ function useCandidateFilters(query?:HalResourceShape):CandidateFilter[] {
     const controller = new AbortController();
     let active = true;
 
-    apiGet<unknown>(target, { signal: controller.signal })
+    apiPost<unknown>(target, formBody(name, projectHref), { signal: controller.signal })
       .then((document) => {
         if (active) {
-          setCandidates(readCandidates(document));
+          setSchemas(readFilterSchemas(document));
         }
       })
       .catch(() => {
-        // A schema that cannot be read leaves the add-filter row empty rather than taking the panel
-        // down: the applied filters are what the view was opened for, and the messaging is the
-        // view's toast, not a container's.
+        // A form that cannot be read leaves the add-filter row empty and every row on the schema its
+        // own relation names, rather than taking the panel down: the applied filters are what the view
+        // was opened for, and the messaging is the view's toast, not a container's.
         if (active) {
-          setCandidates([]);
+          setSchemas(emptyFilterSchemas());
         }
       });
 
@@ -541,44 +721,113 @@ function useCandidateFilters(query?:HalResourceShape):CandidateFilter[] {
       active = false;
       controller.abort();
     };
-  }, [href]);
+  }, [address, name, projectHref]);
 
-  return candidates;
+  return schemas;
 }
 
-/** Reads the filters a query schema document publishes, sorted the way the list shows them. */
-function readCandidates(document:unknown):CandidateFilter[] {
-  let schemas:unknown[];
-
-  try {
-    schemas = extractCollection<unknown>(extractEmbedded<unknown>(document, FILTER_SCHEMAS_RELATION));
-  } catch {
-    return [];
+/** The address of the form the query document links to, or `null` while there is no document. */
+function formAddressOf(query?:HalResourceShape):string|null {
+  if (query === undefined) {
+    return null;
   }
 
-  return schemas
-    .map(readCandidate)
-    .filter((candidate):candidate is CandidateFilter => candidate !== undefined)
-    .sort(byName);
+  const link = findLink(query, FORM_REL);
+  const method = link?.method?.toLowerCase();
+
+  // A relation declaring another method is not the form that answers with a schema, and a query that
+  // publishes no form is read at the create form the save path posts to.
+  if (link !== undefined && typeof link.href === 'string' && (method === undefined || method === 'post')) {
+    return link.href;
+  }
+
+  return queryFormPath();
 }
 
-/** Reads one filter instance schema as a filter that can be added. */
+/** The payload the form is posted with: the name it is to project, and the query's project. */
+function formBody(name:string, projectHref:string|null):Record<string, unknown> {
+  const body:Record<string, unknown> = { name };
+
+  if (projectHref !== null && projectHref !== '') {
+    body._links = { project: { href: projectHref } };
+  }
+
+  return body;
+}
+
+/** Reads the filters a query form publishes: the ones that can be added, and each one's schema. */
+function readFilterSchemas(form:unknown):FilterSchemas {
+  let entries:unknown[];
+
+  try {
+    entries = extractCollection<unknown>(extractEmbedded<unknown>(
+      extractEmbedded<unknown>(form, FORM_SCHEMA_RELATION),
+      FILTER_SCHEMAS_RELATION,
+    ));
+  } catch {
+    return emptyFilterSchemas();
+  }
+
+  const published = entries
+    .map(readPublishedFilter)
+    .filter((entry):entry is PublishedFilter => entry !== undefined);
+
+  return {
+    candidates: published.map((entry) => entry.candidate).sort(byName),
+    byFilter: new Map(published.map((entry) => [entry.candidate.id, entry.document])),
+  };
+}
+
+/** One filter the form publishes: the entry the add-filter list offers, and the schema behind it. */
+function readPublishedFilter(entry:unknown):PublishedFilter|undefined {
+  const candidate = readCandidate(entry);
+
+  return candidate === undefined ? undefined : { candidate, document: entry as HalResourceShape };
+}
+
+/**
+ * Reads one filter instance schema as a filter that can be added.
+ *
+ * The filter the schema describes is published as the single allowed value of its own `filter`
+ * property — `filter._links.allowedValues[0]`, carrying the filter's link and its human name — so
+ * neither the element's own `_links` nor a `name` property names it.
+ */
 function readCandidate(entry:unknown):CandidateFilter|undefined {
   const schema = asRecord(entry);
-  const filterLink = asRecord(asRecord(schema?._links)?.filter);
+  const filterLink = allowedFilterLink(schema);
   const id = lastSegment(readString(filterLink, 'href'));
 
   if (id === '') {
     return undefined;
   }
 
-  const name = readString(filterLink, 'title') ?? readString(schema, 'name') ?? id;
+  const name = readString(filterLink, 'title') ?? id;
 
   return {
     id,
     name: name === '' ? id : name,
     operator: firstAllowedOperator(schema),
   };
+}
+
+/** The link of the one filter a filter instance schema describes. */
+function allowedFilterLink(schema:Record<string, unknown>|undefined):Record<string, unknown>|undefined {
+  const filter = asRecord(schema?.filter);
+  const allowed = asRecord(filter?._links)?.allowedValues;
+
+  if (Array.isArray(allowed) && allowed.length > 0) {
+    const first = asRecord(allowed[0]);
+
+    if (first !== undefined) {
+      return first;
+    }
+  }
+
+  // The API also embeds the filter resource beside that link, and its own `self` link names the same
+  // filter; the reader accepts either spelling of the one filter.
+  const embedded = asRecord(filter?._embedded)?.allowedValues;
+
+  return Array.isArray(embedded) ? asRecord(asRecord(asRecord(embedded[0])?._links)?.self) : undefined;
 }
 
 /**
@@ -601,22 +850,20 @@ function byName(left:CandidateFilter, right:CandidateFilter):number {
   return left.name < right.name ? -1 : 1;
 }
 
-/** The filters the query document carries, in the order the query lists them. */
+/**
+ * The filters the query document carries, in the order the query lists them.
+ *
+ * They are a top-level array of the document (`QueryRepresenter#filters`), not an embedded
+ * collection, so a reader that looked under `_embedded` would find no applied filter at all.
+ */
 function appliedFilters(query?:HalResourceShape):AppliedFilter[] {
-  if (query === undefined) {
+  const filters = asRecord(query)?.filters;
+
+  if (!Array.isArray(filters)) {
     return [];
   }
 
-  let elements:unknown[];
-
-  try {
-    elements = extractCollection<unknown>(query, 'filters');
-  } catch {
-    // A query whose filters cannot be read shows no row; the panel itself still opens.
-    return [];
-  }
-
-  return elements
+  return filters
     .map((element) => {
       const id = lastSegment(readString(asRecord(asRecord(asRecord(element)?._links)?.filter), 'href'));
 
@@ -642,13 +889,29 @@ function propsOfFilter(id:string, document:HalResourceShape):QueryPropsFilter|un
     return undefined;
   }
 
-  const values = asRecord(document)?.values;
-
   return {
     n: id,
     o: operator,
-    v: Array.isArray(values) ? values.map(valueParam) : [],
+    v: valuesOfFilter(document).map(valueParam),
   };
+}
+
+/**
+ * The values a filter document holds, in whichever shape the API renders them: a plain `values`
+ * array for a filter on primitives, and `_links.values` for a filter on records such as a project
+ * or an assignee. Both are read, so a filter that is written back keeps the values it arrived with.
+ */
+function valuesOfFilter(document:HalResourceShape):unknown[] {
+  const record = asRecord(document);
+  const values = record?.values;
+
+  if (Array.isArray(values)) {
+    return values;
+  }
+
+  const linked = asRecord(record?._links)?.values;
+
+  return Array.isArray(linked) ? linked : [];
 }
 
 /**
@@ -677,6 +940,15 @@ function valueParam(value:unknown):string {
 }
 
 /**
+ * Whether a filter of the query gets a row: not one the view hides, and none the schema no longer
+ * publishes. The second half only holds once the schema has arrived — while it is loading, or after
+ * its read failed, the applied filters still render.
+ */
+function rowVisible(id:string, hidden:Set<string>, published:Set<string>):boolean {
+  return !hidden.has(id) && (published.size === 0 || published.has(id));
+}
+
+/**
  * Whether a filter still holds an unfilled template, such as a relation filter whose value is
  * `{id}`. Such a filter has no row, because there is nothing to edit yet; the Angular component
  * hides it for the same reason.
@@ -689,6 +961,50 @@ function isTemplated(document:HalResourceShape):boolean {
   }
 
   return values.some((value) => (readString(asRecord(value), 'href') ?? '').includes('{id}'));
+}
+
+/**
+ * The document a row renders for a filter the query does not carry yet.
+ *
+ * A row reads the filter's name, its operator, its values and the schema behind it off the filter
+ * instance, and a filter that was just added has no instance until the query is reloaded with it. The
+ * stand-in names those the way the API names them, so the row renders from it unchanged, and it is
+ * handed the filter's own document as soon as the query carries one.
+ */
+function standInFilter(filter:QueryPropsFilter, name:string|undefined):StandInFilter {
+  const id = encodeURIComponent(filter.n);
+
+  return {
+    name: name ?? filter.n,
+    values: filterValues(filter),
+    _links: {
+      filter: { href: `${FILTERS_HREF}/${id}` },
+      operator: { href: `${OPERATORS_HREF}/${encodeURIComponent(filter.o)}` },
+      schema: { href: `${FILTERS_HREF}/${id}` },
+    },
+  };
+}
+
+/**
+ * Whether every filter of a set can be written.
+ *
+ * This is the question the replaced panel asks before it hands a set to the view
+ * (`WpTableFiltersService#replaceIfComplete` over `QueryFilterInstanceResource#isCompletelyDefined`),
+ * and it is asked here for the same reason: the API refuses a query as a whole over a single filter
+ * that demands a value and holds none, so writing such a set would lose the rows it describes.
+ */
+function isComplete(filters:QueryPropsFilter[], byFilter:Map<string, HalResourceShape>):boolean {
+  return filters.every((filter) => filterValues(filter).length > 0
+    || !operatorNeedsValues(byFilter.get(filter.n), filter.o));
+}
+
+/** The values a filter of the payload holds, as a list however they were written. */
+function filterValues(filter:QueryPropsFilter):unknown[] {
+  if (Array.isArray(filter.v)) {
+    return filter.v;
+  }
+
+  return filter.v === undefined || filter.v === null ? [] : [filter.v];
 }
 
 /** The filter list with one filter added or updated, the other entries left as they are. */
@@ -761,6 +1077,7 @@ function decodeSegment(segment:string):string {
 function jsonAttribute(value:unknown):string {
   return JSON.stringify(value) ?? 'null';
 }
+
 
 /** The object view of a value, for reading a document whose shape is not known yet. */
 function asRecord(value:unknown):Record<string, unknown>|undefined {

@@ -59,7 +59,9 @@ import { createElement } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { encodeFilters, queryPath } from '../api/endpoints';
+import {
+  defaultQueryPath, encodeFilters, queryFormPath, queryPath,
+} from '../api/endpoints';
 import { ToastProvider } from '../components/Toast';
 import { PageContextProvider } from '../context/pageContext';
 import type { PageContext } from '../context/pageContext';
@@ -87,6 +89,16 @@ const PROJECT_API_HREF = `/api/v3/projects/${PROJECT_ID}`;
 
 const QUERY_ID = 7;
 const QUERY_NAME = 'My team planner';
+
+/**
+ * The addresses the page reads a query from besides the stored one.
+ *
+ * A page whose path names no query loads the project's default query, which is the document the
+ * unsaved planner is built on; the form it then reads its filter schemas from is the create form the
+ * stored planner's own `update` link would name for a new record.
+ */
+const DEFAULT_QUERY_PATH = pathnameOf(defaultQueryPath(undefined, PROJECT_IDENTIFIER));
+const QUERY_FORM_PATH = queryFormPath();
 
 // The two assignees the saved planner names, and the addressing a lane identifies them by.
 const ASSIGNEE_IDS = ['7', '8'];
@@ -208,7 +220,7 @@ function pathnameOf(url:string):string {
 }
 
 /**
- * One embedded filter of a query document: its name, its operator and — for a filter whose values are
+ * One filter of a query document: its name, its operator and — for a filter whose values are
  * resources — the links the API publishes those values as.
  */
 function assigneeQueryFilter():unknown {
@@ -234,13 +246,35 @@ function savedQueryDocument():unknown {
       updateImmediately: { href: `/api/v3/queries/${QUERY_ID}`, method: 'patch' },
       project: { href: PROJECT_API_HREF, title: PROJECT_NAME },
     },
-    _embedded: { filters: [assigneeQueryFilter()] },
+    filters: [assigneeQueryFilter()],
   };
 }
 
 /** A saved query without filters, which is the state a filter edit is made from. */
 function unfilteredQueryDocument():unknown {
-  return { ...(savedQueryDocument() as Record<string, unknown>), _embedded: { filters: [] } };
+  return { ...(savedQueryDocument() as Record<string, unknown>), filters: [] };
+}
+
+/**
+ * The default query a page that names no stored one is built on, as the project-scoped endpoint
+ * answers it: a query the API has not stored, carrying no filter and no name of its own.
+ *
+ * The `updateImmediately` link is what the API publishes on such a document for a user who may create
+ * a query — its address names the record a save would create, which is why it ends where it does.
+ */
+function defaultQueryDocument():unknown {
+  return {
+    _type: 'Query',
+    id: null,
+    name: null,
+    _links: {
+      self: { href: defaultQueryPath({ pageSize: 0 }, PROJECT_IDENTIFIER) },
+      project: { href: PROJECT_API_HREF, title: PROJECT_NAME },
+      update: { href: QUERY_FORM_PATH, method: 'post' },
+      updateImmediately: { href: queryPath(''), method: 'patch' },
+    },
+    filters: [],
+  };
 }
 
 /** One filter a query applies: its name in the filter link, its operator, and one text value. */
@@ -254,35 +288,54 @@ function filterDocument(id:string):unknown {
   };
 }
 
-/** One filter the query schema publishes, with the operator a filter added from it starts with. */
+/**
+ * One filter a query form publishes, in the shape the form carries it.
+ *
+ * Neither the element nor a `name` property names the filter it describes: the filter is the single
+ * allowed value of the element's own `filter` property, carrying its link and its human name. The
+ * operators the filter accepts are the allowed values of `operator`, and the values each operator
+ * takes are described under the dependency keyed by that operator's href.
+ */
 function filterSchema(id:string):unknown {
+  const operatorHref = '/api/v3/queries/operators/%3D';
+
   return {
-    _links: { filter: { href: `/api/v3/queries/filters/${id}`, title: `Filter ${id}` } },
-    operator: { _links: { allowedValues: [{ href: '/api/v3/queries/operators/%3D', title: 'is' }] } },
+    filter: {
+      _links: { allowedValues: [{ href: `/api/v3/queries/filters/${id}`, title: `Filter ${id}` }] },
+    },
+    operator: { _links: { allowedValues: [{ href: operatorHref, title: 'is' }] } },
+    _dependencies: [{ on: 'operator', dependencies: { [operatorHref]: { values: { type: 'String' } } } }],
   };
 }
 
 /**
- * The filters the query schema publishes: every filter the planner hides as a row, plus the one plain
+ * The filters the query form publishes: every filter the planner hides as a row, plus the one plain
  * filter the panel does offer.
  *
  * Publishing the hidden ones too is what makes the panel cases about the view's hidden list rather than
- * about a schema that happened to omit them.
+ * about a form that happened to omit them.
  */
 const PUBLISHED_FILTER_IDS:string[] = [...TEAM_PLANNER_HIDDEN_FILTERS, PLAIN_FILTER_ID];
 
-/** The `filter_schemas` answer the panel reads the filters it may add from. */
-function filterSchemasDocument():unknown {
+/**
+ * The answer `POST /api/v3/queries/form` gives: the document whose embedded schema carries the filter
+ * schemas the panel reads the filters it may add from.
+ */
+function filterFormDocument():unknown {
   return {
     _embedded: {
-      filtersSchemas: {
-        _embedded: { elements: PUBLISHED_FILTER_IDS.map((id) => filterSchema(id)) },
+      schema: {
+        _embedded: {
+          filtersSchemas: {
+            _embedded: { elements: PUBLISHED_FILTER_IDS.map((id) => filterSchema(id)) },
+          },
+        },
       },
     },
   };
 }
 
-/** A stored query publishing a filter schema and applying the given filters. */
+/** A stored query applying the given filters, in the shape the API renders them. */
 function filteredQueryDocument(applied:string[]):unknown {
   return {
     _type: 'Query',
@@ -292,9 +345,9 @@ function filteredQueryDocument(applied:string[]):unknown {
       self: { href: `/api/v3/queries/${QUERY_ID}` },
       updateImmediately: { href: `/api/v3/queries/${QUERY_ID}`, method: 'patch' },
       project: { href: PROJECT_API_HREF, title: PROJECT_NAME },
-      schema: { href: `/api/v3/queries/${QUERY_ID}/filter_schemas` },
+      update: { href: `${queryPath(QUERY_ID)}/form`, method: 'post' },
     },
-    _embedded: { filters: applied.map((id) => filterDocument(id)) },
+    filters: applied.map((id) => filterDocument(id)),
   };
 }
 
@@ -387,16 +440,17 @@ function stubApi(options?:{
   queryStatus?:number;
   principals?:unknown;
   principalsStatus?:number;
-  filterSchemas?:unknown;
+  filterForm?:unknown;
 }):ApiStub {
   const queryBody = options?.query ?? savedQueryDocument();
   const queryStatus = options?.queryStatus ?? 200;
   const principalsBody = options?.principals ?? principalsDocument();
   const principalsStatus = options?.principalsStatus ?? 200;
 
-  const fetchMock = vi.fn((input:unknown):Promise<Response> => {
+  const fetchMock = vi.fn((input:unknown, init?:RequestInit):Promise<Response> => {
     const url = urlOf(input);
     const path = pathnameOf(url);
+    const method = (init?.method ?? 'GET').toUpperCase();
 
     if (path === '/api/v3/days/week') {
       return Promise.resolve(jsonResponse(200, collection(WEEKDAYS)));
@@ -410,16 +464,17 @@ function stubApi(options?:{
       return Promise.resolve(jsonResponse(principalsStatus, principalsBody));
     }
 
-    // Read before the query family below, whose prefix it also matches: the panel asks for the schema
-    // the query document links to, not for the query again.
-    if (path.endsWith('/filter_schemas')) {
-      if (options?.filterSchemas === undefined) {
-        unexpectedRequests.push(url);
+    // A page whose path names no stored query loads the project's default one. The path is matched
+    // without its query string: the settings the URL carries are the case's to derive, and pinning a
+    // whole address here would only repeat the builder under test.
+    if (path === DEFAULT_QUERY_PATH) {
+      return Promise.resolve(jsonResponse(200, defaultQueryDocument()));
+    }
 
-        return Promise.reject(new Error(`Unexpected request: ${url}`));
-      }
-
-      return Promise.resolve(jsonResponse(200, options.filterSchemas));
+    // Read before the query family below, whose prefix it also matches: the panel asks for the form
+    // the query document links to, which the route answers with `post` alone.
+    if (method === 'POST' && path.endsWith('/form')) {
+      return Promise.resolve(jsonResponse(200, options?.filterForm ?? filterFormDocument()));
     }
 
     if (path.startsWith('/api/v3/queries/')) {
@@ -694,22 +749,26 @@ describe('TeamPlannerView', () => {
   });
 
   describe('the unsaved planner', () => {
-    it('shows the unsaved title and toggles the add-existing pane without loading a query', async () => {
+    it('shows the unsaved title and toggles the add-existing pane without reading a stored query', async () => {
       window.history.replaceState({}, '', UNSAVED_PLANNER_PATH);
 
       const api = stubApi();
       const { container } = mountView();
 
-      // Neither a query id nor settings are in the URL, so nothing has told the view whether the user
-      // may act on it: the recorded `expect_title` example reads this very field on this very page.
+      // Neither a query id nor settings are in the URL, so the page is built on the project's default
+      // query, whose own update action is what lets the title be edited: the recorded `expect_title`
+      // example reads this very field on this very page.
       await waitUntil(
         () => container.querySelector<HTMLInputElement>(TITLE_INPUT_SELECTOR) !== null,
         'the editable title field',
       );
       expect(container.querySelector<HTMLInputElement>(TITLE_INPUT_SELECTOR)?.value).toBe(UNSAVED_TITLE_KEY);
 
-      // A planner the API was never asked about is not a planner whose query was invented.
-      expect(api.urls().some((url) => pathnameOf(url).startsWith('/api/v3/queries/'))).toBe(false);
+      // The page read the project's default query and no stored one: a planner the API was never asked
+      // about is not a planner whose query was invented. The filter panel's form is the one address
+      // under the query family the page reaches, and reading a form stores nothing.
+      expect(api.urls().filter((url) => pathnameOf(url) === DEFAULT_QUERY_PATH)).not.toHaveLength(0);
+      expect(api.urls().filter((url) => pathnameOf(url).startsWith('/api/v3/queries/'))).toEqual([QUERY_FORM_PATH]);
 
       // Nothing is placed yet, so the page says so and offers the one way in.
       await waitUntil(() => container.querySelector(EMPTY_STATE) !== null, 'the empty state');
@@ -987,10 +1046,7 @@ describe('TeamPlannerView', () => {
     it('renders no row for the filters the planner models itself, and keeps the plain one', async () => {
       window.history.replaceState({}, '', SAVED_PLANNER_PATH);
 
-      stubApi({
-        query: filteredQueryDocument(PUBLISHED_FILTER_IDS),
-        filterSchemas: filterSchemasDocument(),
-      });
+      stubApi({ query: filteredQueryDocument(PUBLISHED_FILTER_IDS) });
       const { container } = mountView();
 
       await waitUntil(() => container.querySelector(SETTINGS_TRIGGER_SELECTOR) !== null, 'the chrome');
@@ -1011,7 +1067,7 @@ describe('TeamPlannerView', () => {
     it('offers to add only the filters the planner does not model itself', async () => {
       window.history.replaceState({}, '', SAVED_PLANNER_PATH);
 
-      stubApi({ query: filteredQueryDocument([]), filterSchemas: filterSchemasDocument() });
+      stubApi({ query: filteredQueryDocument([]) });
       const { container } = mountView();
 
       await waitUntil(() => container.querySelector(SETTINGS_TRIGGER_SELECTOR) !== null, 'the chrome');

@@ -147,6 +147,11 @@ describe('ToolbarTitle', () => {
     expect(shim.tagName).toBe('SPAN');
     expect(shim.getAttribute('aria-hidden')).toBe('true');
     expect(shim.textContent).toContain(DEFAULT_TITLE);
+    // Hidden by visibility rather than by removal, because the box is the whole point of the shim. A shim a
+    // reader could see would also be a second `.editable-toolbar-title--input` for the page object that types
+    // into the field, which is what `Components::WorkPackages::QueryTitle#input_field` selects on.
+    expect(shim.style.visibility).toBe('hidden');
+    expect(shim.style.whiteSpace).toBe('pre');
   });
 
   it('offers the save button and the changed modifier when the caller reports unsaved changes', () => {

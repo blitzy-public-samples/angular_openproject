@@ -30,6 +30,7 @@ import { apiGet } from '../api/client';
 import { defaultQueryPath, queryPath } from '../api/endpoints';
 import { findLink } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
+import { usePageContext } from '../context/pageContext';
 import { useQuery } from '../state/QueryProvider';
 import { queryKeys } from '../state/keys';
 import {
@@ -46,8 +47,9 @@ import { readUrlState } from './useUrlState';
  *
  * A saved query is read with `pageSize: 0` and no settings, so the server answers it as it was persisted; an
  * explicit `query_props` payload is read from the default query resource with those settings as parameters and
- * wins over a saved query the URL also names; a URL that names neither loads nothing at all, because a query
- * the page never asked for would be one this module invented.
+ * wins over a saved query the URL also names; a URL that names neither reads the default query, scoped to the
+ * page's project, because that is the query such a page shows — the replaced implementation loads it the same
+ * way for a request that names no query id.
  *
  * The settings a saved query is then filtered with are derived from the document that arrived rather than by a
  * second request: dropping the window the query stored and appending the one the view shows is the adaptation
@@ -124,26 +126,25 @@ export function deriveQueryPropsFromQuery(
 /**
  * The query of the page the view is rendered on.
  *
- * Must be called inside a `QueryProvider`: the request runs on the query client of the mounted view, and
- * outside one there is no client to issue it with.
+ * Must be called inside a `QueryProvider` and a `PageContextProvider`: the request runs on the query
+ * client of the mounted view, and the project the default query is read for is the one the page was
+ * rendered for.
  */
 export function useQueryResource(options:QueryResourceOptions = {}):QueryResourceState {
   const { startDate, endDate, enabled = true } = options;
   const { queryId, queryProps } = readUrlState();
+  const { project } = usePageContext();
+  const projectIdentifier = project?.identifier;
 
   const request = useMemo(
-    () => buildQueryRequest(queryId, queryProps, startDate, endDate),
-    [queryId, queryProps, startDate, endDate],
+    () => buildQueryRequest(queryId, queryProps, projectIdentifier, startDate, endDate),
+    [queryId, queryProps, projectIdentifier, startDate, endDate],
   );
-
-  const url = request.kind === 'none' ? undefined : request.url;
 
   const result = useQuery({
     queryKey: request.key,
-    // `enabled` is false whenever there is no address, so the empty fallback is never requested; it only
-    // keeps the address a string for every request that does run.
-    queryFn: ({ signal }) => apiGet<HalResourceShape>(url ?? '', { signal }),
-    enabled: enabled && url !== undefined,
+    queryFn: ({ signal }) => apiGet<HalResourceShape>(request.url, { signal }),
+    enabled,
     // A refused read is reported, never repeated: the view shows what the API said and the user decides.
     retry: false,
   });
@@ -151,7 +152,12 @@ export function useQueryResource(options:QueryResourceOptions = {}):QueryResourc
   const document = result.data;
 
   const derivedProps = useMemo(() => {
-    if (request.kind !== 'saved' || document === undefined || startDate === undefined || endDate === undefined) {
+    // Settings the URL carries are the settings in force. Every other request answers with a document
+    // whose own filters and properties are what the view shows, and the window is the one the view adds.
+    if (request.kind === 'props'
+      || document === undefined
+      || startDate === undefined
+      || endDate === undefined) {
       return undefined;
     }
 
@@ -188,12 +194,14 @@ interface QueryRequestProps {
   props:QueryProps;
 }
 
-interface QueryRequestNone {
-  kind:'none';
+/** The default query a page shows when its URL names neither a saved query nor a set of settings. */
+interface QueryRequestDefault {
+  kind:'default';
+  url:string;
   key:QueryResourceKey;
 }
 
-type QueryRequest = QueryRequestSaved|QueryRequestProps|QueryRequestNone;
+type QueryRequest = QueryRequestSaved|QueryRequestProps|QueryRequestDefault;
 
 /**
  * The one request the URL state calls for.
@@ -202,10 +210,13 @@ type QueryRequest = QueryRequestSaved|QueryRequestProps|QueryRequestNone;
  * parameter set against the query resource the URL names. Its normalised form is both the settings the view
  * renders with and, with the window written into the filters, part of the cache identity: two windows of one
  * query are two resources, and a filter change has to miss the cache in order to reload.
+ *
+ * A URL that names neither is answered by the default query of the page's project.
  */
 function buildQueryRequest(
   queryId:string|undefined,
   rawQueryProps:string|undefined,
+  projectIdentifier:string|undefined,
   startDate?:string,
   endDate?:string,
 ):QueryRequest {
@@ -219,7 +230,9 @@ function buildQueryRequest(
 
     return {
       kind: 'props',
-      url: queryId === undefined ? defaultQueryPath(params) : queryPath(queryId, params),
+      url: queryId === undefined
+        ? defaultQueryPath(params, projectIdentifier)
+        : queryPath(queryId, params),
       // The saved query's own entry cannot carry these parameters, and sharing it would serve one parameter
       // set's document for another, so the variant is identified by its id and its settings together.
       key: queryKeys.defaultQuery({ queryId: queryId ?? null, queryProps: serializeQueryProps(props) }),
@@ -237,7 +250,17 @@ function buildQueryRequest(
     };
   }
 
-  return { kind: 'none', key: queryKeys.defaultQuery() };
+  // A URL naming neither a saved query nor its settings shows the default query, scoped to the page's
+  // project: that is the query such a page renders, and the one the replaced implementation reads for a
+  // request without a query id (`WpListService#streamQueryRequest` ->
+  // `ApiV3QueriesPaths#find` -> `withOptionalProject(identifier).queries.default`). `pageSize: 0` keeps
+  // the collection out of the answer, because the chrome reads the document's own filters and its form
+  // for the schemas, never the work packages the collection would carry.
+  return {
+    kind: 'default',
+    url: defaultQueryPath({ pageSize: 0 }, projectIdentifier),
+    key: queryKeys.defaultQuery(),
+  };
 }
 
 /** A member of the document itself, of which a HAL body guarantees nothing before it is narrowed. */

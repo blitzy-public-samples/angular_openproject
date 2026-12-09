@@ -27,7 +27,6 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, ReactElement } from 'react';
-import copyTextToClipboard from 'copy-text-to-clipboard';
 import { apiPost } from '../api/client';
 import { icalUrlRequest } from '../api/endpoints';
 import { findLink } from '../api/hal';
@@ -38,6 +37,12 @@ import { useToast } from '../components/Toast';
 
 /** The header's id, which is also what the dialog names itself by. */
 const MODAL_TITLE_ID = 'spotModalTitle';
+
+/**
+ * The relation the query publishes the sharing action under, and the relation the action answers the minted
+ * address under: API v3 nests both in `_links`, which is the only place this dialog reads either from.
+ */
+const ICAL_URL_REL = 'icalUrl';
 
 /** The token-name field, its description and its error slot, wired together by id. */
 const TOKEN_NAME_INPUT_ID = 'ical-sharing-token-name';
@@ -51,11 +56,6 @@ const TOKEN_NAME_ERROR_ID = 'ical-sharing-token-name-error';
  * placeholder sits inside the tag, so it leaves with it and needs no value.
  */
 const MARKUP_TAG = /<[^>]*>/g;
-
-/** What the API answers once it has minted the sharing token. */
-interface IcalUrlResponse {
-  icalUrl?:{ href?:unknown };
-}
 
 export interface IcalSharingModalProps {
   open:boolean;
@@ -87,7 +87,6 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
   const requestId = useRef(0);
   const inFlight = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
-  const formRef = useRef<HTMLFormElement | null>(null);
 
   // Closing ends the dialog's lifetime: nothing typed, reported or still in flight survives it.
   useEffect(() => {
@@ -134,18 +133,34 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
     isHalApiError(error) ? messageFor(error, generationErrorText()) : generationErrorText()
   );
 
-  const copyUrlAndClose = (href:string):void => {
-    // The temporary textarea is appended inside the dialog rather than to the document body, so
-    // the copy stays within the modal's focus trap.
-    const copied = copyTextToClipboard(href, { target: formRef.current ?? undefined });
-
-    if (copied) {
-      toast.showSuccess(t('js.ical_sharing_modal.success_message', { name: tokenName }));
-    } else {
-      // The browser refused the clipboard write. The message carries the address itself, the
-      // fallback the replaced implementation showed, so the subscription can still be completed.
+  /**
+   * Hand the address the API minted to the browser's clipboard, and report which answer it gave.
+   *
+   * The clipboard is the browser's own, through `navigator.clipboard` — the call the replaced dialog and the
+   * rest of this tree make. One `try` with an `await` inside covers every way it can refuse: a browser
+   * publishing no clipboard at all, one whose `writeText` throws before it returns a promise, and one whose
+   * write rejects. A refused copy is reported with the address itself, the fallback the replaced
+   * implementation showed, so the subscription can still be completed by hand — and it is never a reason to
+   * keep the dialog open, because the token it names exists either way.
+   */
+  const copyToClipboard = async(href:string, name:string):Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(href);
+      toast.showSuccess(t('js.ical_sharing_modal.success_message', { name }));
+    } catch {
       toast.showError(t('js.clipboard.browser_error', { content: href }));
     }
+  };
+
+  /**
+   * Copy the address the API minted, then close.
+   *
+   * The copy is issued and the dialog closed at once, as the replaced dialog did: the clipboard's answer
+   * arrives afterwards and is only reported, so nothing about the copy can leave the dialog standing on a
+   * subscription the API has already created.
+   */
+  const copyUrlAndClose = (href:string, name:string):void => {
+    void copyToClipboard(href, name);
 
     onClose();
   };
@@ -154,6 +169,10 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
     if (inFlight.current) {
       return;
     }
+
+    // The name this submission asks the token to be minted under, read once: the message the user is
+    // shown afterwards has to name the token that was actually created, whatever is typed meanwhile.
+    const submittedName = tokenName;
 
     const sequence = requestId.current + 1;
     requestId.current = sequence;
@@ -166,14 +185,14 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
     abortRef.current = controller;
 
     try {
-      const request = icalUrlRequest(findLink(queryResource, 'icalUrl'), { token_name: tokenName });
-      const response = await apiPost<IcalUrlResponse>(request.path, request.body, { signal: controller.signal });
+      const request = icalUrlRequest(findLink(queryResource, ICAL_URL_REL), { token_name: submittedName });
+      const response = await apiPost<HalResourceShape>(request.path, request.body, { signal: controller.signal });
 
       if (requestId.current !== sequence) {
         return;
       }
 
-      copyUrlAndClose(sharingHref(response));
+      copyUrlAndClose(sharingHref(response), submittedName);
     } catch (error) {
       if (requestId.current !== sequence) {
         return;
@@ -206,7 +225,6 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
 
   return (
     <form
-      ref={formRef}
       className="spot-modal loading-indicator--location op-query-get-ical-url"
       role="dialog"
       aria-modal="true"
@@ -294,14 +312,16 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
 }
 
 /**
- * The sharing address the API minted.
+ * The sharing address the API minted, read from the relation it answers it under.
  *
- * Read as a string and passed on verbatim, exactly as the replaced implementation copied it — a
- * relative href is the address the API published, so it is not rebuilt here. A body without one
- * is a failure the caller reports rather than an empty clipboard entry.
+ * The `icalUrl` action answers a HAL document whose `_links.icalUrl.href` is the tokenized address, the same
+ * place the replaced implementation read it and the same place every other relation of this tree lives. It is
+ * passed on verbatim once read — a relative href is the address the API published, so it is not rebuilt here —
+ * and a document without that relation is a failure the caller reports as a field message rather than an empty
+ * clipboard entry.
  */
-function sharingHref(response:IcalUrlResponse | undefined):string {
-  const href = response?.icalUrl?.href;
+function sharingHref(response:HalResourceShape | undefined):string {
+  const href = findLink(response, ICAL_URL_REL)?.href;
 
   if (typeof href !== 'string' || href.trim() === '') {
     throw new Error('The API returned no iCal sharing URL.');

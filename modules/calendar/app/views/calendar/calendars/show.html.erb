@@ -29,7 +29,7 @@ See COPYRIGHT and LICENSE files for more details.
 <% html_title(@view&.name.presence || t(:label_calendar_plural)) -%>
 
 <% content_for :content_body do %>
-  <%= angular_component_tag "opce-calendar-view", inputs: { queryId: @view&.id.to_s } %>
+  <%= react_component_tag "op-react-calendar-view", controls: "react--calendar", inputs: { queryId: @view&.id.to_s } %>
 <% end %>
 
 <% content_for :content_body_right do %>

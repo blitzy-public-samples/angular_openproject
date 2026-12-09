@@ -39,7 +39,8 @@
 // API answers for it, because the schema's value `type` is what decides which editor renders: `[1]String`
 // and `[1]Integer` a plain field, `[1]Date` and `[1]DateTime` one picker, `[2]Date` the range picker the
 // `between` operator of a date filter publishes, `[2]DateTime` a begin and an end picker, and a
-// collection-valued type such as `[]User` the hosted multiselect.
+// collection-valued type such as `[]User` the hosted multiselect. A row can also be handed the schema the
+// query form published, which is the copy that carries the allowed operators; it then reads nothing.
 
 import {
   act, cleanup, fireEvent, render, waitFor,
@@ -281,13 +282,18 @@ interface MountedRow {
 }
 
 /** Mounts one row inside the provider it reports through, as a planning view renders it. */
-function mountRow(filter:FilterDocument = filterDocument()):MountedRow {
+function mountRow(
+  filter:FilterDocument = filterDocument(),
+  schema?:FilterValueProps['schema'],
+):MountedRow {
   const onChange = vi.fn();
   const onRemove = vi.fn();
   const { container } = render(createElement(
     ToastProvider,
     null,
-    createElement(FilterValue, { filter, onChange, onRemove }),
+    createElement(FilterValue, {
+      filter, schema, onChange, onRemove,
+    }),
   ));
 
   return { container, onChange, onRemove };
@@ -482,6 +488,23 @@ describe('FilterValue', () => {
     expect(onChange).toHaveBeenCalledWith({ operator: NOT_ID });
     // The select answers the reader at once, before the view that owns the query has answered.
     expect(select.value).toBe(NOT_ID);
+  });
+
+  it('reads the operators and the value source from the schema it is handed, without reading the API', async () => {
+    // A row the panel renders is handed the schema the query form published, and that document is the
+    // one carrying the allowed operators and the source of the values: the row itself reads nothing.
+    const fetchMock = stubRoutes([]);
+    const schema = schemaFor('[1]String') as unknown as FilterValueProps['schema'];
+
+    const { container } = mountRow(filterDocument(), schema);
+
+    const select = await awaitOperators(container, 1);
+
+    expect(Array.from(select.options).map((option) => option.value)).toEqual([EQUALS_ID]);
+    expect(Array.from(select.options).map((option) => option.textContent)).toEqual([EQUALS_TITLE]);
+    // The operator takes a plain value, so the editor for it is the text field the page object fills.
+    expect(valueCell(container).querySelector(`input#values-${FILTER_ID}`)).not.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('keeps the operator in force in the select while the schema is still on its way', () => {

@@ -178,15 +178,26 @@ function lastSegment(href:string|undefined):string {
   return segments.length === 0 ? '' : segments[segments.length - 1];
 }
 
-/** The hrefs a filter document holds as values, which is how the project include reads a selection. */
-function filterHrefs(document:unknown):string[] {
-  const values = fieldOf(document).values;
+/**
+ * The values a filter document holds, in whichever shape the API renders them: a plain `values`
+ * array for a filter on primitives, and `_links.values` for a filter on records such as projects.
+ */
+function filterValues(document:unknown):unknown[] {
+  const record = fieldOf(document);
+  const values = record.values;
 
-  if (!Array.isArray(values)) {
-    return [];
+  if (Array.isArray(values)) {
+    return values;
   }
 
-  return values
+  const linked = asRecord(record._links)?.values;
+
+  return Array.isArray(linked) ? linked : [];
+}
+
+/** The hrefs a filter document holds as values, which is how the project include reads a selection. */
+function filterHrefs(document:unknown):string[] {
+  return filterValues(document)
     .map((value) => (typeof value === 'string' ? value : readString(asRecord(value), 'href') ?? ''))
     .filter((href) => href !== '');
 }
@@ -225,16 +236,22 @@ function namedQuery(query:HalResourceShape|undefined, name:string):TitledQuery {
   return { ...(query ?? {}), name };
 }
 
-/** The filter documents a query embeds, or none while the query has not loaded. */
-function embeddedFilters(query:HalResourceShape|undefined):unknown[] {
-  const filters = query?._embedded?.filters;
+/**
+ * The filter documents a query carries, or none while the query has not loaded.
+ *
+ * The API renders them as a top-level `filters` array (`QueryRepresenter#filters` derives it from
+ * the query's own filters), so a reader that looked for an embedded relation instead would find no
+ * filter on any query the server answers.
+ */
+function queryFilters(query:HalResourceShape|undefined):unknown[] {
+  const filters = fieldOf(query).filters;
 
   return Array.isArray(filters) ? filters : [];
 }
 
 /** The projects the query filters by, as the hrefs the include control compares its list against. */
 function selectedProjectHrefs(query:HalResourceShape|undefined):string[] {
-  const projectFilter = embeddedFilters(query)
+  const projectFilter = queryFilters(query)
     .find((document) => filterNameOf(document) === PROJECT_FILTER);
 
   return projectFilter === undefined ? [] : filterHrefs(projectFilter);
@@ -257,7 +274,7 @@ function appliedFilterCount(
 
   // The settings are absent on a page whose URL carries none; the query document then says which
   // filters a saved query applies, and it is the document the panel renders its rows from.
-  return embeddedFilters(query).filter((document) => !hidden.has(filterNameOf(document))).length;
+  return queryFilters(query).filter((document) => !hidden.has(filterNameOf(document))).length;
 }
 
 /** The view's settings with the `project` filter carrying the selection the toolbar reported. */
