@@ -1,0 +1,1432 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+/*
+ * The Team Planner body, held against the contract the planner's page object and the plan's own
+ * guarantees describe.
+ *
+ * Every rendering case mounts the real `Planner` with the real FullCalendar instance inside it: the
+ * runner is a real Chromium, so `.fc-timeline-lane`, `.fc-resource`, `.fc-event` and the resizer
+ * markers are the library's own DOM rather than a stand-in for it, and the lane headers and the event
+ * cards are the React trees the component renders into it. That is what lets the selectors
+ * `modules/team_planner/spec/support/pages/team_planner.rb` drives be asserted one layer below the
+ * feature specs that drive them through a browser.
+ *
+ * The gestures are invoked on the callbacks the calendar was built with, which is the entry point a
+ * pointer drag reaches: a synthesised pointer gesture is not reproducible in this runner, and a real
+ * one would prove nothing extra about the write path. What each gesture then sends is asserted request
+ * by request, which is where the guarantee lives — the work package form first, the patch only if the
+ * form accepted the change, and the event put back when it did not.
+ *
+ * Only the network is stubbed; the query client, the page context and the toast provider are the
+ * injected real ones. The stub answers the addresses the endpoint builders produce and rejects every
+ * other one, so a request outside the closed set fails the case that made it (AAP 0.10.2). Every
+ * fixture value is synthetic, every message compared is one the stub answered with, and no case
+ * asserts a shipped sentence: the translator echoes the key it was asked for.
+ */
+
+import { Calendar } from '@fullcalendar/core';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { createElement } from 'react';
+import type { Mock } from 'vitest';
+import {
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+import {
+  nonWorkingDaysPath, weekDaysPath, workPackageFormPath, workPackagePath, workPackagesPath,
+} from '../api/endpoints';
+import { ToastProvider } from '../components/Toast';
+import { PageContextProvider } from '../context/pageContext';
+import type { PageContext } from '../context/pageContext';
+import { queryParamsFromProps, replaceDatesInterval } from '../query/useQueryProps';
+import type { QueryProps } from '../query/useQueryProps';
+import { QueryProvider, createQueryClient } from '../state/QueryProvider';
+import type { QueryClient } from '../state/QueryProvider';
+import { buildPlannerDropValues } from './AddExistingPane';
+import type { PlannerWorkPackage } from './AddExistingPane';
+import { Planner, buildDateChangeValues, mapWorkPackageToEvent } from './Planner';
+import type { PlannerCalendarWorkPackage, PlannerProps } from './Planner';
+import { toFullCalendarHiddenDays } from './plannerOptions';
+
+// The page the view is rendered on, and the token the write path signs its requests with. Both are
+// plain test literals: no fixture in this file carries a real credential.
+const LOCALE = 'en';
+const CSRF_TOKEN = 'test-csrf-token';
+const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
+const HAL_ACCEPT = 'application/hal+json';
+
+const PROJECT_ID = '1';
+const PROJECT_IDENTIFIER = 'demo';
+const PROJECT_NAME = 'Demo project';
+const PLANNER_PATH = `/projects/${PROJECT_IDENTIFIER}/team_planners/7`;
+
+const WORK_PACKAGE_ID = 42;
+const READ_ONLY_WORK_PACKAGE_ID = 43;
+const UNASSIGNED_WORK_PACKAGE_ID = 44;
+const DROPPED_WORK_PACKAGE_ID = 91;
+const LOCK_VERSION = 3;
+
+const WORK_PACKAGE_SUBJECT = 'Fix the login flow';
+const READ_ONLY_SUBJECT = 'Closed design review';
+const DROPPED_SUBJECT = 'Dropped from the pane';
+
+// The two lanes. A principal's own address is what a lane, an event and the filter all identify it by.
+const ADA = '/api/v3/users/7';
+const GRACE = '/api/v3/users/8';
+const PRINCIPALS = [
+  { id: '7', name: 'Ada', href: ADA },
+  { id: '8', name: 'Grace', href: GRACE },
+];
+
+// The keys of the messages the planner shows. A case compares a key, never a sentence.
+const NO_DATA_KEY = 'js.team_planner.no_data';
+const SUCCESS_KEY = 'js.notice_successful_update';
+const NON_WORKING_DAY_KEY = 'js.team_planner.cannot_drag_to_non_working_day';
+const INTERNAL_ERROR_KEY = 'js.error.internal';
+
+// The messages the stubbed API answers with. They are fixtures, not translations.
+const API_ERROR_MESSAGE = 'The work packages could not be loaded.';
+const VALIDATION_MESSAGE = 'Start date must not be after the due date';
+const CONFLICT_MESSAGE = 'The work package was changed by someone else in the meantime.';
+const CONSTRAINT_MESSAGE = 'The work package could not be saved.';
+
+// A subject that would create an element and run a handler if any layer put it into the DOM as
+// markup (AAP 0.11.4). The flag it would set is named once, so payload and assertion cannot drift.
+const PWNED_FLAG = '__pwned';
+const HOSTILE_TEXT = `<img src=x onerror=window.${PWNED_FLAG}=true>`;
+
+// The settings the page resolved from `query_props`: one column, one filter, one sort.
+const FIXTURE_QUERY_PROPS:QueryProps = {
+  c: ['id'],
+  f: [{ n: 'status', o: '*', v: [] }],
+  t: 'id:asc',
+};
+
+// The working week the planner hides days by, as `GET /api/v3/days/week` reports it: Monday to
+// Friday are worked, Saturday and Sunday are not.
+const WEEKDAYS = [
+  { day: 1, working: true },
+  { day: 2, working: true },
+  { day: 3, working: true },
+  { day: 4, working: true },
+  { day: 5, working: true },
+  { day: 6, working: false },
+  { day: 7, working: false },
+];
+
+// A calendar that has to be built, laid out and filled from three answers, in a browser, on a host
+// that runs many suites at once. Generous on purpose: it bounds a hang, it does not police a slow
+// answer.
+const WAIT_TIMEOUT_MS = 15_000;
+
+// The dates a gesture is fabricated with. They are fixed so that the payload a case asserts cannot
+// move with the day the suite runs on; the fixtures themselves sit in the week the timeline draws.
+const RESIZED_START = '2024-06-11';
+const RESIZED_END = '2024-06-13';
+const DROPPED_START = '2024-06-11';
+const DROPPED_END = '2024-06-12';
+const SATURDAY = '2024-06-08';
+const SUNDAY_END = '2024-06-11';
+
+/** A date moved by whole days, keeping the local wall-clock time across a daylight-saving change. */
+function addDays(date:Date, days:number):Date {
+  const moved = new Date(date.getTime());
+  moved.setDate(moved.getDate() + days);
+
+  return moved;
+}
+
+/**
+ * The `YYYY-MM-DD` day a date falls on in the viewer's own time zone.
+ *
+ * The local fields are deliberate: it is the day the timeline draws and the day the API is asked
+ * about, and `toISOString()` would name the day before for any evening east of Greenwich.
+ */
+function dayKeyOf(date:Date):string {
+  const year = String(date.getFullYear()).padStart(4, '0');
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * The date of one ISO weekday in the week the page opens on.
+ *
+ * The work-week view draws the week the current day falls in with the weekend hidden, so a fixture
+ * placed on a Monday to a Friday of this week is inside the rendered range whatever day the suite
+ * runs on.
+ */
+function dateOfIsoWeekday(isoWeekday:number):Date {
+  const today = new Date();
+  const todayIso = today.getDay() === 0 ? 7 : today.getDay();
+
+  return addDays(today, isoWeekday - todayIso);
+}
+
+/**
+ * The page the view is injected with.
+ *
+ * The element host reads the same description from the page's meta tags; injecting it keeps this spec
+ * from depending on a layout it is not testing.
+ */
+const PAGE_CONTEXT:PageContext = {
+  project: { id: PROJECT_ID, identifier: PROJECT_IDENTIFIER, name: PROJECT_NAME },
+  currentUser: {
+    id: '1', name: 'Dev', loggedIn: true, timeZone: 'UTC',
+  },
+  locale: { locale: LOCALE, firstDayOfWeek: 1, firstWeekOfYear: 1 },
+  globalMode: false,
+};
+
+/** A HAL collection document holding the given elements. */
+function collection(elements:unknown[]):unknown {
+  return { count: elements.length, total: elements.length, _embedded: { elements } };
+}
+
+/** One response body, as the API serves it. */
+function jsonResponse(status:number, body:unknown):Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': HAL_ACCEPT },
+  });
+}
+
+/**
+ * The address a `fetch` call was made to.
+ *
+ * `fetch` accepts a string, a `URL` or a `Request`, and only the first is what this tree passes; the
+ * other two are read so a call made differently still lands on its endpoint.
+ */
+function urlOf(input:unknown):string {
+  if (typeof input === 'string') {
+    return input;
+  }
+
+  if (input instanceof URL) {
+    return input.href;
+  }
+
+  if (input instanceof Request) {
+    return input.url;
+  }
+
+  throw new Error('The request carried no address.');
+}
+
+/** The pathname of an address, with the query string left to the case that derives it. */
+function pathnameOf(url:string):string {
+  return new URL(url, window.location.origin).pathname;
+}
+
+/**
+ * The five addresses the planner may reach, each produced by the builder that owns it.
+ *
+ * The write addresses name the fixture work package, and the collection address is the project-scoped
+ * one the view asks for; what a case derives on top of them is the query string of the window it
+ * rendered.
+ */
+const WEEK_DAYS_PATH = pathnameOf(weekDaysPath());
+const NON_WORKING_DAYS_PATH = pathnameOf(nonWorkingDaysPath({ from: '2000-01-01', to: '2000-12-31' }));
+const WORK_PACKAGES_PATH = pathnameOf(workPackagesPath(undefined, PROJECT_ID));
+const FORM_PATH = pathnameOf(workPackageFormPath(WORK_PACKAGE_ID));
+const PATCH_PATH = pathnameOf(workPackagePath(WORK_PACKAGE_ID));
+const DROPPED_FORM_PATH = pathnameOf(workPackageFormPath(DROPPED_WORK_PACKAGE_ID));
+const DROPPED_PATCH_PATH = pathnameOf(workPackagePath(DROPPED_WORK_PACKAGE_ID));
+
+/**
+ * Which half of the write a work package address names, for every id the pane may drop.
+ *
+ * The stub answers the whole family rather than the one fixture id, because a card dragged out of the
+ * add-existing pane carries the work package the search found, which is a different record. Nothing
+ * outside the family is answered: a stray write still fails the case that made it.
+ */
+function writeKindOf(path:string):'form' | 'patch' | undefined {
+  const match = /^\/api\/v3\/work_packages\/\d+(\/form)?$/.exec(path);
+
+  if (match === null) {
+    return undefined;
+  }
+
+  return match[1] === '/form' ? 'form' : 'patch';
+}
+
+/** One work package as the planner's own request describes it, with the links it decides by. */
+function workPackageDocument(options:{
+  id?:number;
+  subject?:string;
+  assignee?:string;
+  update?:boolean;
+} = {}):Record<string, unknown> {
+  const links:Record<string, unknown> = {
+    self: { href: `/api/v3/work_packages/${options.id ?? WORK_PACKAGE_ID}` },
+    project: { href: `/api/v3/projects/${PROJECT_ID}`, title: PROJECT_NAME },
+    status: { href: '/api/v3/statuses/1', title: 'New' },
+  };
+
+  if (options.assignee !== undefined) {
+    links.assignee = { href: options.assignee, title: 'Assignee' };
+  }
+
+  if (options.update !== false) {
+    links.update = { href: `/api/v3/work_packages/${options.id ?? WORK_PACKAGE_ID}`, method: 'post' };
+  }
+
+  return {
+    _type: 'WorkPackage',
+    id: options.id ?? WORK_PACKAGE_ID,
+    displayId: String(options.id ?? WORK_PACKAGE_ID),
+    subject: options.subject ?? WORK_PACKAGE_SUBJECT,
+    startDate: dayKeyOf(dateOfIsoWeekday(1)),
+    dueDate: dayKeyOf(dateOfIsoWeekday(2)),
+    isLeaf: true,
+    lockVersion: LOCK_VERSION,
+    _links: links,
+  };
+}
+
+/**
+ * The three work packages the query answers with: one changeable, one the API publishes no update
+ * link for, and one nobody is assigned to — which has no lane and therefore no event.
+ */
+function workPackagesFixture():unknown[] {
+  return [
+    workPackageDocument({ id: WORK_PACKAGE_ID, subject: WORK_PACKAGE_SUBJECT, assignee: ADA }),
+    workPackageDocument({ id: READ_ONLY_WORK_PACKAGE_ID, subject: READ_ONLY_SUBJECT, assignee: GRACE, update: false }),
+    workPackageDocument({ id: UNASSIGNED_WORK_PACKAGE_ID, subject: 'Nobody owns me' }),
+  ];
+}
+
+/**
+ * A form answer in the shape the write path reads: the document it projected and, for a change the
+ * API will not accept, the field messages it reported.
+ *
+ * The projection names the `assignee` relation, which is what keeps a dropped assignee a link rather
+ * than an attribute in the patch that follows.
+ */
+function formAnswer(options:{ validationErrors?:Record<string, unknown> } = {}):Record<string, unknown> {
+  const embedded:Record<string, unknown> = {
+    schema: { _type: 'Schema', startDate: { writable: true } },
+    payload: { ...workPackageDocument({ assignee: ADA }), _links: { assignee: { href: null } } },
+  };
+
+  if (options.validationErrors !== undefined) {
+    embedded.validationErrors = options.validationErrors;
+  }
+
+  return { _type: 'Form', _embedded: embedded };
+}
+
+/**
+ * A work package as the planner reads one out of a collection, for the cases that hold a mapping or a
+ * computed value rather than a request.
+ *
+ * It states an update relation and a leaf work package, which is what makes it changeable; a case that
+ * needs another shape overrides the field it cares about.
+ */
+function plannerWorkPackage(overrides:Partial<PlannerCalendarWorkPackage> = {}):PlannerCalendarWorkPackage {
+  return {
+    id: String(WORK_PACKAGE_ID),
+    href: `/api/v3/work_packages/${WORK_PACKAGE_ID}`,
+    subject: WORK_PACKAGE_SUBJECT,
+    displayId: String(WORK_PACKAGE_ID),
+    startDate: '2024-06-10',
+    dueDate: '2024-06-12',
+    duration: null,
+    assignee: { href: ADA },
+    isLeaf: true,
+    _links: { update: { href: `/api/v3/work_packages/${WORK_PACKAGE_ID}` } },
+    ...overrides,
+  };
+}
+
+/** One request as the stub saw it: the only record of what went over the wire. */
+interface RecordedRequest {
+  url:string;
+  method:string;
+  body:unknown;
+  headers:Record<string, string>;
+  signal:AbortSignal|undefined;
+}
+
+/** The answer one stubbed address gives. A route returns a rejected promise to fail the transport. */
+type Route = (request:RecordedRequest) => Response|Promise<Response>;
+
+/** A value that arrives only when the case says so, which is what an in-flight request is. */
+interface Deferred<T> {
+  promise:Promise<T>;
+  resolve:(value:T) => void;
+}
+
+function deferred<T>():Deferred<T> {
+  let resolveFn:(value:T) => void = () => undefined;
+  const promise = new Promise<T>((resolve) => {
+    resolveFn = resolve;
+  });
+
+  return { promise, resolve: resolveFn };
+}
+
+/** One request in the form the assertions read it in. */
+function requestOf(url:string, init:RequestInit):RecordedRequest {
+  return {
+    url,
+    method: init.method ?? 'GET',
+    body: typeof init.body === 'string' ? JSON.parse(init.body) as unknown : undefined,
+    headers: (init.headers ?? {}) as Record<string, string>,
+    signal: init.signal ?? undefined,
+  };
+}
+
+/** Every request the view issued, in order, duplicates included. */
+let requests:RecordedRequest[] = [];
+
+/**
+ * The addresses the stub was asked for that no builder produces.
+ *
+ * The transport classifies a throw out of `fetch` into a typed error the case may not inspect, so a
+ * stray request is recorded here as well and the surrounding `afterEach` fails the case that left one
+ * behind. That record is the closure check of AAP 0.10.2.
+ */
+const unexpectedRequests:string[] = [];
+
+/** What a case may replace: the fixtures one address answers with, or the route itself. */
+interface StubOptions {
+  workPackages?:unknown;
+  workPackagesStatus?:number;
+  workPackagesRoute?:Route;
+  formRoute?:Route;
+  patchRoute?:Route;
+  weekDays?:unknown;
+  nonWorkingDays?:unknown;
+}
+
+/** How many requests the stub has not answered yet. */
+let inFlight = 0;
+
+/**
+ * Answers the five addresses the planner may reach, and fails on anything else.
+ *
+ * The failure is the point: a request outside those addresses is a behaviour change this tree must
+ * not make, so it is recorded and rejected rather than answered with a plausible-looking document.
+ */
+function stubApi(options:StubOptions = {}):void {
+  const weekDaysBody = options.weekDays ?? WEEKDAYS;
+  const nonWorkingDaysBody = options.nonWorkingDays ?? [];
+  const workPackagesBody = options.workPackages ?? collection(workPackagesFixture());
+
+  /**
+   * Counts one request as outstanding until its answer has arrived.
+   *
+   * The view asks again whenever the window it draws changes, so "nothing is outstanding" is the only
+   * honest reading of "the view has settled": counting the requests made would call it idle in the
+   * moment between an answer and the question that answer provokes.
+   */
+  const tracked = (answer:Promise<Response>):Promise<Response> => {
+    inFlight += 1;
+
+    return answer.finally(() => {
+      inFlight -= 1;
+    });
+  };
+
+  const fetchMock = vi.fn((input:unknown, init:RequestInit = {}) => {
+    const request = requestOf(urlOf(input), init);
+    const path = pathnameOf(request.url);
+
+    requests.push(request);
+
+    if (path === WEEK_DAYS_PATH) {
+      return tracked(Promise.resolve(jsonResponse(200, collection(weekDaysBody as unknown[]))));
+    }
+
+    if (path === NON_WORKING_DAYS_PATH) {
+      return tracked(Promise.resolve(jsonResponse(200, collection(nonWorkingDaysBody as unknown[]))));
+    }
+
+    if (path === WORK_PACKAGES_PATH) {
+      return tracked(Promise.resolve(options.workPackagesRoute !== undefined
+        ? options.workPackagesRoute(request)
+        : jsonResponse(options.workPackagesStatus ?? 200, workPackagesBody)));
+    }
+
+    const writeKind = writeKindOf(path);
+
+    if (writeKind === 'form') {
+      return tracked(Promise.resolve(options.formRoute !== undefined
+        ? options.formRoute(request)
+        : jsonResponse(200, formAnswer())));
+    }
+
+    if (writeKind === 'patch') {
+      return tracked(Promise.resolve(options.patchRoute !== undefined
+        ? options.patchRoute(request)
+        : jsonResponse(200, workPackageDocument({ assignee: ADA }))));
+    }
+
+    unexpectedRequests.push(request.url);
+    return tracked(Promise.reject(new Error(`Unexpected request: ${request.url}`)));
+  });
+
+  vi.stubGlobal('fetch', fetchMock);
+}
+
+/** Every request whose address is one of the two the write path uses, in the order they were made. */
+function writeRequests():RecordedRequest[] {
+  return requests.filter((request) => writeKindOf(pathnameOf(request.url)) !== undefined);
+}
+
+/** The requests that reached one pathname, in the order they were made. */
+function requestsTo(path:string):RecordedRequest[] {
+  return requests.filter((request) => pathnameOf(request.url) === path);
+}
+
+/** The last request that reached one pathname, or `undefined` when none did. */
+function lastRequestTo(path:string):RecordedRequest|undefined {
+  return requestsTo(path).pop();
+}
+
+/** An element the case requires to be there, or a failure naming what is missing. */
+function requireElement<T extends Element>(element:T|null, description:string):T {
+  if (element === null) {
+    throw new Error(`The planner rendered no ${description}.`);
+  }
+
+  return element;
+}
+
+/**
+ * Waits until a condition holds, without asserting.
+ *
+ * A case keeps every `expect` it makes, so a failure names the value it saw; this only waits for the
+ * DOM the calendar builds asynchronously, and reports the condition it was waiting for when it does
+ * not arrive.
+ */
+async function waitUntil(condition:() => boolean, description:string):Promise<void> {
+  await waitFor(() => {
+    if (!condition()) {
+      throw new Error(`Timed out waiting for ${description}.`);
+    }
+  }, { timeout: WAIT_TIMEOUT_MS });
+}
+
+/** The four callbacks the planner is handed, so a case can assert what a control asked for. */
+interface PlannerHandlers {
+  onShowAddAssignee:Mock;
+  onAddAssignee:Mock;
+  onRemoveAssignee:Mock;
+  onOpenWorkPackage:Mock;
+}
+
+let handlers:PlannerHandlers;
+
+/** The client one mount reads from, unless the case lets the provider own one. */
+let queryClient:QueryClient;
+
+/**
+ * Every calendar the library built, in the order it was built.
+ *
+ * The planner rebuilds its instance once when the configured working week arrives, because the
+ * `hiddenDays` of the work-week view are part of the option set it is constructed with. The last
+ * entry is therefore the instance the view is showing.
+ */
+const instances:Calendar[] = [];
+
+/**
+ * The library's own `render`, taken once at module load.
+ *
+ * A calendar keeps its instance to itself, so the one moment it hands the instance to the page is its
+ * own render; the spy installed per case calls this reference with the instance it was invoked on, and
+ * taking it here rather than through the prototype keeps the spy from calling itself.
+ */
+// The reference is only ever applied with `call`, on the instance the spy was invoked on, so the
+// `this` the rule warns about is exactly what is preserved here.
+// eslint-disable-next-line @typescript-eslint/unbound-method
+const fullCalendarRender = Calendar.prototype.render;
+
+/** The live calendar, or a failure naming that nothing was built. */
+function currentCalendar():Calendar {
+  const instance = instances[instances.length - 1];
+
+  if (instance === undefined) {
+    throw new Error('The planner built no calendar.');
+  }
+
+  return instance;
+}
+
+/** What a case may say about the mount it wants. */
+interface MountOptions {
+  /** The props to override, merged over the defaults. */
+  props?:Partial<PlannerProps>;
+  /** Let the provider own the client, so unmounting tears the client down (AAP 0.12.3). */
+  ownClient?:boolean;
+}
+
+/**
+ * Mounts the planner body inside the three providers the element host composes around it.
+ *
+ * The context is the injected one rather than read from meta tags, and the toasts are the real
+ * provider's, because both are what the feature specs see on the page.
+ */
+function mountView(options:MountOptions = {}):ReturnType<typeof render> {
+  const planner = createElement(Planner, {
+    query: undefined,
+    queryProps: FIXTURE_QUERY_PROPS,
+    projectId: PROJECT_ID,
+    principals: PRINCIPALS,
+    currentView: 'resourceTimelineWorkWeek',
+    showAddAssigneeLane: false,
+    onShowAddAssignee: handlers.onShowAddAssignee,
+    onAddAssignee: handlers.onAddAssignee,
+    onRemoveAssignee: handlers.onRemoveAssignee,
+    onOpenWorkPackage: handlers.onOpenWorkPackage,
+    ...options.props,
+  });
+
+  const providers = createElement(PageContextProvider, {
+    value: PAGE_CONTEXT,
+    children: createElement(ToastProvider, { children: planner }),
+  });
+
+  return render(options.ownClient === true
+    ? createElement(QueryProvider, { children: providers })
+    : createElement(QueryProvider, { client: queryClient, children: providers }));
+}
+
+/**
+ * Waits until the view has stopped asking for anything.
+ *
+ * The planner rebuilds its calendar once, when the configured working week answers, and that rebuild
+ * reports a new window and re-asks the query. A state read before the rebuild has settled is the state
+ * of the window the next render replaces, so every case reads the DOM after this point rather than
+ * during it.
+ */
+async function waitForIdle():Promise<void> {
+  let seen = -1;
+
+  await waitUntil(() => {
+    if (inFlight !== 0 || requests.length !== seen) {
+      seen = requests.length;
+
+      return false;
+    }
+
+    return true;
+  }, 'the view to finish what it asked for');
+}
+
+/** Waits until the placeholder rows are gone, which is what "loaded" means to the page object. */
+async function waitForLoaded(container:HTMLElement):Promise<void> {
+  await waitUntil(
+    () => container.querySelector('.op-team-planner--wp-loading-skeleton') === null
+      && container.querySelector('.fc-timeline-lane[data-resource-id]') !== null,
+    'the lanes and the end of the loading state',
+  );
+
+  await waitForIdle();
+}
+
+/** Waits until an event carrying the given subject is drawn, and returns it. */
+async function waitForEvent(container:HTMLElement, subject:string):Promise<HTMLElement> {
+  let found:HTMLElement|null = null;
+
+  await waitUntil(() => {
+    found = Array.from(container.querySelectorAll<HTMLElement>('.fc-event'))
+      .find((event) => (event.textContent ?? '').includes(subject)) ?? null;
+
+    return found !== null;
+  }, `the event for "${subject}"`);
+
+  return requireElement<HTMLElement>(found, `event for "${subject}"`);
+}
+
+/** A gesture as the calendar's callbacks receive one: the event, and what to undo it with. */
+interface FabricatedGesture {
+  event:Record<string, unknown>;
+  revert:Mock;
+}
+
+/** The work package the fixture event carries, read off the event the calendar drew. */
+function workPackageOf(calendar:Calendar, id:number = WORK_PACKAGE_ID):PlannerCalendarWorkPackage {
+  const event = calendar.getEvents().find((candidate) => (
+    (candidate.extendedProps as { workPackage?:PlannerCalendarWorkPackage }).workPackage?.id === String(id)
+  ));
+  const workPackage = (event?.extendedProps as { workPackage?:PlannerCalendarWorkPackage }|undefined)?.workPackage;
+
+  if (workPackage === undefined) {
+    throw new Error(`The calendar drew no event for work package ${id}.`);
+  }
+
+  return workPackage;
+}
+
+/**
+ * A resize or a drag of an existing event, as FullCalendar reports one.
+ *
+ * `extra` carries what only a drag reports — the lane it landed on, as `newResource` — which the
+ * library hands over beside the event rather than in it.
+ */
+function movedGesture(
+  workPackage:PlannerCalendarWorkPackage,
+  dates:{ start:string; end:string },
+  extra:{ newResource?:{ id:string } } = {},
+):FabricatedGesture {
+  return {
+    event: {
+      extendedProps: { workPackage },
+      startStr: dates.start,
+      endStr: dates.end,
+    },
+    ...extra,
+    revert: vi.fn(),
+  };
+}
+
+/** A card dropped out of the add-existing pane, which the calendar names `external-<id>`. */
+function droppedGesture(assignee:string, dates:{ start:string; end:string }):FabricatedGesture {
+  return {
+    event: {
+      id: `external-${DROPPED_WORK_PACKAGE_ID}`,
+      title: DROPPED_SUBJECT,
+      extendedProps: {},
+      start: null,
+      end: null,
+      startStr: dates.start,
+      endStr: dates.end,
+      getResources: () => [{ id: assignee }],
+    },
+    revert: vi.fn(),
+  };
+}
+
+/**
+ * The value of one option the calendar was built with.
+ *
+ * FullCalendar keeps the option object it was handed, so this returns the very value the component
+ * registered — which is why a gesture can be driven through the library's own entry point rather than
+ * through a copy of the callback.
+ */
+function optionOf<T>(calendar:Calendar, name:string):T|undefined {
+  return (calendar as unknown as { getOption(option:string):T|undefined }).getOption(name);
+}
+
+/**
+ * Runs one gesture through the callback the calendar was built with.
+ *
+ * `act` wraps the call because the callback sets state before it starts writing; the request sequence
+ * it starts continues afterwards, and the case that asserts on it waits for that.
+ */
+async function runGesture(
+  calendar:Calendar,
+  name:'eventResize'|'eventDrop'|'eventReceive',
+  gesture:FabricatedGesture,
+):Promise<void> {
+  const callback = optionOf<(arg:FabricatedGesture) => void>(calendar, name);
+
+  if (callback === undefined) {
+    throw new Error(`The calendar registered no ${name} callback.`);
+  }
+
+  await act(async () => {
+    callback(gesture);
+    await Promise.resolve();
+  });
+}
+
+/** The message one toast carries, by its modifier. */
+function toastText(container:HTMLElement, type:'success'|'error'):string {
+  return Array.from(container.querySelectorAll<HTMLElement>(`.op-toast.-${type}`))
+    .map((toast) => toast.textContent ?? '')
+    .join('\n');
+}
+
+/**
+ * The flag the hostile text would set if any layer put it into the DOM as markup.
+ *
+ * Read through a dictionary type rather than by property name, so the identifier the payload names is
+ * written once, in `HOSTILE_TEXT`.
+ */
+function windowPwned():boolean|undefined {
+  return (window as unknown as Record<string, unknown>)[PWNED_FLAG] as boolean|undefined;
+}
+
+/** Clears the flag a case would have set, so it cannot colour the next case's result. */
+function clearPwned():void {
+  delete (window as unknown as Record<string, unknown>)[PWNED_FLAG];
+}
+
+
+describe('Planner', () => {
+  let csrfMeta:HTMLMetaElement;
+  let hrefBefore:string;
+
+  beforeEach(() => {
+    // Every spec file shares one browser page, so a meta tag that outlived its case would sign the
+    // next case's requests.
+    document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
+
+    csrfMeta = document.createElement('meta');
+    csrfMeta.name = 'csrf-token';
+    csrfMeta.content = CSRF_TOKEN;
+    document.head.append(csrfMeta);
+
+    // The translator every case runs against: it answers with the key it was asked for, which is what
+    // the empty `I18n` instance of the global setup does, so nothing here depends on a shipped
+    // sentence.
+    vi.stubGlobal('I18n', { locale: LOCALE, t: (key:string) => key });
+    // The asset root the empty state's illustration is resolved against.
+    vi.stubGlobal('publicAssetPath', '/assets/');
+
+    // The page the element is rendered on. Every case drives the real location, and all spec files
+    // share one browser page.
+    hrefBefore = window.location.href;
+    window.history.replaceState({}, '', PLANNER_PATH);
+
+    handlers = {
+      onShowAddAssignee: vi.fn(),
+      onAddAssignee: vi.fn(),
+      onRemoveAssignee: vi.fn(),
+      onOpenWorkPackage: vi.fn(),
+    };
+
+    queryClient = createQueryClient();
+    requests = [];
+    inFlight = 0;
+    unexpectedRequests.length = 0;
+    instances.length = 0;
+
+    // The calendar keeps its instance to itself, so the one moment it hands the instance to the page is
+    // its own render. The spy records it and runs the library's render unchanged.
+    vi.spyOn(Calendar.prototype, 'render').mockImplementation(function capture(this:Calendar) {
+      instances.push(this);
+      fullCalendarRender.call(this);
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+
+    const stray = unexpectedRequests.join(', ');
+    unexpectedRequests.length = 0;
+
+    queryClient.clear();
+    csrfMeta.remove();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    window.history.replaceState({}, '', hrefBefore);
+    clearPwned();
+
+    // Reported by hand rather than with `expect`, which the lint rules keep inside a case: a request to
+    // an address no builder produces fails the case that made it, even where the transport turned the
+    // stub's rejection into an error state the case did not read.
+    if (stray !== '') {
+      throw new Error(`A request reached an address no endpoint builder produces: ${stray}`);
+    }
+  });
+
+  describe('the planner frame', () => {
+    it('renders the pane the page object waits on, with the timeline inside its full-calendar host', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const pane = requireElement(
+        container.querySelector<HTMLElement>('[data-test-selector="op-team-planner--calendar-pane"]'),
+        'calendar pane',
+      );
+
+      // `Pages::TeamPlanner#wait_for_loaded` waits for exactly these two: the pane, and a literal
+      // `full-calendar` node inside it.
+      expect(pane.querySelector('full-calendar')).not.toBeNull();
+      expect(pane.querySelector('.fc')).not.toBeNull();
+      expect(container.querySelector('[data-test-selector="op-team-planner-footer"]')).not.toBeNull();
+      expect(currentCalendar().view.type).toBe('resourceTimelineWorkWeek');
+    });
+
+    it('reaches only the three collection addresses the builders produce, for the window it draws', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const { activeStart, activeEnd } = currentCalendar().view;
+      const from = dayKeyOf(activeStart);
+      const to = dayKeyOf(activeEnd);
+      const props = replaceDatesInterval(FIXTURE_QUERY_PROPS, from, to);
+
+      expect(lastRequestTo(NON_WORKING_DAYS_PATH)?.url)
+        .toBe(nonWorkingDaysPath({ from: `${from.slice(0, 4)}-01-01`, to: `${to.slice(0, 4)}-12-31` }));
+      expect(lastRequestTo(WORK_PACKAGES_PATH)?.url)
+        .toBe(workPackagesPath(queryParamsFromProps(props), PROJECT_ID));
+      expect(lastRequestTo(WEEK_DAYS_PATH)?.url).toBe(weekDaysPath());
+
+      // Reach is closed: the three addresses above, and nothing else (AAP 0.10.2).
+      expect(new Set(requests.map((request) => pathnameOf(request.url))))
+        .toEqual(new Set([WEEK_DAYS_PATH, NON_WORKING_DAYS_PATH, WORK_PACKAGES_PATH]));
+    });
+  });
+
+  describe('the loading state', () => {
+    it('draws the placeholder rows until the query answers, and takes them out once it has', async () => {
+      const answer = deferred<Response>();
+
+      stubApi({ workPackagesRoute: () => answer.promise });
+
+      const { container } = mountView();
+
+      await waitUntil(
+        () => container.querySelector('.op-team-planner--wp-loading-skeleton') !== null,
+        'the loading skeleton',
+      );
+
+      answer.resolve(jsonResponse(200, collection(workPackagesFixture())));
+
+      // `wait_for_loaded` asserts the same absence, so the placeholder has to disappear on its own.
+      await waitForLoaded(container);
+
+      expect(container.querySelectorAll('.op-team-planner--wp-loading-skeleton')).toHaveLength(0);
+      expect(container.querySelectorAll('.fc-timeline-lane[data-resource-id]')).toHaveLength(PRINCIPALS.length);
+    });
+  });
+
+  describe('the lanes', () => {
+    it('draws one lane per assignee, named as text, with the control that removes it', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const ada = requireElement(
+        container.querySelector<HTMLElement>(`.fc-timeline-lane[data-resource-id="${ADA}"]`),
+        "Ada's lane",
+      );
+      const grace = requireElement(
+        container.querySelector<HTMLElement>(`.fc-timeline-lane[data-resource-id="${GRACE}"]`),
+        "Grace's lane",
+      );
+
+      // `Pages::TeamPlanner#within_lane` scopes a case to one assignee's row, and `#event` finds the
+      // card inside it, so each row carries exactly its own work package.
+      expect(ada.querySelectorAll('.fc-event')).toHaveLength(1);
+      expect(grace.querySelectorAll('.fc-event')).toHaveLength(1);
+
+      // `#expect_assignee` reads the name off a `.fc-resource`, which is where a lane header's React
+      // tree is mounted; the header is a `.tp-assignee` naming the principal as text.
+      await waitUntil(
+        () => PRINCIPALS.every((principal) => (
+          Array.from(container.querySelectorAll<HTMLElement>('.fc-resource'))
+            .some((header) => (header.textContent ?? '').includes(principal.name))
+        )),
+        'a lane header naming each assignee',
+      );
+      expect(container.querySelector<HTMLElement>('.tp-assignee')?.textContent).toContain('Ada');
+
+      await waitUntil(
+        () => container.querySelectorAll('[data-qa-remove-assignee]').length === PRINCIPALS.length,
+        'a remove control on both lanes',
+      );
+
+      fireEvent.click(requireElement(
+        container.querySelector<HTMLElement>('[data-qa-remove-assignee="7"]'),
+        "Ada's remove control",
+      ));
+
+      expect(handlers.onRemoveAssignee).toHaveBeenCalledWith(ADA);
+    });
+
+    it('marks a changeable event draggable and resizable, and leaves a closed one unmarked', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      const changeable = await waitForEvent(container, WORK_PACKAGE_SUBJECT);
+      const closed = await waitForEvent(container, READ_ONLY_SUBJECT);
+
+      expect(changeable.matches('.fc-event-draggable')).toBe(true);
+      expect(changeable.matches('.fc-event-resizable')).toBe(true);
+      // `expect_wp_not_resizable` and `expect_wp_not_draggable` of the page object.
+      expect(closed.matches('.fc-event:not(.fc-event-resizable)')).toBe(true);
+      expect(closed.matches('.fc-event:not(.fc-event-draggable)')).toBe(true);
+
+      // A work package nobody is assigned to has no lane, so it is not drawn at all.
+      expect(container.querySelectorAll('.fc-event')).toHaveLength(2);
+      expect(container.textContent).not.toContain('Nobody owns me');
+
+      // The hooks the split-view specs click and read on a card.
+      const card = requireElement(
+        changeable.querySelector<HTMLElement>('.op-wp-single-card'),
+        "the event's card",
+      );
+
+      expect(card.getAttribute('data-work-package-id')).toBe(String(WORK_PACKAGE_ID));
+      expect(requireElement(
+        card.querySelector<HTMLElement>('[data-test-selector="op-wp-single-card--content-subject"]'),
+        "the card's subject",
+      ).textContent).toBe(WORK_PACKAGE_SUBJECT);
+
+      fireEvent.click(requireElement(
+        card.querySelector<HTMLElement>('[data-test-selector="op-wp-single-card--details-button"]'),
+        "the card's details control",
+      ));
+
+      expect(handlers.onOpenWorkPackage).toHaveBeenCalledWith(String(WORK_PACKAGE_ID), 'split');
+    });
+  });
+
+  describe('the empty state', () => {
+    it('shows the blankslate and opens the add row from its button when no assignee is left', async () => {
+      stubApi({ workPackages: collection([]) });
+      const { container } = mountView({ props: { principals: [] } });
+
+      await waitForIdle();
+      await waitUntil(
+        () => container.querySelector('.op-team-planner--no-data') !== null,
+        'the empty state',
+      );
+
+      const emptyState = requireElement(
+        container.querySelector<HTMLElement>('.op-team-planner--no-data'),
+        'empty state',
+      );
+
+      expect(emptyState.textContent).toContain(NO_DATA_KEY);
+      expect(container.querySelector('.op-team-planner--wp-loading-skeleton')).toBeNull();
+
+      fireEvent.click(requireElement(
+        container.querySelector<HTMLElement>('[data-test-selector="op-team-planner--empty-state-button"]'),
+        'the empty state button',
+      ));
+
+      expect(handlers.onShowAddAssignee).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('the mapping from a work package to an event', () => {
+    it('skips a work package nobody is assigned to', () => {
+      expect(mapWorkPackageToEvent(plannerWorkPackage({ assignee: null }))).toBeUndefined();
+      expect(mapWorkPackageToEvent(plannerWorkPackage({ assignee: { href: '' } }))).toBeUndefined();
+    });
+
+    it('draws an assigned work package as an all-day event ending the day after its due date', () => {
+      const workPackage = plannerWorkPackage();
+      const event = mapWorkPackageToEvent(workPackage);
+
+      // The event id names the pair, so one work package assigned to two people is two events.
+      expect(event?.id).toBe(`${workPackage.href}-${ADA}`);
+      expect(event?.resourceId).toBe(ADA);
+      expect(event?.title).toBe(WORK_PACKAGE_SUBJECT);
+      expect(event?.start).toBe('2024-06-10');
+      expect(event?.end).toBe('2024-06-13');
+      expect(event?.allDay).toBe(true);
+      expect(event?.extendedProps.workPackage).toBe(workPackage);
+      expect(event?.durationEditable).toBe(true);
+    });
+
+    it('reads the single date of a milestone as both ends of its event', () => {
+      const milestone = plannerWorkPackage({
+        startDate: null, dueDate: null, date: '2024-06-10',
+      });
+      const event = mapWorkPackageToEvent(milestone);
+
+      expect(event?.start).toBe('2024-06-10');
+      expect(event?.end).toBe('2024-06-11');
+      // One date cannot be stretched, which is what `durationEditable` is read for.
+      expect(event?.durationEditable).toBe(false);
+    });
+  });
+
+  describe('the values a gesture sends', () => {
+    it('turns a resize into both ends, its exclusive end read back to the due date', () => {
+      expect(buildDateChangeValues('resize', plannerWorkPackage(), { start: RESIZED_START, end: RESIZED_END }))
+        .toEqual({ startDate: RESIZED_START, dueDate: '2024-06-12' });
+    });
+
+    it('moves a work package without changing its length, in the shape the work package has', () => {
+      // A duration keeps the work identical across non-working days, which is why it travels.
+      expect(buildDateChangeValues(
+        'move',
+        plannerWorkPackage({ duration: 'P3D' }),
+        { start: RESIZED_START, end: RESIZED_END },
+      )).toEqual({ duration: 'P3D', startDate: RESIZED_START });
+
+      // A work package with a due date alone keeps that shape: only the end it holds is written.
+      expect(buildDateChangeValues(
+        'move',
+        plannerWorkPackage({ startDate: null, duration: 'P1D' }),
+        { start: RESIZED_START, end: RESIZED_END },
+      )).toEqual({ duration: 'P1D', dueDate: '2024-06-12' });
+    });
+
+    it('carries the assignee of the lane a gesture lands on, and nothing for the lane it came from', () => {
+      expect(buildDateChangeValues(
+        'move',
+        plannerWorkPackage(),
+        { start: RESIZED_START, end: RESIZED_END },
+        GRACE,
+      )).toEqual({ startDate: RESIZED_START, assignee: { href: GRACE } });
+
+      expect(buildDateChangeValues(
+        'move',
+        plannerWorkPackage(),
+        { start: RESIZED_START, end: RESIZED_END },
+        ADA,
+      )).toEqual({ startDate: RESIZED_START });
+    });
+
+    it('composes a drop from the pane with its lane and a one-day duration by default', () => {
+      const dropped:PlannerWorkPackage = {
+        id: String(DROPPED_WORK_PACKAGE_ID),
+        href: '',
+        subject: DROPPED_SUBJECT,
+        displayId: String(DROPPED_WORK_PACKAGE_ID),
+        startDate: null,
+        dueDate: null,
+        duration: null,
+      };
+
+      expect(buildPlannerDropValues(dropped, DROPPED_START, GRACE))
+        .toEqual({ startDate: DROPPED_START, duration: 'P1D', assignee: { href: GRACE } });
+      // A work package that has a duration keeps it, so a drop never changes the length of the work.
+      expect(buildPlannerDropValues({ ...dropped, duration: 'P4D' }, DROPPED_START, GRACE).duration).toBe('P4D');
+      // The composition the `receive` gesture sends is the same one.
+      expect(buildDateChangeValues('receive', dropped, { start: DROPPED_START, end: DROPPED_END }, GRACE))
+        .toEqual({ startDate: DROPPED_START, duration: 'P1D', assignee: { href: GRACE } });
+    });
+
+    it('never mutates the work package it reads', () => {
+      const workPackage = plannerWorkPackage({ duration: 'P3D' });
+      const snapshot = structuredClone(workPackage);
+
+      buildDateChangeValues('resize', workPackage, { start: RESIZED_START, end: RESIZED_END }, GRACE);
+      buildDateChangeValues('move', workPackage, { start: RESIZED_START, end: RESIZED_END });
+      buildDateChangeValues('receive', workPackage, { start: RESIZED_START, end: RESIZED_END }, GRACE);
+
+      expect(workPackage).toEqual(snapshot);
+    });
+  });
+
+  describe('the views', () => {
+    it('hides the configured non-working weekdays of the work-week view, and only of that view', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const views = optionOf<Record<string, { hiddenDays?:number[] }>>(currentCalendar(), 'views') ?? {};
+
+      // The answer `GET /api/v3/days/week` gave decides the columns, which is the promise of
+      // `hiddenDays`: the four longer views keep every day of the week.
+      expect(views.resourceTimelineWorkWeek.hiddenDays).toEqual(toFullCalendarHiddenDays([6, 7]));
+      expect(views.resourceTimelineWeek.hiddenDays).toBeUndefined();
+      expect(views.resourceTimelineTwoWeeks.hiddenDays).toBeUndefined();
+    });
+  });
+
+  describe('the write path', () => {
+    it('validates a resize through the form before patching it, and reports the success the view reports', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+      const gesture = movedGesture(workPackageOf(calendar), { start: RESIZED_START, end: RESIZED_END });
+
+      await runGesture(calendar, 'eventResize', gesture);
+
+      await waitUntil(() => requestsTo(PATCH_PATH).length === 1, 'the patch');
+
+      // The order is the guarantee: the form projected the change, and only then was it patched.
+      expect(writeRequests().map((request) => pathnameOf(request.url))).toEqual([FORM_PATH, PATCH_PATH]);
+      // The token the page rendered signs the write, read per request rather than held.
+      expect(requestsTo(FORM_PATH)[0].headers['X-CSRF-Token']).toBe(CSRF_TOKEN);
+      expect(requestsTo(FORM_PATH)[0].body).toEqual({
+        lockVersion: LOCK_VERSION,
+        _links: {},
+        startDate: RESIZED_START,
+        dueDate: '2024-06-12',
+      });
+      expect(requestsTo(PATCH_PATH)[0].body).toEqual({
+        lockVersion: LOCK_VERSION,
+        _links: {},
+        startDate: RESIZED_START,
+        dueDate: '2024-06-12',
+      });
+      expect(gesture.revert).not.toHaveBeenCalled();
+
+      await waitUntil(() => toastText(container, 'success') !== '', 'the success toast');
+      expect(toastText(container, 'success')).toContain(SUCCESS_KEY);
+    });
+
+    it('sends no patch at all when the form refuses the change, and reports the message it gave', async () => {
+      stubApi({
+        formRoute: () => Promise.resolve(jsonResponse(200, formAnswer({
+          validationErrors: { startDate: { message: VALIDATION_MESSAGE } },
+        }))),
+      });
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+      const gesture = movedGesture(workPackageOf(calendar), { start: RESIZED_START, end: RESIZED_END });
+
+      await runGesture(calendar, 'eventResize', gesture);
+
+      await waitUntil(() => toastText(container, 'error') !== '', 'the refusal toast');
+
+      // A form answers 200 and refuses in its body, so the patch is what the refusal has to prevent.
+      expect(requestsTo(PATCH_PATH)).toHaveLength(0);
+      expect(writeRequests().map((request) => pathnameOf(request.url))).toEqual([FORM_PATH]);
+      expect(toastText(container, 'error')).toContain(VALIDATION_MESSAGE);
+      // The gesture is put back, because the API did not accept where it moved the event.
+      expect(gesture.revert).toHaveBeenCalledTimes(1);
+    });
+
+    const FAILURES:[string, Route, string][] = [
+      ['a conflict', () => Promise.resolve(jsonResponse(409, { message: CONFLICT_MESSAGE })), CONFLICT_MESSAGE],
+      ['a rejected attribute', () => Promise.resolve(jsonResponse(422, { message: CONSTRAINT_MESSAGE })), CONSTRAINT_MESSAGE],
+      ['a transport failure', () => Promise.reject(new Error('the network is down')), INTERNAL_ERROR_KEY],
+    ];
+
+    it.each(FAILURES)('puts the event back and reports %s without retrying', async (_label, route, message) => {
+      stubApi({ patchRoute: route });
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+      const gesture = movedGesture(workPackageOf(calendar), { start: RESIZED_START, end: RESIZED_END });
+
+      await runGesture(calendar, 'eventResize', gesture);
+
+      await waitUntil(() => toastText(container, 'error') !== '', 'the error toast');
+
+      expect(toastText(container, 'error')).toContain(message);
+      expect(gesture.revert).toHaveBeenCalledTimes(1);
+      // One form and one patch, and nothing after them: a failed write is never repeated behind the
+      // user's back.
+      expect(writeRequests().map((request) => pathnameOf(request.url))).toEqual([FORM_PATH, PATCH_PATH]);
+    });
+
+    it('writes a card dropped out of the add-existing pane through the same form-then-patch sequence', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+      const gesture = droppedGesture(GRACE, { start: DROPPED_START, end: DROPPED_END });
+
+      await runGesture(calendar, 'eventReceive', gesture);
+
+      await waitUntil(() => requestsTo(DROPPED_PATCH_PATH).length === 1, 'the patch');
+
+      expect(writeRequests().map((request) => pathnameOf(request.url)))
+        .toEqual([DROPPED_FORM_PATH, DROPPED_PATCH_PATH]);
+
+      const body = requestsTo(DROPPED_PATCH_PATH)[0].body as Record<string, unknown>;
+
+      expect(body.startDate).toBe(DROPPED_START);
+      // One day, because the drag covered one day and the work package has no duration of its own.
+      expect(body.duration).toBe('P1D');
+      // The lane it was dropped on travels as the relation it is.
+      expect(body._links).toEqual({ assignee: { href: GRACE } });
+      // A work package that was never on the timeline has no version to send.
+      expect(body.lockVersion).toBeUndefined();
+      expect(gesture.revert).not.toHaveBeenCalled();
+    });
+
+    it('writes a drag onto another lane as the same change, assigned to the lane it landed on', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+      const gesture = movedGesture(
+        workPackageOf(calendar),
+        { start: RESIZED_START, end: RESIZED_END },
+        { newResource: { id: GRACE } },
+      );
+
+      await runGesture(calendar, 'eventDrop', gesture);
+
+      await waitUntil(() => requestsTo(PATCH_PATH).length === 1, 'the patch');
+
+      expect(writeRequests().map((request) => pathnameOf(request.url))).toEqual([FORM_PATH, PATCH_PATH]);
+      // A move keeps the shape the work package has and takes the lane it was dropped on, which is a
+      // relation: the projection named it, so it travels in `_links`.
+      expect(requestsTo(PATCH_PATH)[0].body).toEqual({
+        lockVersion: LOCK_VERSION,
+        _links: { assignee: { href: GRACE } },
+        startDate: RESIZED_START,
+      });
+      expect(gesture.revert).not.toHaveBeenCalled();
+    });
+
+    it('refuses a gesture that lands on a day nobody works, and sends nothing', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+      const resize = movedGesture(workPackageOf(calendar), { start: SATURDAY, end: SUNDAY_END });
+
+      await runGesture(calendar, 'eventResize', resize);
+
+      await waitUntil(() => toastText(container, 'error') !== '', 'the non-working day message');
+
+      expect(toastText(container, 'error')).toContain(NON_WORKING_DAY_KEY);
+      expect(resize.revert).toHaveBeenCalledTimes(1);
+
+      const drop = droppedGesture(GRACE, { start: SATURDAY, end: SUNDAY_END });
+
+      await runGesture(calendar, 'eventReceive', drop);
+
+      expect(drop.revert).toHaveBeenCalledTimes(1);
+      expect(writeRequests()).toHaveLength(0);
+    });
+  });
+
+  describe('the failure states', () => {
+    it('reports a failed query in a toast and keeps the pane usable', async () => {
+      stubApi({ workPackagesStatus: 500, workPackages: { message: API_ERROR_MESSAGE } });
+      const { container } = mountView();
+
+      await waitUntil(() => toastText(container, 'error') !== '', 'the error toast');
+
+      expect(toastText(container, 'error')).toContain(API_ERROR_MESSAGE);
+      // The failure is reported, not rendered in place of the page: the pane, the timeline and the
+      // footer are still there, so the grid keeps working.
+      expect(container.querySelector('[data-test-selector="op-team-planner--calendar-pane"]')).not.toBeNull();
+      expect(container.querySelector('full-calendar .fc')).not.toBeNull();
+      expect(container.querySelector('[data-test-selector="op-team-planner-footer"]')).not.toBeNull();
+
+      await waitUntil(
+        () => container.querySelector('.op-team-planner--wp-loading-skeleton') === null,
+        'the loading state to end',
+      );
+
+      expect(toastText(container, 'success')).toBe('');
+    });
+  });
+
+  describe('the teardown', () => {
+    it('destroys the calendar and leaves no node behind when the view unmounts', async () => {
+      stubApi();
+      const destroy = vi.spyOn(Calendar.prototype, 'destroy');
+      const { container, unmount } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+
+      unmount();
+
+      expect(destroy.mock.instances).toContain(calendar);
+      expect(container.querySelectorAll('[class*="fc-"]')).toHaveLength(0);
+    });
+
+    it('cancels the request still in flight rather than writing into a detached tree', async () => {
+      const answer = deferred<Response>();
+
+      stubApi({ workPackagesRoute: () => answer.promise });
+
+      // The provider owns this mount's client, which is the composition the element host builds, so
+      // unmounting is what cancels the work the view left behind (AAP 0.12.3).
+      const { unmount } = mountView({ ownClient: true });
+
+      await waitUntil(() => requestsTo(WORK_PACKAGES_PATH).length > 0, 'the work packages request');
+
+      const pending = requestsTo(WORK_PACKAGES_PATH);
+
+      unmount();
+
+      await waitUntil(
+        () => pending.every((request) => request.signal?.aborted === true),
+        'the request to be cancelled',
+      );
+
+      const issued = requests.length;
+
+      // The answer arrives after the view is gone, and nothing is written from it.
+      answer.resolve(jsonResponse(200, collection(workPackagesFixture())));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+
+      expect(requests).toHaveLength(issued);
+      expect(document.querySelector('.op-toast')).toBeNull();
+    });
+  });
+
+  describe('the content safety', () => {
+    it('renders a hostile subject as literal text', async () => {
+      stubApi({
+        workPackages: collection([
+          workPackageDocument({ id: WORK_PACKAGE_ID, subject: HOSTILE_TEXT, assignee: ADA }),
+        ]),
+      });
+      const { container } = mountView();
+
+      const event = await waitForEvent(container, HOSTILE_TEXT);
+
+      expect(event.textContent).toContain(HOSTILE_TEXT);
+      // Nothing was inserted as markup: no element was created from the text, and no handler in it ran.
+      expect(container.querySelectorAll('.fc-event img')).toHaveLength(0);
+      expect(windowPwned()).toBeUndefined();
+    });
+  });
+
+  describe('the storage', () => {
+    it('writes nothing to web storage or to a cookie, not even the token it signs a write with', async () => {
+      stubApi();
+      const setItem = vi.spyOn(Storage.prototype, 'setItem');
+      const cookieBefore = document.cookie;
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+
+      await runGesture(calendar, 'eventResize', movedGesture(
+        workPackageOf(calendar),
+        { start: RESIZED_START, end: RESIZED_END },
+      ));
+
+      await waitUntil(() => requestsTo(PATCH_PATH).length === 1, 'the patch');
+      await waitUntil(() => toastText(container, 'success') !== '', 'the success toast');
+
+      expect(setItem).not.toHaveBeenCalled();
+      expect(document.cookie).toBe(cookieBefore);
+    });
+  });
+});
+
