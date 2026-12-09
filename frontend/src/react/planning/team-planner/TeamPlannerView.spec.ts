@@ -44,19 +44,26 @@
  *
  * No case asserts a sentence from a locale file: the translator answers with the key, so a title is
  * compared with the key the planner reads rather than with a shipped string.
+ *
+ * The chrome configuration the page hands the shell is the subject of the rest: the seven filters the
+ * planner models itself are never offered as filter rows, the title carries either the stored query's
+ * name or the unsaved placeholder, the settings menu holds the query actions and no calendar or table
+ * option, the save affordance follows `query_props` in the URL, and a refused query is a toast beside a
+ * toolbar that keeps working rather than a page that does not render.
  */
 
 import {
-  cleanup, fireEvent, render, waitFor,
+  act, cleanup, fireEvent, render, waitFor,
 } from '@testing-library/react';
 import { createElement } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { encodeFilters } from '../api/endpoints';
+import { encodeFilters, queryPath } from '../api/endpoints';
+import { ToastProvider } from '../components/Toast';
 import { PageContextProvider } from '../context/pageContext';
 import type { PageContext } from '../context/pageContext';
-import { parseQueryProps } from '../query/useQueryProps';
+import { parseQueryProps, serializeQueryProps } from '../query/useQueryProps';
 import { QueryProvider, createQueryClient } from '../state/QueryProvider';
 import type { QueryClient } from '../state/QueryProvider';
 import { TEAM_PLANNER_HIDDEN_FILTERS, TeamPlannerView, breadcrumbItemsFor, canUpdateQueryFrom } from './TeamPlannerView';
@@ -94,6 +101,10 @@ const ASSIGNEE_HREFS = ASSIGNEE_IDS.map((id) => `/api/v3/users/${id}`);
 const DESKTOP_WIDTH = 1280;
 const MOBILE_WIDTH = 414;
 
+// The window the planner is opened on, as the URL carries it: the date and the view the view state owns.
+const WINDOW_DATE = '2026-01-05';
+const WINDOW_VIEW = 'resourceTimelineWeek';
+
 // The selectors the planner's page object drives.
 const TITLE_INPUT_SELECTOR = '.editable-toolbar-title--input';
 const SETTINGS_TRIGGER_SELECTOR = '#work-packages-settings-button';
@@ -110,14 +121,45 @@ const PLANNER_CALENDAR_PANE = '[data-test-selector="op-team-planner--calendar-pa
 const EMPTY_STATE = '.op-team-planner--no-data';
 const CONTAINER_SELECTOR = '.work-packages-partitioned-query-space--container';
 const LANE_SELECTOR = '.fc-timeline-lane[data-resource-id]';
+const TITLE_FIXED_SELECTOR = '.editable-toolbar-title--fixed';
+const SAVE_AFFORDANCE_SELECTOR = '.editable-toolbar-title--save';
+const SETTINGS_MENU_SELECTOR = '#settingsDropdown';
+const MENU_ITEM_SELECTOR = '#settingsDropdown .menu-item';
+const CONTENT_COLUMN_SELECTOR = '.work-packages-partitioned-page--content-left';
+const CONTENT_RIGHT_SELECTOR = '.work-packages-partitioned-page--content-right';
+const BREADCRUMB_ITEM_SELECTOR = '.op-breadcrumbs--items > li';
+const BREADCRUMB_CURRENT_SELECTOR = '.op-breadcrumbs--current';
+const FILTER_FORM_CONTENT_SELECTOR = '#query_form_content';
+const APPLIED_FILTER_ROW_SELECTOR = 'li.op-query-filter';
+// The select the add-filter row renders is a hosted Angular element, whose `data-id` carries the JSON
+// encoding the template gives every option, so the row itself is the way to name it.
+const ADD_FILTER_SELECTOR = 'li.advanced-filters--add-filter opce-autocompleter';
+const ERROR_BOUNDARY_SELECTOR = '.op-planning-error';
 
 // The keys the page reads, compared as keys because the translator answers with them.
 const UNSAVED_TITLE_KEY = 'js.team_planner.unsaved_title';
 const TEAM_PLANNERS_LABEL_KEY = 'js.team_planner.label_team_planner_plural';
+const ADD_EXISTING_TITLE_KEY = 'js.team_planner.add_existing_title';
+
+/*
+ * The entries of the settings menu, as keys: the planner offers the query actions and, unlike the
+ * calendar, neither the sharing entry nor the table configuration the work package list keeps.
+ */
+const SAVE_KEY = 'js.toolbar.settings.save';
+const SAVE_AS_KEY = 'js.toolbar.settings.save_as';
+const SHARE_CALENDAR_KEY = 'js.toolbar.settings.share_calendar';
+const CONFIGURE_VIEW_KEY = 'js.toolbar.settings.configure_view';
+
+// The filter whose values are plain text, kept apart from the seven the planner models itself.
+const PLAIN_FILTER_ID = 'subject';
+
+// A query name carrying markup and a handler. Nothing in these views may put it into the DOM as HTML.
+const PWNED_FLAG = '__pwned';
+const HOSTILE_TEXT = `<img src=x onerror=window.${PWNED_FLAG}=true><b>bold</b>`;
 
 // The headline a refused request answers with. The toast has to carry this very string, because the
 // views report what the API said and never compose a sentence of their own.
-const API_ERROR_MESSAGE = 'The principals could not be loaded.';
+const API_ERROR_MESSAGE = 'The request could not be answered.';
 
 // The term typed into the filter panel's search field, which is the one edit this page offers without
 // a filter schema.
@@ -201,6 +243,89 @@ function unfilteredQueryDocument():unknown {
   return { ...(savedQueryDocument() as Record<string, unknown>), _embedded: { filters: [] } };
 }
 
+/** One filter a query applies: its name in the filter link, its operator, and one text value. */
+function filterDocument(id:string):unknown {
+  return {
+    values: ['x'],
+    _links: {
+      filter: { href: `/api/v3/queries/filters/${id}`, title: `Filter ${id}` },
+      operator: { href: '/api/v3/queries/operators/%3D', title: 'is' },
+    },
+  };
+}
+
+/** One filter the query schema publishes, with the operator a filter added from it starts with. */
+function filterSchema(id:string):unknown {
+  return {
+    _links: { filter: { href: `/api/v3/queries/filters/${id}`, title: `Filter ${id}` } },
+    operator: { _links: { allowedValues: [{ href: '/api/v3/queries/operators/%3D', title: 'is' }] } },
+  };
+}
+
+/**
+ * The filters the query schema publishes: every filter the planner hides as a row, plus the one plain
+ * filter the panel does offer.
+ *
+ * Publishing the hidden ones too is what makes the panel cases about the view's hidden list rather than
+ * about a schema that happened to omit them.
+ */
+const PUBLISHED_FILTER_IDS:string[] = [...TEAM_PLANNER_HIDDEN_FILTERS, PLAIN_FILTER_ID];
+
+/** The `filter_schemas` answer the panel reads the filters it may add from. */
+function filterSchemasDocument():unknown {
+  return {
+    _embedded: {
+      filtersSchemas: {
+        _embedded: { elements: PUBLISHED_FILTER_IDS.map((id) => filterSchema(id)) },
+      },
+    },
+  };
+}
+
+/** A stored query publishing a filter schema and applying the given filters. */
+function filteredQueryDocument(applied:string[]):unknown {
+  return {
+    _type: 'Query',
+    id: QUERY_ID,
+    name: QUERY_NAME,
+    _links: {
+      self: { href: `/api/v3/queries/${QUERY_ID}` },
+      updateImmediately: { href: `/api/v3/queries/${QUERY_ID}`, method: 'patch' },
+      project: { href: PROJECT_API_HREF, title: PROJECT_NAME },
+      schema: { href: `/api/v3/queries/${QUERY_ID}/filter_schemas` },
+    },
+    _embedded: { filters: applied.map((id) => filterDocument(id)) },
+  };
+}
+
+/**
+ * A stored query the API publishes no update action for.
+ *
+ * The link's absence is the whole of the permission answer, so the page has to fall back to the plain
+ * title branch and withhold the settings button.
+ */
+function readOnlyQueryDocument():unknown {
+  return {
+    _type: 'Query',
+    id: QUERY_ID,
+    name: QUERY_NAME,
+    _links: { self: { href: `/api/v3/queries/${QUERY_ID}` } },
+  };
+}
+
+/** The query whose name carries markup, which every place showing it has to render as text. */
+function hostileQueryDocument():unknown {
+  return {
+    _type: 'Query',
+    id: QUERY_ID,
+    name: HOSTILE_TEXT,
+    _links: {
+      self: { href: `/api/v3/queries/${QUERY_ID}` },
+      updateImmediately: { href: `/api/v3/queries/${QUERY_ID}`, method: 'patch' },
+    },
+  };
+}
+
 /** The principals document a lookup by id answers with. */
 function principalsDocument():unknown {
   return collection(ASSIGNEE_IDS.map((id, index) => ({
@@ -262,6 +387,7 @@ function stubApi(options?:{
   queryStatus?:number;
   principals?:unknown;
   principalsStatus?:number;
+  filterSchemas?:unknown;
 }):ApiStub {
   const queryBody = options?.query ?? savedQueryDocument();
   const queryStatus = options?.queryStatus ?? 200;
@@ -282,6 +408,18 @@ function stubApi(options?:{
 
     if (path === '/api/v3/principals') {
       return Promise.resolve(jsonResponse(principalsStatus, principalsBody));
+    }
+
+    // Read before the query family below, whose prefix it also matches: the panel asks for the schema
+    // the query document links to, not for the query again.
+    if (path.endsWith('/filter_schemas')) {
+      if (options?.filterSchemas === undefined) {
+        unexpectedRequests.push(url);
+
+        return Promise.reject(new Error(`Unexpected request: ${url}`));
+      }
+
+      return Promise.resolve(jsonResponse(200, options.filterSchemas));
     }
 
     if (path.startsWith('/api/v3/queries/')) {
@@ -340,16 +478,21 @@ let innerWidthDescriptor:PropertyDescriptor|undefined;
 let queryClient:QueryClient;
 
 /**
- * Mounts the page inside the two providers the `op-react-team-planner-view` host composes above it.
+ * Mounts the page inside the providers a host composes above it: the query client it owns, the page
+ * context it read from the document, and a toast provider.
  *
- * The view brings its own boundary and toast provider, so this is exactly the tree the element builds.
+ * The view composes a boundary and a toast provider of its own, so the page is rendered inside both
+ * layers — which is what the element host builds — and the messages it reports are the markup the
+ * feature specs select on.
  */
 function mountView():ReturnType<typeof render> {
   return render(createElement(QueryProvider, {
     client: queryClient,
     children: createElement(PageContextProvider, {
       value: PAGE_CONTEXT,
-      children: createElement(TeamPlannerView),
+      children: createElement(ToastProvider, {
+        children: createElement(TeamPlannerView),
+      }),
     }),
   }));
 }
@@ -380,6 +523,54 @@ async function waitUntil(condition:() => boolean, description:string):Promise<vo
 /** The text of every element matching a selector, as one string. */
 function textOfAll(root:ParentNode, selector:string):string {
   return [...root.querySelectorAll(selector)].map((element) => element.textContent ?? '').join(' | ');
+}
+
+/** The message the page reported through the toast of one type. */
+function toastText(container:HTMLElement, type:'success'|'error'):string {
+  return [...container.querySelectorAll<HTMLElement>(`.op-toast.-${type}`)]
+    .map((toast) => toast.textContent ?? '')
+    .join('\n');
+}
+
+/** Opens the filter panel the way the filter page object does, and returns it. */
+function openFilterPanel(container:HTMLElement):HTMLElement {
+  fireEvent.click(requireElement(container.querySelector<HTMLElement>(FILTER_TOGGLE_SELECTOR), 'filter toggle'));
+
+  return requireElement(container.querySelector<HTMLElement>(FILTER_FORM_CONTENT_SELECTOR), 'filter panel');
+}
+
+/** The ids of the filters the panel's add row offers, read off the element that renders the list. */
+function addFilterIdsOf(container:HTMLElement):string[] {
+  const element = container.querySelector<HTMLElement>(ADD_FILTER_SELECTOR);
+
+  if (element === null) {
+    return [];
+  }
+
+  const items:unknown = JSON.parse(element.getAttribute('data-items') ?? 'null');
+
+  return Array.isArray(items) ? items.map((item) => String((item as { id?:unknown }).id)) : [];
+}
+
+/** The labels of the entries the settings menu lists, in the order it lists them. */
+function menuLabelsOf(container:HTMLElement):string[] {
+  return [...container.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR)]
+    .map((item) => (item.textContent ?? '').trim());
+}
+
+/**
+ * The flag the hostile name would set if any layer put it into the DOM as markup.
+ *
+ * Read through a dictionary type rather than by property name, so the identifier the payload names is
+ * written once, in `HOSTILE_TEXT`.
+ */
+function windowPwned():boolean|undefined {
+  return (window as unknown as Record<string, unknown>)[PWNED_FLAG] as boolean|undefined;
+}
+
+/** Clears the flag a case would have set, so it cannot colour the next case's result. */
+function clearPwned():void {
+  delete (window as unknown as Record<string, unknown>)[PWNED_FLAG];
 }
 
 beforeEach(() => {
@@ -439,6 +630,7 @@ describe('TeamPlannerView', () => {
     csrfMeta.remove();
     layoutStyle.remove();
     window.history.replaceState({}, '', hrefBefore);
+    clearPwned();
 
     // Reported by hand rather than with `expect`, which the lint rules keep inside a case: a request
     // to an address no builder produces fails the case that made it, even where the transport turned
@@ -487,9 +679,13 @@ describe('TeamPlannerView', () => {
         .sort();
       expect(laneIds).toEqual([...ASSIGNEE_HREFS].sort());
 
-      // The lookup narrowed by the ids the filter carries, through the endpoint that owns it.
-      const principalRequest = api.urls().find((url) => pathnameOf(url) === '/api/v3/principals');
-      const filters = new URL(principalRequest ?? '', window.location.origin).searchParams.get('filters');
+      // The lookup narrowed by the ids the filter carries, through the endpoint that owns it, and
+      // issued once for the page rather than once per lane.
+      const principalRequests = api.urls().filter((url) => pathnameOf(url) === '/api/v3/principals');
+
+      expect(principalRequests).toHaveLength(1);
+
+      const filters = new URL(principalRequests[0], window.location.origin).searchParams.get('filters');
 
       expect(JSON.parse(filters ?? 'null')).toEqual(
         JSON.parse(encodeFilters([['id', '=', ASSIGNEE_IDS]])) as unknown,
@@ -520,17 +716,22 @@ describe('TeamPlannerView', () => {
 
       const toggle = requireElement(container.querySelector<HTMLElement>(ADD_EXISTING_TOGGLE), 'add-existing toggle');
       expect(toggle.getAttribute('data-tour-selector')).toBe('op-team-planner--add-existing-toggle');
+      // The control is named by its title, which is the label the replaced template carried.
+      expect(toggle.getAttribute('title')).toBe(ADD_EXISTING_TITLE_KEY);
+      expect(toggle.classList.contains('-active')).toBe(false);
       expect(container.querySelector(VIEW_SELECT_TRIGGER)).not.toBeNull();
 
       fireEvent.click(toggle);
 
       await waitUntil(() => container.querySelector(ADD_EXISTING_PANE) !== null, 'the add-existing pane');
+      expect(toggle.classList.contains('-active')).toBe(true);
       expect(requireElement(container.querySelector(PLANNER_GRID), 'planner grid')
         .classList.contains(PLANNER_GRID_WITH_PANE)).toBe(true);
 
       fireEvent.click(toggle);
 
       await waitUntil(() => container.querySelector(ADD_EXISTING_PANE) === null, 'the pane to close again');
+      expect(toggle.classList.contains('-active')).toBe(false);
       expect(requireElement(container.querySelector(PLANNER_GRID), 'planner grid')
         .classList.contains(PLANNER_GRID_WITH_PANE)).toBe(false);
     });
@@ -611,15 +812,19 @@ describe('TeamPlannerView', () => {
   });
 
   describe('a filter edit', () => {
-    it('writes the resulting settings to query_props', async () => {
-      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+    it('writes the resulting settings to query_props as a history entry, leaving the view state alone', async () => {
+      // The page keeps the window it was opened on: the filter write must add its own parameter and
+      // leave the two the calendar view state owns exactly as they were.
+      window.history.replaceState({}, '', `${SAVED_PLANNER_PATH}?cdate=${WINDOW_DATE}&cview=${WINDOW_VIEW}`);
 
       stubApi({ query: unfilteredQueryDocument() });
       const { container } = mountView();
 
       await waitUntil(() => container.querySelector(SETTINGS_TRIGGER_SELECTOR) !== null, 'the chrome');
 
-      fireEvent.click(requireElement(container.querySelector(FILTER_TOGGLE_SELECTOR), 'filter toggle'));
+      const paramsBefore = new URLSearchParams(window.location.search);
+
+      openFilterPanel(container);
 
       const search = await waitFor(
         () => requireElement(container.querySelector<HTMLInputElement>(SEARCH_INPUT_SELECTOR), 'search field'),
@@ -635,9 +840,284 @@ describe('TeamPlannerView', () => {
         'the settings to reach the URL',
       );
 
-      const props = parseQueryProps(new URLSearchParams(window.location.search).get('query_props'));
+      const paramsAfter = new URLSearchParams(window.location.search);
 
-      expect(props?.f).toEqual([{ n:'search', o:'**', v:[SEARCH_TERM] }]);
+      expect(parseQueryProps(paramsAfter.get('query_props'))?.f)
+        .toEqual([{ n:'search', o:'**', v:[SEARCH_TERM] }]);
+
+      // The entry is written in the shape `setViewState` writes, which is what makes browser-back a
+      // Turbo restoration visit rather than a silently different history.
+      expect(window.history.state).toEqual({ turbo: { restorationIdentifier: expect.any(String) } });
+      expect(paramsAfter.get('cdate')).toBe(paramsBefore.get('cdate'));
+      expect(paramsAfter.get('cview')).toBe(paramsBefore.get('cview'));
+    });
+  });
+
+  describe('the page shell', () => {
+    it('partitions the page for the split view and leaves the right-hand column to Rails', () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi();
+      const { container } = mountView();
+
+      const shell = requireElement(container.querySelector<HTMLElement>(CONTAINER_SELECTOR), 'page shell');
+
+      expect(shell.classList.contains('-split')).toBe(true);
+      expect(container.querySelector(CONTENT_COLUMN_SELECTOR)).not.toBeNull();
+      // The split view is `content_for :content_body_right`, rendered by Rails outside the element, so
+      // the page must not fill that column itself.
+      expect(container.querySelector(CONTENT_RIGHT_SELECTOR)).toBeNull();
+    });
+
+    it('names the project, the planner index and the query, and links the first two only', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi();
+      const { container } = mountView();
+
+      await waitUntil(
+        () => (container.querySelector<HTMLInputElement>(TITLE_INPUT_SELECTOR)?.value ?? '') === QUERY_NAME,
+        'the stored query to load',
+      );
+
+      const crumbs = [...container.querySelectorAll<HTMLElement>(BREADCRUMB_ITEM_SELECTOR)];
+
+      expect(crumbs.map((crumb) => crumb.textContent)).toEqual([
+        PROJECT_NAME,
+        TEAM_PLANNERS_LABEL_KEY,
+        QUERY_NAME,
+      ]);
+
+      const hrefs = crumbs.map((crumb) => crumb.querySelector('a')?.getAttribute('href'));
+
+      expect(hrefs.slice(0, 2)).toEqual([PROJECT_HREF, PLANNER_INDEX_HREF]);
+
+      // The page the user is on is marked as such and leads nowhere.
+      const current = requireElement(
+        container.querySelector<HTMLElement>(BREADCRUMB_CURRENT_SELECTOR),
+        'current crumb',
+      );
+
+      expect(current.getAttribute('aria-current')).toBe('page');
+      expect(hrefs[2]).toBe('#');
+      expect(crumbs[2].contains(current)).toBe(true);
+    });
+  });
+
+  describe('a query the user may not change', () => {
+    it('renders the fixed title branch and withholds the settings menu', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi({ query: readOnlyQueryDocument() });
+      const { container } = mountView();
+
+      // The branch is rendered from the first paint — no query has stated a permission yet — so the case
+      // waits for the name the loaded document carries rather than for the node.
+      await waitUntil(
+        () => (container.querySelector<HTMLElement>(TITLE_FIXED_SELECTOR)?.textContent ?? '') === QUERY_NAME,
+        'the fixed title to carry the stored name',
+      );
+
+      // `Pages::TeamPlanner#expect_title` reads the editable field on a planner its user may change; a
+      // user who may not gets the plain label the replaced template rendered instead.
+      expect(container.querySelector(TITLE_INPUT_SELECTOR)).toBeNull();
+      expect(container.querySelector(SETTINGS_TRIGGER_SELECTOR)).toBeNull();
+      expect(container.querySelector(SETTINGS_MENU_SELECTOR)).toBeNull();
+    });
+  });
+
+  describe('the settings menu', () => {
+    it('offers the query actions and neither the sharing entry nor the table options', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi();
+      const { container } = mountView();
+
+      await waitUntil(() => container.querySelector(SETTINGS_TRIGGER_SELECTOR) !== null, 'the settings button');
+
+      fireEvent.click(requireElement(
+        container.querySelector<HTMLElement>(SETTINGS_TRIGGER_SELECTOR),
+        'settings button',
+      ));
+
+      expect(container.querySelector(SETTINGS_MENU_SELECTOR)).not.toBeNull();
+
+      const labels = menuLabelsOf(container);
+
+      expect(labels).toContain(SAVE_KEY);
+      expect(labels).toContain(SAVE_AS_KEY);
+      // The replaced page hid the table options for the planner and offered no calendar to share.
+      expect(labels).not.toContain(CONFIGURE_VIEW_KEY);
+      expect(labels).not.toContain(SHARE_CALENDAR_KEY);
+    });
+  });
+
+  describe('the save affordance', () => {
+    it('follows query_props in the URL, including across a history navigation', async () => {
+      const props = serializeQueryProps({ f: [{ n:'search', o:'**', v:[SEARCH_TERM] }] });
+
+      window.history.replaceState({}, '', `${SAVED_PLANNER_PATH}?query_props=${encodeURIComponent(props)}`);
+      stubApi();
+      const { container } = mountView();
+
+      await waitUntil(() => container.querySelector(SAVE_AFFORDANCE_SELECTOR) !== null, 'the save affordance');
+
+      // The same page without the parameter names a query stored exactly as it stands, so the
+      // affordance belongs to the parameter and not to a flag the view would have to keep in step.
+      act(() => {
+        window.history.pushState({}, '', SAVED_PLANNER_PATH);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+
+      await waitUntil(() => container.querySelector(SAVE_AFFORDANCE_SELECTOR) === null, 'the affordance to go');
+
+      // The field itself stays, and re-reads the stored query's name from the document the new address
+      // names: the entry that was dropped is the save affordance and nothing else.
+      await waitUntil(
+        () => (container.querySelector<HTMLInputElement>(TITLE_INPUT_SELECTOR)?.value ?? '') === QUERY_NAME,
+        'the stored query to be read again',
+      );
+
+      expect(new URLSearchParams(window.location.search).get('query_props')).toBeNull();
+      expect(container.querySelector<HTMLInputElement>(TITLE_INPUT_SELECTOR)?.value).toBe(QUERY_NAME);
+    });
+  });
+
+  describe('the filter panel', () => {
+    it('renders no row for the filters the planner models itself, and keeps the plain one', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi({
+        query: filteredQueryDocument(PUBLISHED_FILTER_IDS),
+        filterSchemas: filterSchemasDocument(),
+      });
+      const { container } = mountView();
+
+      await waitUntil(() => container.querySelector(SETTINGS_TRIGGER_SELECTOR) !== null, 'the chrome');
+
+      const panel = openFilterPanel(container);
+
+      await waitUntil(() => panel.querySelector(`#filter_${PLAIN_FILTER_ID}`) !== null, 'the applied row');
+
+      TEAM_PLANNER_HIDDEN_FILTERS.forEach((id) => {
+        expect(panel.querySelector(`#filter_${id}`)).toBeNull();
+      });
+
+      // One row for the eight filters the query applies: the seven hidden ones are dropped and nothing
+      // else is.
+      expect(panel.querySelectorAll(APPLIED_FILTER_ROW_SELECTOR)).toHaveLength(1);
+    });
+
+    it('offers to add only the filters the planner does not model itself', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi({ query: filteredQueryDocument([]), filterSchemas: filterSchemasDocument() });
+      const { container } = mountView();
+
+      await waitUntil(() => container.querySelector(SETTINGS_TRIGGER_SELECTOR) !== null, 'the chrome');
+
+      openFilterPanel(container);
+
+      await waitUntil(() => addFilterIdsOf(container).length > 0, 'the list of filters to add');
+
+      // The schema publishes all eight; the view's hidden list leaves the one the planner does not model.
+      expect(addFilterIdsOf(container)).toEqual([PLAIN_FILTER_ID]);
+    });
+  });
+
+  describe('a refused query', () => {
+    it('reports the API message and keeps the toolbar usable', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi({ queryStatus: 500, query: { _type: 'Error', message: API_ERROR_MESSAGE } });
+      const { container } = mountView();
+
+      await waitUntil(() => toastText(container, 'error').includes(API_ERROR_MESSAGE), 'the reported failure');
+
+      // The refusal is reported beside the page, not in place of it: the toolbar renders, its controls
+      // work, and the boundary never took the view over.
+      expect(container.querySelector(FILTER_TOGGLE_SELECTOR)).not.toBeNull();
+
+      await waitUntil(() => container.querySelector(SETTINGS_TRIGGER_SELECTOR) !== null, 'the settings button');
+
+      expect(container.querySelector(ERROR_BOUNDARY_SELECTOR)).toBeNull();
+      expect(container.querySelector<HTMLInputElement>(TITLE_INPUT_SELECTOR)?.value).toBe(UNSAVED_TITLE_KEY);
+    });
+
+    it('treats a malformed query_props as absent rather than failing the page', async () => {
+      window.history.replaceState(
+        {},
+        '',
+        `${SAVED_PLANNER_PATH}?query_props=${encodeURIComponent('{not json')}`,
+      );
+
+      const api = stubApi();
+      const { container } = mountView();
+
+      await waitUntil(
+        () => (container.querySelector<HTMLInputElement>(TITLE_INPUT_SELECTOR)?.value ?? '') === QUERY_NAME,
+        'the stored query to load',
+      );
+
+      // The parameter describes no settings, so the page reads the query its path names, for the page
+      // size the settings would have pinned.
+      expect(api.urls()).toContain(queryPath(QUERY_ID, { pageSize: 0 }));
+      expect(container.querySelector(ERROR_BOUNDARY_SELECTOR)).toBeNull();
+    });
+  });
+
+  describe('the content safety', () => {
+    it('renders a hostile query name as literal text', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi({ query: hostileQueryDocument() });
+      const { container } = mountView();
+
+      await waitUntil(
+        () => (container.querySelector<HTMLInputElement>(TITLE_INPUT_SELECTOR)?.value ?? '') === HOSTILE_TEXT,
+        'the title to carry the name',
+      );
+
+      // The name reaches the field as a value and the crumb as a text child, so no element was built
+      // from it and the handler it carries never ran.
+      expect(requireElement(
+        container.querySelector<HTMLElement>(BREADCRUMB_CURRENT_SELECTOR),
+        'current crumb',
+      ).textContent).toBe(HOSTILE_TEXT);
+
+      const titleContainer = requireElement(
+        container.querySelector<HTMLElement>('.editable-toolbar-title--container'),
+        'title container',
+      );
+
+      expect(titleContainer.querySelector('img')).toBeNull();
+      expect(requireElement(
+        container.querySelector<HTMLElement>('.op-breadcrumbs'),
+        'breadcrumbs',
+      ).querySelector('img')).toBeNull();
+      expect(windowPwned()).toBeUndefined();
+    });
+  });
+
+  describe('the storage', () => {
+    it('writes nothing to web storage and touches no cookie while the page loads', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi();
+
+      const setItem = vi.spyOn(Storage.prototype, 'setItem');
+      const cookieBefore = document.cookie;
+      const { container } = mountView();
+
+      await waitUntil(
+        () => ASSIGNEE_NAMES.every((name) => textOfAll(container, '.fc-resource').includes(name)),
+        'the planner to be drawn',
+      );
+
+      // The token the page signs its requests with travels per request and is held nowhere: no storage
+      // entry, no cookie. Reach stayed closed as well, which the teardown enforces for every case.
+      expect(setItem).not.toHaveBeenCalled();
+      expect(document.cookie).toBe(cookieBefore);
     });
   });
 });
