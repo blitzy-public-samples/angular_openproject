@@ -26,16 +26,23 @@
 //++
 
 // The `op-react-calendar-view` host as the calendar page mounts it: the tag the Rails helper writes is
-// registered, the id it wrote reaches the view, the body keeps the class the page-level styling hangs off
-// for exactly as long as the element is connected, and a disconnect releases the React tree and the query
-// client the mount owned.
+// registered, the id it wrote reaches the view and becomes the calendar the page reads, the body keeps the
+// class the page-level styling hangs off for exactly as long as an element that asked for it is connected,
+// and a disconnect releases the React tree and the query client the mount owned.
 //
 // The view is mounted for real rather than stood in for. The browser-mode runner this repository uses
-// does not apply `vi.mock()`, and the host's job is precisely to hand the real view the id it read, so the
-// signal these cases read is the one the view produces from it: a calendar whose URL names no query has
-// the element's id written into its own address before the query is loaded. What the view then draws, and
-// what it requests, belongs to CalendarView.spec.ts and FullCalendarView.spec.ts and is not asserted again
-// here. The network is stubbed so that mounting a page issues no real request.
+// applies no module mocking, and the host's job is precisely to hand the real view the id it read, so the
+// signals these cases read are the ones the view produces from it: the calendar address the view adopts the
+// id into, and the query resource it then asks the API for. What the view draws from an answer, and every
+// other request it makes, belong to CalendarView.spec.ts and FullCalendarView.spec.ts and are not asserted
+// again here.
+//
+// Every request is met by a stub that never settles. That is deliberate: it keeps the page in its loading
+// state for the whole case, so no case depends on the shape of a query payload and nothing rejects, while
+// the address of each request is still recorded. The CSRF meta tag is written for the same reason the Rails
+// layout renders it: the API client reads the token from the document on every request and refuses a page
+// that carries none before it reaches the network, so a case without the tag would be asserting on a page
+// whose data never left the browser.
 
 import { waitFor } from '@testing-library/react';
 import { act } from 'react';
@@ -43,7 +50,6 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import type { MockInstance } from 'vitest';
-import { weekDaysPath } from '../react/planning/api/endpoints';
 import { queryClientOf } from './react-element-base';
 import './react-calendar-element';
 
@@ -57,51 +63,17 @@ const QUERY_ID_ATTRIBUTE = 'data-query-id';
 const BODY_CLASS = 'router--calendar';
 
 const LOCALE = 'en';
-const HAL_ACCEPT = 'application/hal+json';
 
 // The calendar page as Rails routes it: the calendar list, whose URL names no query, which is the only
 // state the element's attribute fills.
 const CALENDAR_PATH = '/projects/demo/calendars';
+// The query resource, whichever calendar of it a page reads.
 const QUERY_API_PREFIX = '/api/v3/queries/';
-const WEEK_DAYS_REQUEST_PATH = new URL(weekDaysPath(), window.location.origin).pathname;
-
-// The working week the calendar shades by, as `GET /api/v3/days/week` reports it.
-const WEEKDAYS = [
-  { day: 1, working: true },
-  { day: 2, working: true },
-  { day: 3, working: true },
-  { day: 4, working: true },
-  { day: 5, working: true },
-  { day: 6, working: false },
-  { day: 7, working: false },
-];
+// A placeholder the layout would fill from the session. The API client only checks that the tag exists.
+const CSRF_TOKEN = 'test-csrf-token';
 
 let consoleErrorSpy:MockInstance<typeof console.error>;
 let hrefBefore:string;
-
-/** One response body, as the API serves it. */
-function jsonResponse(status:number, body:unknown):Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': HAL_ACCEPT },
-  });
-}
-
-/** A HAL collection document holding the given elements. */
-function collection(elements:unknown[]):unknown {
-  return { count: elements.length, total: elements.length, _embedded: { elements } };
-}
-
-/** A saved query document, carrying an id and a name and nothing else the view depends on. */
-function queryDocument(id:string):unknown {
-  return {
-    _type: 'Query',
-    id,
-    name: 'Calendar',
-    _embedded: { elements: [], filters: [] },
-    _links: {},
-  };
-}
 
 /** The address a `fetch` call was made to. */
 function urlOf(input:unknown):string {
@@ -126,31 +98,44 @@ function pathnameOf(url:string):string {
 }
 
 /**
- * Answers every request the mounted page issues, so that mounting it reaches no real server.
+ * Answers every request the mounted page issues by never answering it.
  *
- * A query is answered as the calendar's own document, a working week as the fixture above, and every
- * collection the page asks for (meetings, work packages, non-working days) as empty: none of them is what
- * these cases are about, and an answer that is not an error keeps the page out of its failed-load state.
+ * The page is a real calendar, so mounting it issues its own requests — the working week, the non-working
+ * days, the work packages and the meetings of the visible window, and the query the address names. A
+ * response that never arrives keeps all of them in flight: the view stays in its loading state, no case
+ * comes to depend on a payload's shape, and what is left to read is each request's address.
  */
 function stubApi():{ urls:() => string[] } {
-  const fetchMock = vi.fn((input:unknown):Promise<Response> => {
-    const url = urlOf(input);
-    const pathname = pathnameOf(url);
-
-    if (pathname === WEEK_DAYS_REQUEST_PATH) {
-      return Promise.resolve(jsonResponse(200, collection(WEEKDAYS)));
-    }
-
-    if (pathname.startsWith(QUERY_API_PREFIX)) {
-      return Promise.resolve(jsonResponse(200, queryDocument(pathname.slice(QUERY_API_PREFIX.length))));
-    }
-
-    return Promise.resolve(jsonResponse(200, collection([])));
-  });
+  const fetchMock = vi.fn((_input:unknown):Promise<Response> => new Promise<Response>(() => undefined));
 
   vi.stubGlobal('fetch', fetchMock);
 
   return { urls: () => (fetchMock.mock.calls as unknown[][]).map(([input]) => urlOf(input)) };
+}
+
+/** The pathnames of the query requests a page issued, so a case can name the calendar it read. */
+function queryRequestPaths(urls:string[]):string[] {
+  return urls.map(pathnameOf).filter((pathname) => pathname.startsWith(QUERY_API_PREFIX));
+}
+
+/**
+ * Write the CSRF meta tag the Rails layout renders on every page.
+ *
+ * The API client reads the token from the document on each request and fails a page that carries none
+ * before it reaches the network, so a case without this tag would exercise the transport's refusal instead
+ * of the request the host is being tested for.
+ */
+function writeCsrfMetaTag():void {
+  const meta = document.createElement('meta');
+
+  meta.setAttribute('name', 'csrf-token');
+  meta.setAttribute('content', CSRF_TOKEN);
+  document.head.append(meta);
+}
+
+/** Drop the tag, so no other spec file in the shared page inherits it. */
+function removeCsrfMetaTag():void {
+  document.head.querySelectorAll('meta[name="csrf-token"]').forEach((meta) => meta.remove());
 }
 
 /** A host element carrying the attributes the Rails helper writes, not yet connected. */
@@ -172,18 +157,6 @@ function disconnect(...elements:HTMLElement[]):void {
   act(() => {
     elements.forEach((element) => element.remove());
   });
-}
-
-/**
- * The diagnostics that name the element's own attribute.
- *
- * Filtered rather than counted wholesale: React reports its own warnings through the same channel, and a
- * case about the attribute must not pass or fail on one of those.
- */
-function attributeReports():string[] {
-  return consoleErrorSpy.mock.calls
-    .map((call) => String(call[0]))
-    .filter((message) => message.includes(QUERY_ID_ATTRIBUTE));
 }
 
 /** The node the host renders its React tree into, created on the first connect. */
@@ -208,6 +181,7 @@ beforeEach(() => {
 
   consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.stubGlobal('I18n', { locale: LOCALE, t: (key:string) => key });
+  writeCsrfMetaTag();
 });
 
 afterEach(() => {
@@ -219,6 +193,7 @@ afterEach(() => {
   // anything it missed.
   document.body.className = '';
   window.history.replaceState({}, '', hrefBefore);
+  removeCsrfMetaTag();
   localStorage.clear();
   sessionStorage.clear();
 
@@ -237,9 +212,34 @@ describe('registering the tag', () => {
   });
 });
 
+describe('mounting the view', () => {
+  it('renders the calendar page into a node of its own and asks the API for its data', async () => {
+    const api = stubApi();
+
+    const element = createHost({ [QUERY_ID_ATTRIBUTE]: '"5"' });
+
+    connect(element);
+
+    const mountNode = mountNodeOf(element);
+
+    // React 19 renders asynchronously, so the tree is waited for rather than read straight after the
+    // connect.
+    await waitFor(() => expect(mountNode.childElementCount).toBeGreaterThan(0));
+    // A mounted calendar page reads its query and the calendar's own sources, which is what proves the
+    // view was reached through the real element and not merely rendered.
+    await waitFor(() => expect(api.urls().length).toBeGreaterThan(0));
+
+    // One node, no shadow root: the page's sass, the Primer markup and FullCalendar's injected styles all
+    // have to reach the view, and the class the Rails call site put on the element has to keep applying.
+    expect(element.children).toHaveLength(1);
+    expect(element.shadowRoot).toBeNull();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe('the query id the page is handed', () => {
-  it('adopts the JSON-encoded id the Rails helper wrote into the calendar address', async () => {
-    stubApi();
+  it('loads the saved calendar the JSON-encoded attribute names', async () => {
+    const api = stubApi();
 
     const element = createHost({ [QUERY_ID_ATTRIBUTE]: '"5"' });
 
@@ -248,41 +248,62 @@ describe('the query id the page is handed', () => {
     // The markup carries the quotes and the view must receive the id itself: a host that passed `"5"`
     // through, quotes and all, would address a calendar by an encoded name that does not exist.
     await waitFor(() => expect(window.location.pathname).toBe(`${CALENDAR_PATH}/5`));
-    expect(attributeReports()).toHaveLength(0);
+
+    // …and that id is the calendar the page then reads, which is the whole purpose of the attribute.
+    await waitFor(() => expect(queryRequestPaths(api.urls())).toHaveLength(1));
+
+    const queryRequests = queryRequestPaths(api.urls());
+
+    expect(queryRequests[0]).toBe(`${QUERY_API_PREFIX}5`);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
   it.each<[string, Record<string, string>]>([
     ['no data-query-id attribute at all', {}],
     ['a blank data-query-id attribute', { [QUERY_ID_ATTRIBUTE]: '   ' }],
     ['the empty JSON string a calendar that was never saved is written as', { [QUERY_ID_ATTRIBUTE]: '""' }],
-  ])('leaves the calendar address alone when the element carries %s', (_description, attributeValues) => {
+  ])('leaves the page on its unsaved calendar when the element carries %s', async (_description, attributeValues) => {
     const api = stubApi();
 
     const element = createHost(attributeValues);
 
     connect(element);
 
-    // All three mean "no saved calendar": the view has to receive no id, so no id is written into the
-    // address and the page keeps the calendar list it was routed to.
+    // All three mean "no saved calendar", so the page mounts and asks the API for the rest of what it
+    // draws, and reads no query at all: with no calendar named in the address and none in the attribute
+    // there is nothing to read, and loading a query anyway would be one this host invented.
+    await waitFor(() => expect(api.urls().length).toBeGreaterThan(0));
+
+    expect(queryRequestPaths(api.urls())).toHaveLength(0);
     expect(window.location.pathname).toBe(CALENDAR_PATH);
-    expect(api.urls().filter((url) => url.startsWith(QUERY_API_PREFIX))).toHaveLength(0);
-    expect(attributeReports()).toHaveLength(0);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
   it.each<[string, string]>([
     ['is not JSON', '{oops'],
     ['is a JSON object rather than a string', '{"id":5}'],
-  ])('reports an attribute that %s once and treats it as absent', (_description, attributeValue) => {
-    stubApi();
+  ])('reports an attribute that %s once and treats it as absent', async (_description, attributeValue) => {
+    const api = stubApi();
 
     const element = createHost({ [QUERY_ID_ATTRIBUTE]: attributeValue });
 
     connect(element);
 
-    // The page still renders: a bad attribute costs the id, never the calendar.
+    const mountNode = mountNodeOf(element);
+
+    // The page still renders, and renders itself rather than a fallback: a bad attribute costs the id,
+    // never the calendar.
+    await waitFor(() => expect(mountNode.childElementCount).toBeGreaterThan(0));
+    await waitFor(() => expect(api.urls().length).toBeGreaterThan(0));
+
+    expect(mountNode.querySelector('.op-planning-error')).toBeNull();
+    expect(mountNode.querySelector('[role="alert"]')).toBeNull();
+    expect(queryRequestPaths(api.urls())).toHaveLength(0);
     expect(window.location.pathname).toBe(CALENDAR_PATH);
+
     // Reported once, naming the attribute, so a page carrying several of them says which one is wrong.
-    expect(attributeReports()).toHaveLength(1);
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+    expect(consoleErrorSpy.mock.calls[0][0]).toContain(QUERY_ID_ATTRIBUTE);
   });
 });
 
@@ -302,17 +323,41 @@ describe('the class the page hangs off', () => {
     // next page free of the calendar's page-level styling.
     expect(document.body).not.toHaveClass(BODY_CLASS);
   });
+});
 
-  it('keeps the class while another calendar on the page is still connected', () => {
+describe('two calendars on one page', () => {
+  it('gives each its own client and leaves the other untouched when one disconnects', async () => {
     stubApi();
 
-    const first = createHost();
+    const first = createHost({ [QUERY_ID_ATTRIBUTE]: '"5"' });
+    // The second is an unsaved calendar, so the two mounts do not read the same resource: a client shared
+    // between them would be a cache one calendar could see the other's answer in.
     const second = createHost();
 
     connect(first, second);
 
+    const firstMountNode = mountNodeOf(first);
+    const secondMountNode = mountNodeOf(second);
+
+    await waitFor(() => expect(firstMountNode.childElementCount).toBeGreaterThan(0));
+    await waitFor(() => expect(secondMountNode.childElementCount).toBeGreaterThan(0));
+
+    const firstClient = queryClientOf(first);
+    const secondClient = queryClientOf(second);
+
+    // Two mounts share neither a cache nor a view: the query space of one calendar is not the other's.
+    expect(firstClient).toBeDefined();
+    expect(secondClient).toBeDefined();
+    expect(firstClient).not.toBe(secondClient);
+
     disconnect(first);
 
+    expect(queryClientOf(first)).toBeUndefined();
+    expect(firstMountNode.childElementCount).toBe(0);
+    expect(queryClientOf(second)).toBe(secondClient);
+    expect(secondMountNode.childElementCount).toBeGreaterThan(0);
+    // The class belongs to the page rather than to one element, so it stays while a calendar that asked
+    // for it is still connected.
     expect(document.body).toHaveClass(BODY_CLASS);
 
     disconnect(second);
