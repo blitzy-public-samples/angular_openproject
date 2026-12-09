@@ -31,7 +31,10 @@ See COPYRIGHT and LICENSE files for more details.
   widget_wrapper do |container|
     if created_resolved.present?
       container.with_body do
-        helpers.angular_component_tag "opce-created-resolved-chart", "chart-data": chart_data, class: "d-block"
+        helpers.react_component_tag "op-react-created-resolved-chart",
+                                    controls: "react--created-resolved-chart",
+                                    "chart-data": chart_data,
+                                    class: "d-block"
       end
     else
       container.with_body do

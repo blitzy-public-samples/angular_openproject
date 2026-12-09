@@ -1,0 +1,456 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactElement, ReactNode } from 'react';
+import type { HalResourceShape } from '../api/hal';
+import { useToast } from '../components/Toast';
+import { useI18n } from '../i18n/useI18n';
+import { useSaveButtonVisible } from '../query/useQueryProps';
+import type { QueryProps } from '../query/useQueryProps';
+import { Breadcrumb } from './Breadcrumb';
+import type { BreadcrumbItem } from './Breadcrumb';
+import { FilterButton } from './FilterButton';
+import { FilterContainer } from './FilterContainer';
+import { ProjectInclude } from './ProjectInclude';
+import type { ProjectIncludeSelection } from './ProjectInclude';
+import { saveQuery } from './SaveQueryModal';
+import { SettingsMenu } from './SettingsMenu';
+import { ToolbarTitle } from './ToolbarTitle';
+import { ZenModeToggle } from './ZenModeToggle';
+
+/**
+ * The partition the page renders in, named as the Angular `ViewPartitionState` names it: the split view
+ * both planning pages open in, and the single-column states a page uses when one side is expanded.
+ */
+export type ViewPartition = '-split' | '-left-only' | '-right-only';
+
+/**
+ * What a planning view hands its chrome.
+ *
+ * The chrome decides none of it. Permissions arrive as the caller's decision and are never evaluated
+ * here, the query arrives as the document the API answered, and the settings arrive as the object the
+ * view read from the URL and writes back to it.
+ */
+export interface PageChromeProps {
+  /** The view's title, shown as it stands until the stored query carries a name of its own. */
+  title:string;
+  /** Whether the user may rename the view. Decided upstream, never evaluated here. */
+  titleEditable:boolean;
+  /** The crumbs of the page, resolved by the view, ending with the page the user is on. */
+  breadcrumbItems:BreadcrumbItem[];
+  /** The query document; absent while it loads and when its load failed. */
+  query?:HalResourceShape;
+  /** The settings the view's URL carries, which a save projects onto the query. */
+  queryProps?:QueryProps;
+  /** Filters this view never offers, such as the assignees the Team Planner models as lanes. */
+  hiddenFilters?:string[];
+  /** Whether the user may change the query. Without it the settings button is not rendered. */
+  canUpdateQuery:boolean;
+  /** Decided upstream. Absent means the caller has not withheld the action. */
+  canDeleteQuery?:boolean;
+  /** Whether this view offers calendar sharing at all; the calendar does, the planner does not. */
+  showCalendarSharing?:boolean;
+  /** Decided upstream. Absent means the caller has not withheld the action. */
+  canShareCalendar?:boolean;
+  /** The partition class the page renders with. Defaults to the split view both pages open in. */
+  partition?:ViewPartition;
+  /** Extra classes for the toolbar's item list, for a view placing controls of its own. */
+  toolbarItemsClass?:string;
+  // Function types rather than method signatures: these props are passed on unbound, which the
+  // repository's `unbound-method` lint rule rejects for methods.
+  /** Reports the settings a filter edit, the search field or the project include produced. */
+  onFiltersChange:(next:QueryProps) => void;
+  /** Reports the document a save of the view answered with. */
+  onQuerySaved?:(query:HalResourceShape) => void;
+  /** Reports that the view's query was destroyed. */
+  onQueryDeleted?:() => void;
+  /** The view itself — the calendar or the planner — rendered inside the content column. */
+  children?:ReactNode;
+}
+
+/** The container the partition classes and the sass of the page are written against. */
+const CONTAINER_CLASSES = 'work-packages-partitioned-query-space--container';
+const DEFAULT_PARTITION:ViewPartition = '-split';
+const TOOLBAR_CONTAINER_CLASSES = 'toolbar-container -editable';
+const TOOLBAR_CLASSES = 'toolbar';
+const TOOLBAR_TITLE_CLASSES = 'toolbar-title--container';
+const TOOLBAR_ITEMS_CLASSES = 'toolbar-items hide-when-print';
+const TOOLBAR_ITEM_CLASSES = 'toolbar-item';
+/** The settings item is the one the Angular template marks as hidden on a tablet. */
+const SETTINGS_ITEM_CLASSES = 'toolbar-item hidden-for-tablet';
+const FILTER_AREA_CLASSES = 'work-packages-partitioned-query-space--filter-area';
+const CONTENT_CONTAINER_CLASSES = 'work-packages-partitioned-page--content-container';
+const CONTENT_COLUMN_CLASSES = 'work-packages-partitioned-page--content-left loading-indicator--location';
+/** The loading indicator the content column watches, as the Angular template names it. */
+const CONTENT_INDICATOR_NAME = 'table';
+
+/** The notices a save of the view reports, in the API's own words. */
+const CREATE_NOTICE_KEY = 'js.notice_successful_create';
+const UPDATE_NOTICE_KEY = 'js.notice_successful_update';
+const FAILURE_KEY = 'js.hal.error.general';
+
+/** The filter the project include writes, and the operator it carries when the props name none. */
+const PROJECT_FILTER = 'project';
+const PROJECT_OPERATOR = '=';
+/**
+ * The filters the badge does not count: the date window the view decides itself, and the search field,
+ * which the filter panel owns instead of offering it as a row.
+ */
+const UNCOUNTED_FILTERS = ['search', 'datesInterval'];
+
+/** The object view of a value of unknown shape, for reading a document by key. */
+function asRecord(value:unknown):Record<string, unknown>|undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+/** A string field of a document, or `undefined` when it carries anything else there. */
+function readString(record:Record<string, unknown>|undefined, key:string):string|undefined {
+  const value = record?.[key];
+
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** A document read by key, whether or not its shape is known. */
+function fieldOf(resource:unknown):Record<string, unknown> {
+  return asRecord(resource) ?? {};
+}
+
+/** A non-empty string field of a document, or `undefined` when it carries none. */
+function textField(resource:unknown, key:string):string|undefined {
+  const value = fieldOf(resource)[key];
+
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+/** A boolean field of a document, or `undefined` when it carries anything else there. */
+function booleanField(resource:unknown, key:string):boolean|undefined {
+  const value = fieldOf(resource)[key];
+
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+/** The identifier of a stored document, or `undefined` when it carries none. */
+function documentId(resource:unknown):string|undefined {
+  const value = fieldOf(resource).id;
+
+  if (typeof value === 'string' && value !== '') {
+    return value;
+  }
+
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined;
+}
+
+/** The last path segment of an href, which is how the payload names a resource a filter holds. */
+function lastSegment(href:string|undefined):string {
+  if (href === undefined) {
+    return '';
+  }
+
+  const segments = href.split('?')[0].split('#')[0].split('/').filter((segment) => segment !== '');
+
+  return segments.length === 0 ? '' : segments[segments.length - 1];
+}
+
+/** The hrefs a filter document holds as values, which is how the project include reads a selection. */
+function filterHrefs(document:unknown):string[] {
+  const values = fieldOf(document).values;
+
+  if (!Array.isArray(values)) {
+    return [];
+  }
+
+  return values
+    .map((value) => (typeof value === 'string' ? value : readString(asRecord(value), 'href') ?? ''))
+    .filter((href) => href !== '');
+}
+
+/** The name a filter document names itself by: the last segment of its `filter` link. */
+function filterNameOf(document:unknown):string {
+  const links = asRecord(fieldOf(document)._links);
+
+  return lastSegment(readString(asRecord(links?.filter), 'href'));
+}
+
+/**
+ * Whether the API already stores the query the view shows.
+ *
+ * The test the replaced page applies: a document without an identifier, or with the placeholder one a
+ * query carries before it is created, has nothing to write to and can only be saved under a name.
+ */
+function isPersistedQuery(query:HalResourceShape|undefined):boolean {
+  const id = documentId(query);
+
+  return id !== undefined && id !== 'new';
+}
+
+/** A query document carrying the name a save is to write, which is what makes the write a rename. */
+interface TitledQuery extends HalResourceShape {
+  name?:string;
+}
+
+/**
+ * The query document with `name` on it.
+ *
+ * The name travels on the document rather than as an option because a save that names its query creates
+ * one: a document that already carries the name keeps the write an update of the query the view shows.
+ */
+function namedQuery(query:HalResourceShape|undefined, name:string):TitledQuery {
+  return { ...(query ?? {}), name };
+}
+
+/** The filter documents a query embeds, or none while the query has not loaded. */
+function embeddedFilters(query:HalResourceShape|undefined):unknown[] {
+  const filters = query?._embedded?.filters;
+
+  return Array.isArray(filters) ? filters : [];
+}
+
+/** The projects the query filters by, as the hrefs the include control compares its list against. */
+function selectedProjectHrefs(query:HalResourceShape|undefined):string[] {
+  const projectFilter = embeddedFilters(query)
+    .find((document) => filterNameOf(document) === PROJECT_FILTER);
+
+  return projectFilter === undefined ? [] : filterHrefs(projectFilter);
+}
+
+/**
+ * How many filters the badge counts: the ones the view applies, less the ones it never offers and the
+ * two the chrome owns. It is the count the replaced button read from its filter service.
+ */
+function appliedFilterCount(
+  query:HalResourceShape|undefined,
+  queryProps:QueryProps|undefined,
+  hiddenFilters:string[],
+):number {
+  const hidden = new Set([...UNCOUNTED_FILTERS, ...hiddenFilters]);
+
+  if (queryProps?.f !== undefined) {
+    return queryProps.f.filter((filter) => !hidden.has(filter.n)).length;
+  }
+
+  // The settings are absent on a page whose URL carries none; the query document then says which
+  // filters a saved query applies, and it is the document the panel renders its rows from.
+  return embeddedFilters(query).filter((document) => !hidden.has(filterNameOf(document))).length;
+}
+
+/** The view's settings with the `project` filter carrying the selection the toolbar reported. */
+function withProjectSelection(props:QueryProps|undefined, selection:ProjectIncludeSelection):QueryProps {
+  const current = props ?? {};
+  const filters = current.f ?? [];
+  const existing = filters.find((filter) => filter.n === PROJECT_FILTER);
+  const others = filters.filter((filter) => filter.n !== PROJECT_FILTER);
+  const values = selection.projectHrefs
+    .map((href) => lastSegment(href))
+    .filter((id) => id !== '');
+  const next:QueryProps = { ...current, is: selection.includeSubprojects };
+
+  // A selection holding no project is the absence of a project constraint rather than a filter with
+  // nothing in it, so the filter is dropped instead of being written empty.
+  return values.length === 0
+    ? { ...next, f: others }
+    : { ...next, f: [...others, { n: PROJECT_FILTER, o: existing?.o ?? PROJECT_OPERATOR, v: values }] };
+}
+
+/**
+ * The page shell both planning views mount inside: the breadcrumb, the toolbar of the view's controls,
+ * the filter area and the content column holding the view itself.
+ *
+ * It reproduces `primerized-partitioned-query-space-page.component.html` class for class, because the
+ * recorded feature specs and their page objects select on that markup: the container and its partition
+ * modifier, `#work-packages-filter-toggle-button`, `#work-packages-zen-mode-toggle-button`, the settings
+ * button with its `#settingsDropdown`, `.work-packages--filters-optional-container`, and a content
+ * column naming the `table` loading indicator.
+ *
+ * The right-hand column of the split view is not rendered here: Rails renders it through
+ * `content_for :content_body_right`, outside the element, so this component fills the left column only.
+ *
+ * Whatever the query's load did, the chrome stays usable: the title falls back to the caller's string,
+ * the filter area starts closed, and the settings menu opens regardless of the view's data.
+ */
+export function PageChrome({
+  title,
+  titleEditable,
+  breadcrumbItems,
+  query,
+  queryProps,
+  hiddenFilters,
+  canUpdateQuery,
+  canDeleteQuery,
+  showCalendarSharing,
+  canShareCalendar,
+  partition,
+  toolbarItemsClass,
+  onFiltersChange,
+  onQuerySaved,
+  onQueryDeleted,
+  children,
+}:PageChromeProps):ReactElement {
+  const { t } = useI18n();
+  const toast = useToast();
+
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const mounted = useRef(true);
+
+  // A save outlives the click that started it, so a view torn down meanwhile must not be written to.
+  useEffect(() => () => {
+    mounted.current = false;
+  }, []);
+
+  const showSaveButton = useSaveButtonVisible(queryProps);
+  const persisted = isPersistedQuery(query);
+  // The stored query's own name is the title; the caller's string is the view's unsaved one.
+  const titleText = persisted ? (textField(query, 'name') ?? title) : title;
+  const projectHrefs = useMemo(() => selectedProjectHrefs(query), [query]);
+  const includeSubprojects = booleanField(query, 'includeSubprojects') ?? queryProps?.is;
+  const filterCount = useMemo(
+    () => appliedFilterCount(query, queryProps, hiddenFilters ?? []),
+    [query, queryProps, hiddenFilters],
+  );
+  const loading = query === undefined;
+
+  const toggleFilters = useCallback(():void => {
+    setFiltersOpen((open) => !open);
+  }, []);
+
+  const closeFilters = useCallback(():void => {
+    setFiltersOpen(false);
+  }, []);
+
+  const applyProjectSelection = useCallback((selection:ProjectIncludeSelection):void => {
+    onFiltersChange(withProjectSelection(queryProps, selection));
+  }, [onFiltersChange, queryProps]);
+
+  const saveTitle = useCallback((name:string):void => {
+    setSaving(true);
+
+    const write = persisted
+      ? saveQuery({ query: namedQuery(query, name), queryProps })
+      : saveQuery({ query, queryProps, name });
+
+    void write
+      .then((saved) => {
+        if (!mounted.current) {
+          return;
+        }
+
+        toast.showSuccess(t(persisted ? UPDATE_NOTICE_KEY : CREATE_NOTICE_KEY));
+        onQuerySaved?.(saved);
+      })
+      .catch((error:unknown) => {
+        if (!mounted.current) {
+          return;
+        }
+
+        // The API's own wording, with its field messages. Nothing written here is repeated.
+        toast.showApiError(error, t(FAILURE_KEY));
+      })
+      .finally(() => {
+        if (mounted.current) {
+          setSaving(false);
+        }
+      });
+  }, [onQuerySaved, persisted, query, queryProps, t, toast]);
+
+  const toolbarItemsClasses = toolbarItemsClass === undefined
+    ? TOOLBAR_ITEMS_CLASSES
+    : `${TOOLBAR_ITEMS_CLASSES} ${toolbarItemsClass}`;
+
+  return (
+    <div className={`${CONTAINER_CLASSES} ${partition ?? DEFAULT_PARTITION}`}>
+      <Breadcrumb items={breadcrumbItems} />
+
+      <div className={TOOLBAR_CONTAINER_CLASSES}>
+        <div className={TOOLBAR_CLASSES}>
+          <h2 className={TOOLBAR_TITLE_CLASSES}>
+            <ToolbarTitle
+              title={titleText}
+              editable={titleEditable}
+              showSaveButton={showSaveButton}
+              inFlight={saving}
+              onSave={saveTitle}
+            />
+          </h2>
+
+          <ul className={toolbarItemsClasses}>
+            <li className={TOOLBAR_ITEM_CLASSES}>
+              <ProjectInclude
+                selectedProjectHrefs={projectHrefs}
+                includeSubprojects={includeSubprojects}
+                loading={loading}
+                onApply={applyProjectSelection}
+              />
+            </li>
+            <li className={TOOLBAR_ITEM_CLASSES}>
+              <FilterButton count={filterCount} active={filtersOpen} onClick={toggleFilters} />
+            </li>
+            <li className={TOOLBAR_ITEM_CLASSES}>
+              <ZenModeToggle />
+            </li>
+            {canUpdateQuery
+              ? (
+                <li className={SETTINGS_ITEM_CLASSES}>
+                  <SettingsMenu
+                    query={query}
+                    queryProps={queryProps}
+                    canUpdateQuery={canUpdateQuery}
+                    canDeleteQuery={canDeleteQuery}
+                    showCalendarSharing={showCalendarSharing}
+                    canShareCalendar={canShareCalendar}
+                    onQuerySaved={onQuerySaved}
+                    onQueryDeleted={onQueryDeleted}
+                  />
+                </li>
+              )
+              : null}
+          </ul>
+        </div>
+      </div>
+
+      <div className={FILTER_AREA_CLASSES}>
+        <FilterContainer
+          query={query}
+          queryProps={queryProps}
+          visible={filtersOpen}
+          hiddenFilters={hiddenFilters}
+          loading={loading}
+          onFiltersChange={onFiltersChange}
+          onCloseRequest={closeFilters}
+        />
+      </div>
+
+      <div className={CONTENT_CONTAINER_CLASSES}>
+        <div className={CONTENT_COLUMN_CLASSES} data-indicator-name={CONTENT_INDICATOR_NAME}>
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+}

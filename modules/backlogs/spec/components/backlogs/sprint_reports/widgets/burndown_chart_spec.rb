@@ -50,7 +50,7 @@ RSpec.describe Backlogs::SprintReports::Widgets::BurndownChart, type: :component
   current_user { create(:user, member_with_roles: { project => role }) }
 
   def chart_data
-    JSON.parse(rendered_component.at("opce-burndown-chart")["chart-data"])
+    JSON.parse(rendered_component.at("op-react-burndown-chart")["chart-data"])
   end
 
   before { week_with_saturday_and_sunday_as_weekend }
@@ -66,7 +66,7 @@ RSpec.describe Backlogs::SprintReports::Widgets::BurndownChart, type: :component
     end
 
     it "renders the burndown chart element" do
-      expect(rendered_component).to have_element(:"opce-burndown-chart")
+      expect(rendered_component).to have_element(:"op-react-burndown-chart")
     end
 
     it "carries each series under a stable id and a translated label" do
@@ -127,7 +127,7 @@ RSpec.describe Backlogs::SprintReports::Widgets::BurndownChart, type: :component
     let(:sprint) { create(:sprint, project:, start_date: nil, finish_date: nil) }
 
     it "renders a blankslate instead of the chart" do
-      expect(rendered_component).to have_no_element(:"opce-burndown-chart")
+      expect(rendered_component).to have_no_element(:"op-react-burndown-chart")
       expect(rendered_component).to have_text("No burndown data available")
     end
   end

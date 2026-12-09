@@ -55,7 +55,7 @@ RSpec.describe Backlogs::SprintReports::Widgets::CreatedResolvedChart,
   current_user { create(:user, member_with_roles: { project => role }) }
 
   def chart_data
-    JSON.parse(rendered_component.at("opce-created-resolved-chart")["chart-data"])
+    JSON.parse(rendered_component.at("op-react-created-resolved-chart")["chart-data"])
   end
 
   before { week_with_saturday_and_sunday_as_weekend }
@@ -73,7 +73,7 @@ RSpec.describe Backlogs::SprintReports::Widgets::CreatedResolvedChart,
     end
 
     it "renders the created vs resolved chart element" do
-      expect(rendered_component).to have_element(:"opce-created-resolved-chart")
+      expect(rendered_component).to have_element(:"op-react-created-resolved-chart")
     end
 
     it "carries each series under a stable id and a translated label" do
@@ -132,7 +132,7 @@ RSpec.describe Backlogs::SprintReports::Widgets::CreatedResolvedChart,
     let(:sprint) { create(:sprint, project:, start_date: nil, finish_date: nil) }
 
     it "renders a blankslate instead of the chart" do
-      expect(rendered_component).to have_no_element(:"opce-created-resolved-chart")
+      expect(rendered_component).to have_no_element(:"op-react-created-resolved-chart")
       expect(rendered_component).to have_text("No created vs resolved chart data available")
     end
   end

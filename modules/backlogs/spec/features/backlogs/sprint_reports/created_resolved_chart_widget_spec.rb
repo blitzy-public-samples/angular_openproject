@@ -59,7 +59,7 @@ RSpec.describe "Created vs resolved chart widget", :js, with_ee: %i[sprint_repor
     it "renders the created vs resolved chart" do
       visit_sprint_report(sprint)
 
-      expect(page).to have_element(:"opce-created-resolved-chart")
+      expect(page).to have_element(:"op-react-created-resolved-chart")
     end
   end
 
@@ -75,7 +75,7 @@ RSpec.describe "Created vs resolved chart widget", :js, with_ee: %i[sprint_repor
     it "renders a blankslate instead of the chart" do
       visit_sprint_report(sprint)
 
-      expect(page).to have_no_element(:"opce-created-resolved-chart")
+      expect(page).to have_no_element(:"op-react-created-resolved-chart")
       expect(page).to have_text("No created vs resolved chart data available")
     end
   end
