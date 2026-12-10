@@ -101,6 +101,9 @@ const PANE_CLASSES = 'op-add-existing-pane op-team-planner--add-existing-pane';
 /** The one class FullCalendar's `Draggable` recognises the pane's items by. */
 const RESULT_ITEM_CLASS = 'op-add-existing-pane--wp';
 
+/** The class a card carries while it is the source of a drag, as the Angular pane spelled it. */
+const DRAGGED_ITEM_CLASS = 'op-add-existing-pane--wp_dragging';
+
 /** Where a dragged card's title is read from. */
 const SUBJECT_SELECTOR = '.op-wp-single-card--content-subject';
 
@@ -290,24 +293,54 @@ export interface AddExistingDraggableOptions {
    *
    * A drop writes one of them, so the drag carries the document itself rather than the id and the
    * subject a mirror needs: the version the API checks the write against and the dates the drop is
-   * measured from are the ones the card was rendered with.
+   * measured from are the ones the card was rendered with. They are read when a gesture starts, so a
+   * list the page reports anew is carried by the next drag without the registration changing.
    */
   documents?:PlannerWorkPackage[];
+}
+
+/**
+ * The part of a FullCalendar drag event this hook reads.
+ *
+ * The drag engine behind `Draggable` is public but undocumented in FullCalendar 6, so only the field
+ * the pane needs is named here rather than the engine's whole payload shape.
+ */
+interface DragSubjectEvent {
+  /** The element the gesture started on, which for this pane is the card being dragged. */
+  subjectEl?:HTMLElement|null;
 }
 
 /**
  * Makes the cards inside `containerRef` draggable through FullCalendar's own drag engine.
  *
  * That engine is what the planner's calendar already listens to: `droppable` and `eventReceive` on
- * the calendar side complete the gesture once the card is over a lane. `destroy()` on teardown
- * leaves no pointer listener behind on a pane that has been unmounted, and the registration runs
- * again only when the list it points at is replaced.
+ * the calendar side complete the gesture once the card is over a lane. The card the gesture started on
+ * carries `op-add-existing-pane--wp_dragging` for the length of the drag, which is the state the
+ * Angular pane showed its source card in. `destroy()` on teardown leaves no pointer listener behind
+ * on a pane that has been unmounted, and the registration runs again only when the result list appears
+ * or goes — never for a list the page reports anew, because a registration replaced under a pointer
+ * that is already dragging ends the gesture, and the drop then reaches no lane.
  */
 export function useAddExistingDraggable(
   containerRef:RefObject<HTMLElement|null>,
   options:AddExistingDraggableOptions = {},
 ):void {
   const { enabled = true, documents = [] } = options;
+
+  /*
+   * The documents a gesture is read from, kept current without touching the registration.
+   *
+   * The page reports the work packages the planner draws as its query is answered, and that report
+   * shrinks this pane's list while the pane is on screen. A drag carries the document its card was
+   * drawn for, so it has to be the one in force when the gesture starts — the version the API checks
+   * the write against — and reading it from here rather than from the registration's own copy is what
+   * lets that list change without taking a gesture with it.
+   */
+  const documentsRef = useRef(documents);
+
+  useEffect(() => {
+    documentsRef.current = documents;
+  });
 
   useEffect(() => {
     const container = containerRef.current;
@@ -316,16 +349,47 @@ export function useAddExistingDraggable(
       return undefined;
     }
 
-    const documentsById = new Map(documents.map((document) => [document.id, document]));
     const draggable = new Draggable(container, {
       itemSelector: `.${RESULT_ITEM_CLASS}`,
-      eventData: (card:HTMLElement):EventInput => dragMetaFor(card, documentsById),
+      eventData: (card:HTMLElement):EventInput => dragMetaFor(card, documentsById(documentsRef.current)),
     });
 
+    // `dragging` is typed public but undocumented: FullCalendar treats the pointer-drag engine as
+    // internal, so an upgrade may move or rename it.
+    const { emitter } = draggable.dragging;
+
+    // A mid-drag `destroy()` delivers a `dragend` without a subject, so the card is tracked here
+    // rather than read off that event.
+    let draggedCard:HTMLElement|null = null;
+
+    const clearDragged = ():void => {
+      draggedCard?.classList.remove(DRAGGED_ITEM_CLASS);
+      draggedCard = null;
+    };
+
+    const markDragged = (event:DragSubjectEvent):void => {
+      clearDragged();
+      draggedCard = event.subjectEl ?? null;
+      draggedCard?.classList.add(DRAGGED_ITEM_CLASS);
+    };
+
+    emitter.on('dragstart', markDragged);
+    emitter.on('dragend', clearDragged);
+
     return () => {
+      emitter.off('dragstart', markDragged);
+      emitter.off('dragend', clearDragged);
+      clearDragged();
       draggable.destroy();
     };
-  }, [containerRef, enabled, documents]);
+    // The list itself is read when a gesture starts, so only the element it is registered on decides
+    // when the registration is replaced.
+  }, [containerRef, enabled]);
+}
+
+/** The documents a gesture can carry, keyed by the id its card names. */
+function documentsById(documents:PlannerWorkPackage[]):Map<string, PlannerWorkPackage> {
+  return new Map(documents.map((document) => [document.id, document]));
 }
 
 /**
@@ -337,10 +401,10 @@ export function useAddExistingDraggable(
  */
 function dragMetaFor(
   card:HTMLElement,
-  documentsById:Map<string, PlannerWorkPackage>,
+  documents:Map<string, PlannerWorkPackage>,
 ):EventInput {
   const workPackageId = card.dataset.workPackageId ?? '';
-  const workPackage = documentsById.get(workPackageId);
+  const workPackage = documents.get(workPackageId);
   const meta:EventInput = {
     id: `external-${workPackageId}`,
     title: card.querySelector(SUBJECT_SELECTOR)?.textContent ?? '',

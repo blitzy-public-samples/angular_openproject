@@ -25,14 +25,17 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { extractCollection, extractEmbedded, extractLink, findLink } from './hal';
+import {
+  asRecord, extractCollection, extractEmbedded, extractLink, findLink, isPersistedQuery, readField,
+} from './hal';
 import { HalLinkError } from './errors';
 
 /*
- * The reader is the single place the planning views read a HAL document's
- * relations, so these specs pin what it answers for each shape a document can
- * arrive in: a relation the client may follow, a relation the API left
- * unfollowable, and a relation that is absent or malformed.
+ * The reader is the single place the planning views read a HAL document, so these
+ * specs pin what it answers for each shape a document can arrive in: a relation
+ * the client may follow, a relation the API left unfollowable, a relation that is
+ * absent or malformed, a field that is not the string a caller reads, and the
+ * identifier that decides whether the query on screen is one the API stores.
  */
 
 const SELF_REL = 'self';
@@ -108,6 +111,43 @@ const notResources:{ shape:string; resource:unknown }[] = [
   { shape: 'an array', resource: { _embedded: { schema: [] } } },
 ];
 
+/** Values that carry no fields to read by name. */
+const notRecords:{ shape:string; value:unknown }[] = [
+  { shape: 'null', value: null },
+  { shape: 'undefined', value: undefined },
+  { shape: 'an array', value: [] },
+  { shape: 'a string', value: 'text' },
+  { shape: 'a number', value: 9 },
+];
+
+/** Fields holding something other than the string a caller reads. */
+const nonStringFields:{ shape:string; record:Record<string, unknown> }[] = [
+  { shape: 'a number', record: { name: 9 } },
+  { shape: 'a boolean', record: { name: true } },
+  { shape: 'null', record: { name: null } },
+  { shape: 'an object', record: { name: { href: SELF_HREF } } },
+  { shape: 'an array', record: { name: ['a'] } },
+];
+
+/** Documents naming a query the API stores, so the view has something to write to. */
+const storedQueries:{ shape:string; resource:unknown }[] = [
+  { shape: 'a string id', resource: { id: '1' } },
+  { shape: 'a numeric id', resource: { id: 7 } },
+  { shape: 'a zero id', resource: { id: 0 } },
+];
+
+/** Documents naming no stored query, so the view can only be saved under a new name. */
+const unstoredQueries:{ shape:string; resource:unknown }[] = [
+  { shape: 'a document without an id', resource: {} },
+  { shape: 'the placeholder id', resource: { id: 'new' } },
+  { shape: 'an empty id', resource: { id: '' } },
+  { shape: 'an infinite id', resource: { id: Number.POSITIVE_INFINITY } },
+  { shape: 'a NaN id', resource: { id: Number.NaN } },
+  { shape: 'a boolean id', resource: { id: true } },
+  { shape: 'a null id', resource: { id: null } },
+  { shape: 'no document at all', resource: undefined },
+];
+
 /** The Error a throwing call raised, so a spec can assert on its class and message. */
 function thrownBy(run:() => unknown):Error {
   try {
@@ -124,6 +164,38 @@ function thrownBy(run:() => unknown):Error {
 }
 
 describe('hal', () => {
+  describe('asRecord', () => {
+    it('returns the document itself, for reading by key', () => {
+      const document = { id: '1', name: 'Query' };
+
+      expect(asRecord(document)).toBe(document);
+    });
+
+    it.each(notRecords)('returns undefined for $shape', ({ value }) => {
+      expect(asRecord(value)).toBeUndefined();
+    });
+  });
+
+  describe('readField', () => {
+    it('returns the string the document carries under the key', () => {
+      expect(readField({ name: 'Query' }, 'name')).toBe('Query');
+    });
+
+    // An absent key and a field holding something else are the same answer: the
+    // caller has no string to render, and neither shape is an error to read.
+    it('returns undefined for a key the document does not carry', () => {
+      expect(readField({ name: 'Query' }, 'title')).toBeUndefined();
+    });
+
+    it.each(nonStringFields)('returns undefined for $shape', ({ record }) => {
+      expect(readField(record, 'name')).toBeUndefined();
+    });
+
+    it('returns undefined for a document it was not given', () => {
+      expect(readField(undefined, 'name')).toBeUndefined();
+    });
+  });
+
   describe('findLink', () => {
     it('returns the relation the document carries', () => {
       const link = findLink(queryDocument, SELF_REL);
@@ -268,6 +340,19 @@ describe('hal', () => {
 
       expect(error).toBeInstanceOf(HalLinkError);
       expect(error.message).toContain('schema');
+    });
+  });
+
+  describe('isPersistedQuery', () => {
+    it.each(storedQueries)('returns true for $shape', ({ resource }) => {
+      expect(isPersistedQuery(resource)).toBe(true);
+    });
+
+    // The pending-creation test the replaced pages apply: without an addressable
+    // id there is nothing to write to, so the chrome offers a save under a new
+    // name instead of an update of the query on screen.
+    it.each(unstoredQueries)('returns false for $shape', ({ resource }) => {
+      expect(isPersistedQuery(resource)).toBe(false);
     });
   });
 });

@@ -34,7 +34,7 @@
 // The fixtures are the ones the Angular chart's spec holds, so these examples pin the behaviour that
 // chart had rather than describing a new one.
 
-import { cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { createElement } from 'react';
 import { Chart } from 'chart.js';
 import type { LegendItem } from 'chart.js';
@@ -132,6 +132,39 @@ function referenced(canvas:HTMLCanvasElement, attribute:string):HTMLElement {
   return element;
 }
 
+/** The group of controls standing beside the canvas, which carries the chart's own name. */
+function controlsOf(container:HTMLElement):HTMLElement {
+  const group = container.querySelector<HTMLElement>('[role="group"]');
+
+  if (group === null) {
+    throw new Error('the chart offered no controls');
+  }
+
+  return group;
+}
+
+/** The buttons of that group, which is where a reader without a pointer reaches the legend. */
+function buttonsOf(group:HTMLElement):HTMLButtonElement[] {
+  return Array.from(group.querySelectorAll<HTMLButtonElement>('button'));
+}
+
+/** The points the tooltip reports, by the series they belong to and their place in it. */
+function activePointsOf(chart:Chart):{ datasetIndex:number, index:number }[] {
+  return (chart.tooltip?.getActiveElements() ?? []).map(({ datasetIndex, index }) => ({ datasetIndex, index }));
+}
+
+/**
+ * Presses a key on the canvas the way a browser delivers it, and reports whether the chart took the
+ * key rather than leaving it to the page.
+ */
+function press(canvas:HTMLCanvasElement, key:string):boolean {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+
+  fireEvent(canvas, event);
+
+  return event.defaultPrevented;
+}
+
 function rowsOf(table:HTMLElement):string[][] {
   return Array.from(table.querySelectorAll('tr'))
     .map((row) => Array.from(row.children).map((cell) => (cell.textContent ?? '').trim()));
@@ -176,6 +209,23 @@ function legendItemsOf(chart:Chart):LegendItem[] {
   }
 
   return legendItems;
+}
+
+/**
+ * Clicks one entry of the legend the drawing carries, delivered the way chart.js delivers it. The
+ * click reaches React state, so it is flushed inside `act` before a case reads the drawing back.
+ */
+function clickLegendEntry(chart:Chart, index:number):void {
+  const legend = legendOf(chart);
+  const item = legendItemsOf(chart)[index];
+
+  if (item === undefined) {
+    throw new Error(`the legend drew no entry ${index}`);
+  }
+
+  act(() => {
+    legend.options.onClick.call(legend, {} as never, item, legend);
+  });
 }
 
 type TickFormatter = (this:{ getLabelForValue:(value:number) => string }, value:number) => string;
@@ -388,31 +438,148 @@ describe('a payload the chart can draw', () => {
       expect(legendItemsOf(chartOf(container)).map(({ text }) => text)).toEqual(['Committed', 'Completed']);
     });
 
-    it('still hides a series when its legend entry is clicked', () => {
-      const chart = chartOf(render(createElement(VelocityChart, { chartData: ready() })).container);
-      const legend = legendOf(chart);
+    // The drawn legend and the buttons beside it are two ways to one state, which the component holds:
+    // the entry clicked reports the series to it rather than hiding the dataset itself, so what the
+    // drawing shows and what the button reports stay the same fact.
+    it('reports the series clicked to the component rather than hiding it itself', () => {
+      const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+      const chart = chartOf(container);
 
-      legend.options.onClick.call(legend, {} as never, legendItemsOf(chart)[0], legend);
+      clickLegendEntry(chart, 0);
 
       expect(chart.isDatasetVisible(0)).toBe(false);
+      // The button is what a legend that hid the dataset behind React's back would leave reading
+      // "drawn"; here it follows the state the click set.
+      expect(buttonsOf(controlsOf(container))[0]).toHaveAttribute('aria-pressed', 'false');
+      // Every dataset states its visibility, so the one beside the hidden series is still drawn.
+      expect(chart.data.datasets.map((dataset) => dataset.hidden)).toEqual([true, false]);
     });
 
     it('toggles the average line when its legend entry is clicked', () => {
-      const chart = chartOf(render(createElement(VelocityChart, { chartData: ready() })).container);
-      const legend = legendOf(chart);
-      const clickAverage = () => legend.options.onClick.call(legend, {} as never, legendItemsOf(chart)[2], legend);
+      const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+      const chart = chartOf(container);
+      const clickAverage = () => clickLegendEntry(chart, 2);
 
       clickAverage();
 
       expect(isAverageLineVisible(chart)).toBe(false);
       expect(legendItemsOf(chart)[2].hidden).toBe(true);
       expect([0, 1].map((index) => chart.isDatasetVisible(index))).toEqual([true, true]);
+      // The line is the plugin's fact rather than a dataset's, so the component mirrors it: the control
+      // beside the drawing follows the click on the drawing rather than the line it drew before it.
+      expect(buttonsOf(controlsOf(container))[2]).toHaveAttribute('aria-pressed', 'false');
 
       clickAverage();
 
       expect(isAverageLineVisible(chart)).toBe(true);
       expect(legendItemsOf(chart)[2].hidden).toBe(false);
+      expect(buttonsOf(controlsOf(container))[2]).toHaveAttribute('aria-pressed', 'true');
     });
+  });
+});
+
+// The legend of a canvas is a picture, and its tooltip is a picture of a pointer: neither has a
+// keyboard path of its own. The buttons standing beside the canvas and the keys spread onto it are
+// that path, and neither changes the drawing they act on.
+describe('the controls standing beside the canvas', () => {
+  it('offers one button per legend entry, the datasets in payload order and then the average line', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const group = controlsOf(container);
+
+    // The chart's own accessible name names the group too: this chart is named by the payload's
+    // summary, which is what a reader hears the drawing called.
+    expect(group).toHaveAttribute('aria-label', SUMMARY);
+    expect(buttonsOf(group).map((button) => button.textContent)).toEqual(['Committed', 'Completed', AVERAGE_LABEL]);
+    expect(buttonsOf(group).map((button) => button.getAttribute('aria-pressed'))).toEqual(['true', 'true', 'true']);
+  });
+
+  it('leaves the average line out of the controls for a payload that carries no average', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready({ average: null }) }));
+
+    expect(buttonsOf(controlsOf(container)).map((button) => button.textContent)).toEqual(['Committed', 'Completed']);
+  });
+
+  it('hides the dataset a button stands for, and reports it, until the button is pressed again', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const chart = chartOf(container);
+    const completedButton = buttonsOf(controlsOf(container))[1];
+
+    expect(chart.isDatasetVisible(1)).toBe(true);
+
+    fireEvent.click(completedButton);
+
+    // The dataset is marked rather than taken out, so the legend the drawing offers still lists the
+    // series while the drawing no longer shows it.
+    expect(chart.isDatasetVisible(1)).toBe(false);
+    expect(completedButton).toHaveAttribute('aria-pressed', 'false');
+
+    fireEvent.click(completedButton);
+
+    expect(chart.isDatasetVisible(1)).toBe(true);
+    expect(completedButton).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('switches the average line off and on from its own button', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const chart = chartOf(container);
+    const averageButton = buttonsOf(controlsOf(container))[2];
+
+    expect(isAverageLineVisible(chart)).toBe(true);
+
+    fireEvent.click(averageButton);
+
+    // The line is the plugin's rather than a dataset's, so the drawing is what reports it: the
+    // button follows the drawing rather than assuming what the press left it at.
+    expect(isAverageLineVisible(chart)).toBe(false);
+    expect(averageButton).toHaveAttribute('aria-pressed', 'false');
+    // The datasets are untouched by it.
+    expect([0, 1].map((index) => chart.isDatasetVisible(index))).toEqual([true, true]);
+
+    fireEvent.click(averageButton);
+
+    expect(isAverageLineVisible(chart)).toBe(true);
+    expect(averageButton).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  // One state, two ways to reach it: whichever of the drawn entry and the button standing beside the
+  // canvas is used, the drawing and the control report the same thing afterwards -- which is what a
+  // legend that hid the dataset on its own could not do.
+  it('leaves the drawing and the controls agreeing after a legend click and after a button press', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const chart = chartOf(container);
+    const committedButton = buttonsOf(controlsOf(container))[0];
+
+    clickLegendEntry(chart, 0);
+
+    expect(chart.isDatasetVisible(0)).toBe(false);
+    expect(committedButton).toHaveAttribute('aria-pressed', 'false');
+
+    // The button takes the series back on from the state the legend click left, rather than from a
+    // state of its own that the click never reached.
+    fireEvent.click(committedButton);
+
+    expect(chart.isDatasetVisible(0)).toBe(true);
+    expect(committedButton).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('leaves the canvas reachable from the keyboard, one arrow key reporting the point it walks to', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const canvas = canvasOf(container);
+    const chart = chartOf(container);
+
+    // The keys are an addition to the drawing rather than a change of it: the canvas stays the image
+    // it was, named by the summary and described by the table.
+    expect(canvas.tabIndex).toBe(0);
+    expect(canvas).toHaveAttribute('role', 'img');
+    expect(referenced(canvas, 'aria-labelledby')).toHaveTextContent(SUMMARY);
+    expect(referenced(canvas, 'aria-describedby').tagName).toBe('TABLE');
+    // Nothing is reported until a key is pressed: the walk starts where the key points.
+    expect(activePointsOf(chart)).toEqual([]);
+
+    expect(press(canvas, 'ArrowRight')).toBe(true);
+
+    // The bars stand at the same labels, so one step reports the first sprint of both series.
+    expect(activePointsOf(chart)).toEqual([{ datasetIndex: 0, index: 0 }, { datasetIndex: 1, index: 0 }]);
   });
 });
 

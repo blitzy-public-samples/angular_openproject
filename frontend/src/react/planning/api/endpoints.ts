@@ -331,6 +331,20 @@ export function principalsPath(params?:QueryParams):string {
   return buildPath(`${API_V3_BASE}/principals`, params);
 }
 
+/**
+ * `GET /api/v3/statuses` — the status list, which is where a card reads whether it is closed.
+ *
+ * The work package a planner draws names its status by address alone (`…/statuses/1`), and the embedded
+ * document does not say whether that status closes the package: `isClosed` belongs to the status, not to
+ * the work package. The replaced planner therefore read the collection once
+ * (`team-planner.component.ts:475-484`, `apiV3Service.statuses.get()` with `take(1)`) and looked each
+ * package's status up in it (`:742-746`), which is the read this builder carries and row 12 of section
+ * 4 records.
+ */
+export function statusesPath():string {
+  return `${API_V3_BASE}/statuses`;
+}
+
 /** The interval and scope of one meetings request. */
 export interface MeetingsPathOptions {
   datesInterval:[string, string];
@@ -416,59 +430,94 @@ export function icalUrlRequest(
 }
 
 /*
- * The four addresses below are not API v3: they are the Rails page routes the replaced tree reached,
- * served either as a Turbo stream or as a full page load. They are app-relative, so a caller running under
- * a deployment base path prefixes `window.appBasePath` itself, and each stays a pure path function that
- * leaves the method, the request headers and any query parameter to the caller.
+ * The five addresses below are not API v3: they are the Rails page routes the replaced tree reached,
+ * served either as a Turbo stream or as a full page load -- the log time dialog a work package card
+ * opens, the delete dialog the same card's menu opens, the pages a work package is moved to another
+ * project from and copied on, and the conflict banner a refused write is reported through. They sit
+ * here beside the API builders because this module is the only producer of the addresses these views
+ * send a request to. Each carries the page's base path, which the call sites used to prepend
+ * themselves: the builders above address `/api/v3`, which Rails mounts at the application root, while
+ * these are ordinary application routes and so move with a deployment mounted under a relative root.
+ * A caller hands the address on as it stands, because prefixing it again would ask for
+ * `/<base>/<base>/work_packages/...`.
  */
 
 /** The Rails work package page route every app-relative address below is built on. */
 const WORK_PACKAGES_PAGE = '/work_packages';
 
 /**
- * `GET /work_packages/:id/time_entries/dialog` — the log time dialog of one work package.
+ * `GET /work_packages/:id/time_entries/dialog` -- the Rails route that renders one work package's log
+ * time dialog as a Turbo stream.
  *
- * A Rails route (`modules/costs/config/routes.rb`), not an API v3 endpoint, and the caller asks for it as a
- * Turbo stream: the work package has no time entry index page of its own, so that dialog is served no other
- * way. The replaced `WorkPackageViewContextMenu` asked for exactly this address, through the work package's own
- * `logTime` action link.
+ * The replaced planner opened the same route, which `modules/costs/config/routes.rb` declares on the
+ * work package scope and the Angular page reached through
+ * `PathHelperService#timeEntryWorkPackageDialog`. It is not an API v3 endpoint: the dialog has no
+ * resource of its own and exists only as the fragment this route renders.
  */
 export function timeEntryDialogPath(workPackageId:string|number):string {
-  return `${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/time_entries/dialog`;
+  return `${railsBasePath()}${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/time_entries/dialog`;
 }
 
 /**
- * `GET /work_packages/:id/move/new` — the page a work package is moved to another project from.
+ * `GET /work_packages/bulk/delete_dialog?ids[]=...&back_url=...` -- the Rails route that renders the
+ * dialog a work package is deleted through as a Turbo stream.
  *
- * A Rails route (`config/routes.rb`, the member `resource :move` under `resources :work_packages`), reached as a
- * full page load by the replaced `WorkPackageViewContextMenu`.
+ * `WorkPackages::BulkController#delete_dialog` (`app/controllers/work_packages/bulk_controller.rb`)
+ * answers it with `WorkPackages::DeleteDialogComponent` for one id and the bulk component for several,
+ * and the dialog posts the deletion back to Rails, which performs it: nothing is deleted by asking for
+ * this address. The replaced card's context menu opened the same route from its delete item, through
+ * `PathHelperService#workPackagesBulkDeleteDialogPath`. It is a Rails page route rather than an API v3
+ * endpoint: the dialog has no resource of its own and exists only as the fragment this route renders.
+ *
+ * One `ids[]` parameter is sent per id, and `back_url` only when the caller names one, which is the
+ * shape the Angular path helper builds.
+ */
+export function workPackagesBulkDeleteDialogPath(ids:string[], backUrl?:string):string {
+  const params = ids.map((id) => `ids[]=${encodeURIComponent(id)}`).join('&');
+  const backParam = backUrl ? `&back_url=${encodeURIComponent(backUrl)}` : '';
+
+  return `${railsBasePath()}${WORK_PACKAGES_PAGE}/bulk/delete_dialog?${params}${backParam}`;
+}
+
+/**
+ * `GET /work_packages/:id/move/new` -- the page a work package is moved to another project from.
+ *
+ * A Rails route (`config/routes.rb`, the member `resource :move` under `resources :work_packages`),
+ * reached as a full page load by the replaced `WorkPackageViewContextMenu`.
  */
 export function moveToProjectPath(workPackageId:string|number):string {
-  return `${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/move/new`;
+  return `${railsBasePath()}${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/move/new`;
 }
 
 /**
- * `GET /work_packages/:id/copy` — the page a copy of the work package is made on.
+ * `GET /work_packages/:id/copy` -- the page a copy of the work package is made on.
  *
- * A Rails route (`config/routes.rb`, `"/copy"` on a member of `resources :work_packages`), reached as a full page
- * load by the replaced `WorkPackageViewContextMenu`. The card knows its work package's project by API address
- * alone, and the project-scoped copy route is keyed by the project's *identifier*, which that address does not
- * carry; this unscoped route renders the same form and resolves the project from the work package itself.
+ * A Rails route (`config/routes.rb`, `"/copy"` on a member of `resources :work_packages`), reached as a
+ * full page load by the replaced `WorkPackageViewContextMenu`. The card knows its work package's project
+ * by API address alone, and the project-scoped copy route is keyed by the project's *identifier*, which
+ * that address does not carry; this unscoped route renders the same form and resolves the project from
+ * the work package itself.
  */
 export function duplicatePath(workPackageId:string|number):string {
-  return `${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/copy`;
+  return `${railsBasePath()}${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/copy`;
 }
 
 /**
- * `GET /work_packages/show_conflict_flash_message` — the banner a conflicting write is reported through.
+ * `GET /work_packages/show_conflict_flash_message?scheme=...` -- the Rails action that renders the
+ * banner a write refused for a conflicting modification is reported through, as a Turbo stream.
  *
- * A Rails route (`config/routes.rb`, a collection action), not an API v3 endpoint, and it names no work package:
- * the action renders the layout's flash region alone. The replaced work package notification service asked for
- * exactly this address as a Turbo stream (`work-package-notification.service.ts`). The caller adds the `scheme`
- * parameter and the base path.
+ * `config/routes.rb` declares it a collection route of the work package resources, and
+ * `WorkPackagesController#show_conflict_flash_message` answers it with the conflict component in the
+ * scheme named here. It is not an API v3 endpoint, and it addresses no single work package, which is
+ * why it sits on the collection rather than under one id. The replaced work package notification
+ * service asked for exactly this address as a Turbo stream
+ * (`work-package-notification.service.ts`).
+ *
+ * The scheme defaults to the `danger` banner a refused write asks for, and is encoded so the value the
+ * caller names travels as one parameter.
  */
-export function conflictFlashPath():string {
-  return `${WORK_PACKAGES_PAGE}/show_conflict_flash_message`;
+export function conflictFlashPath(scheme = 'danger'):string {
+  return `${railsBasePath()}${WORK_PACKAGES_PAGE}/show_conflict_flash_message?scheme=${encodeURIComponent(scheme)}`;
 }
 
 /**
@@ -476,6 +525,16 @@ export function conflictFlashPath():string {
  */
 function buildPath(base:string, params?:QueryParams):string {
   return `${base}${buildQueryString(params)}`;
+}
+
+/**
+ * The prefix a Rails route carries in the deployment the page is served from.
+ *
+ * Read per call rather than held, like every other value the page supplies, and `''` when the
+ * application is mounted at the root.
+ */
+function railsBasePath():string {
+  return window.appBasePath ?? '';
 }
 
 /**

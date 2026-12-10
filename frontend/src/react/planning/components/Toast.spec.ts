@@ -43,6 +43,8 @@ const SUCCESS_MESSAGE = 'Successful update.';
 const OTHER_SUCCESS_MESSAGE = 'Successful creation.';
 const ERROR_MESSAGE = 'Unable to save';
 const FIELD_MESSAGES = ['Start date is invalid', 'Due date is invalid'];
+const NOTICE_MESSAGE = 'Only the first 500 results are shown.';
+const OTHER_NOTICE_MESSAGE = 'Only the first 100 results are shown.';
 
 /** A hostile string a work package subject or a meeting title could carry (AAP 0.11.4). */
 const HOSTILE_MESSAGE = '<img src=x onerror="window.__pwned = true">';
@@ -279,5 +281,49 @@ describe('Toast', () => {
 
     expect(container.querySelector('.op-toast.-success')).toHaveTextContent(SUCCESS_MESSAGE);
     expect(container.querySelector('.op-toast--close')).not.toBeNull();
+  });
+
+  it('renders a notice in the info toast the Angular toaster renders for one', () => {
+    const { api, container } = mountToasts();
+
+    act(() => { api.showNotice(NOTICE_MESSAGE); });
+
+    const toast = container.querySelector('.op-toast.-info');
+
+    expect(toast).not.toBeNull();
+    expect(toast).toHaveTextContent(NOTICE_MESSAGE);
+    // A notice is not a failure: it carries neither the error modifier nor a field-message list.
+    expect(container.querySelector('.op-toast.-error')).toBeNull();
+    expect(container.querySelector('.op-toast--errors')).toBeNull();
+
+    // The alert region is the one every toast type carries, which is what announces the message.
+    const content = toast?.querySelector('.op-toast--content');
+
+    expect(content).toHaveAttribute('role', 'alert');
+    expect(content).toHaveAttribute('aria-atomic', 'true');
+  });
+
+  it('keeps a notice and an error standing together, one toast of each type', () => {
+    const { api, container } = mountToasts();
+
+    act(() => { api.showNotice(NOTICE_MESSAGE); });
+    act(() => { api.showError(ERROR_MESSAGE); });
+
+    expect(container.querySelectorAll('.op-toast.-info')).toHaveLength(1);
+    expect(container.querySelectorAll('.op-toast.-error')).toHaveLength(1);
+    expect(container.querySelector('.op-toast.-info')).toHaveTextContent(NOTICE_MESSAGE);
+  });
+
+  it('replaces a standing notice with the next one', () => {
+    const { api, container } = mountToasts();
+
+    act(() => { api.showNotice(OTHER_NOTICE_MESSAGE); });
+    act(() => { api.showNotice(NOTICE_MESSAGE); });
+
+    const notices = Array.from(container.querySelectorAll('.op-toast.-info'));
+
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toHaveTextContent(NOTICE_MESSAGE);
+    expect(notices[0]).not.toHaveTextContent(OTHER_NOTICE_MESSAGE);
   });
 });

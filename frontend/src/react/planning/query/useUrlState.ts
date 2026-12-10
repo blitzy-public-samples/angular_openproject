@@ -60,9 +60,10 @@ export interface NavigationPort {
 export type PopStateListener = (state:UrlState) => void;
 
 /*
- * Every navigation the planning views issue goes through this port, and every
- * one of them is a Turbo visit — the full view included, which the Angular
- * service opens with a frameless `Turbo.visit` as well.
+ * Every Turbo visit the planning views issue goes through this port: the split view, the split
+ * create, and the full view a work package opens in from the views that have no split view of their
+ * own — which the Angular service opens with a frameless `Turbo.visit` as well. A page the Angular
+ * views opened as a whole document goes through `documentNavigation` below instead.
  *
  * It exists so a spec can assert on the visit without mocking a module. The
  * browser-mode runner this repository uses does not apply `vi.mock()`, and
@@ -75,6 +76,31 @@ export type PopStateListener = (state:UrlState) => void;
 export const turboNavigation:NavigationPort = {
   visit: (location, options) => {
     Turbo.visit(location, options);
+  },
+};
+
+/**
+ * A whole-document navigation: the browser loads the address as its own page, outside any Turbo
+ * frame and outside Turbo's visit pipeline.
+ *
+ * It cannot be expressed through `NavigationPort`, because a document load and a Turbo visit are
+ * told apart by the mechanism itself and not by an option a caller passes.
+ */
+export interface DocumentNavigationPort {
+  assign(location:string):void;
+}
+
+/*
+ * The document navigations the planning views issue go through this port, which performs the
+ * `window.location.href` assignment the replaced Angular views performed.
+ *
+ * It is a port for the same reason `turboNavigation` is one: a spec asserts on the navigation
+ * without mocking a module, and `window.location` cannot be redefined the way a module's export
+ * can. The default port assigns the location; a spec passes a recording port instead.
+ */
+export const documentNavigation:DocumentNavigationPort = {
+  assign: (location) => {
+    window.location.href = location;
   },
 };
 
@@ -200,6 +226,43 @@ export function openFullView(id:string|number, navigation:NavigationPort = turbo
 function workPackageFullPath(id:string|number):string {
   // Identical to `pathHelper.workPackagePath`, which does not encode the id either.
   return `${window.appBasePath ?? ''}/work_packages/${id}`;
+}
+
+/**
+ * The page of a meeting, as `PathHelperService#meetingPath` builds it, with its id encoded so an id
+ * carrying a separator cannot add a segment to the path.
+ */
+export function meetingDocumentPath(id:string|number):string {
+  return `${window.appBasePath ?? ''}/meetings/${encodeURIComponent(String(id))}`;
+}
+
+/**
+ * Opens a meeting's own page as a whole-document navigation.
+ *
+ * The Angular calendar this tree replaces assigned `window.location.href` for a meeting click
+ * (`wp-calendar.component.ts`), so the target is reached with a document load. `openFullView` is
+ * left as the frameless Turbo visit its other callers use; this is the mechanism those clicks had.
+ */
+export function openMeetingDocument(
+  id:string|number,
+  navigation:DocumentNavigationPort = documentNavigation,
+):void {
+  navigation.assign(meetingDocumentPath(id));
+}
+
+/**
+ * Opens a work package's full page as a whole-document navigation, which is what the Angular
+ * calendar did for a work package click outside the calendar page's split view
+ * (`wp-calendar.component.ts`: `window.location.href = pathHelper.workPackagePath(wp.displayId)`).
+ *
+ * The id passed is the one the URL should carry, so a semantic `displayId` reaches the path as it
+ * did there, and `workPackageFullPath` supplies the same shape `pathHelper.workPackagePath` did.
+ */
+export function openWorkPackageDocument(
+  id:string|number,
+  navigation:DocumentNavigationPort = documentNavigation,
+):void {
+  navigation.assign(workPackageFullPath(id));
 }
 
 /**

@@ -32,14 +32,8 @@ const CAPTCHA_TYPE_TURNSTILE = 'turnstile';
 const RECAPTCHA_TOKEN_FIELD = 'g-recaptcha-response';
 const TURNSTILE_TOKEN_FIELD = 'turnstile-response';
 const TURNSTILE_CONTAINER_ID = 'turnstile-container';
+const TURNSTILE_LOADER_SELECTOR = 'script[src*="challenges.cloudflare.com/turnstile/v0/api.js"]';
 const CAPTCHA_FORM_ID = 'submit_captcha';
-const V3_TOKEN_FIELD_ID_PREFIX = 'g-recaptcha-response-data-';
-
-/**
- * Logged when reCAPTCHA v3's flow cannot be restarted. The text is static on
- * purpose: no token, key, field name or URL is ever interpolated into a log.
- */
-const V3_REARM_ERROR = 'recaptcha--perform: the reCAPTCHA v3 flow could not be restarted, so the captcha response was not submitted.';
 
 /**
  * A captcha response field, as far as this controller is concerned: reCAPTCHA v2
@@ -62,7 +56,6 @@ interface TurnstileApi {
 declare global {
   interface Window {
     submitRecaptchaForm?:(first:string, second?:string) => void;
-    executeRecaptchaForLogin?:() => void;
     submitTurnstileForm?:(token:string) => void;
     onloadTurnstileCallback?:() => void;
     turnstile?:TurnstileApi;
@@ -83,9 +76,16 @@ function isTokenField(element:Element | null):element is Element & TokenField {
  * Stimulus loads this controller lazily, from the `data-controller` attribute of
  * the form it is attached to, so a vendor can call one of these names before
  * `connect()` has run. The global has to exist before the vendor's call can
- * arrive, which is why the one variant that starts its flow during parsing,
- * reCAPTCHA v3, is re-armed from `connect()` instead of being left to the vendor
- * alone.
+ * arrive, which is why `connect()` installs all of them up front.
+ *
+ * reCAPTCHA v3's flow is started by the nonced bootstrap the gem emits, which
+ * runs while the page parses and calls `submitRecaptchaForm` by name once its
+ * token arrives. It is never re-run from here: a second execution would run
+ * beside the one the gem has already begun, which is a request to the vendor the
+ * page never made before this controller existed. The view defines
+ * `submitRecaptchaForm` in the page itself for that flow, because the gem calls
+ * it while the page is still being parsed, before this lazily fetched chunk can
+ * have connected.
  */
 export default class RecaptchaPerformController extends Controller<HTMLFormElement> {
   static values = {
@@ -99,6 +99,12 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
 
   private turnstileRendered = false;
 
+  /**
+   * The loader element this instance is waiting on, remembered so `disconnect()`
+   * takes the listeners off the very element they were attached to.
+   */
+  private turnstileLoader:HTMLScriptElement | null = null;
+
   private formSubmitted = false;
 
   /**
@@ -111,6 +117,16 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
     this.fillAndSubmit(this.findFieldByName(TURNSTILE_TOKEN_FIELD), token);
   };
 
+  /**
+   * The loader reaches the page by event only, and it reports an arrival or a
+   * failure once: both take the listeners off and attempt the rendering, which
+   * renders nothing when the loader failed to bring the vendor API.
+   */
+  private readonly onTurnstileLoaderSettled = () => {
+    this.removeTurnstileLoaderListeners();
+    this.renderTurnstile();
+  };
+
   connect() {
     this.formSubmitted = false;
 
@@ -118,17 +134,11 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
     window.submitTurnstileForm = this.submitTurnstile;
     window.onloadTurnstileCallback = () => { this.renderTurnstile(); };
 
-    if (this.captchaTypeValue === CAPTCHA_TYPE_V3) {
-      this.rearmRecaptchaV3();
-    }
-
-    // The Turnstile loader runs with `onload=onloadTurnstileCallback`, so when
-    // the script came from the cache the callback has already fired by the time
-    // this controller connects and it will not fire again: rendering here is the
-    // widget's only remaining chance. When the script is still loading the
-    // callback renders it instead, and the guard keeps it to one rendering.
-    if (this.captchaTypeValue === CAPTCHA_TYPE_TURNSTILE && window.turnstile) {
-      this.renderTurnstile();
+    // The loader runs while the page parses, so by the time this lazily loaded
+    // controller connects the vendor API is either here already or still on its
+    // way: `initialiseTurnstile()` covers both, and renders once.
+    if (this.captchaTypeValue === CAPTCHA_TYPE_TURNSTILE) {
+      this.initialiseTurnstile();
     }
   }
 
@@ -136,10 +146,53 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
     delete window.submitRecaptchaForm;
     delete window.submitTurnstileForm;
     delete window.onloadTurnstileCallback;
+    this.removeTurnstileLoaderListeners();
     this.formSubmitted = false;
     // `turnstileRendered` is deliberately kept: a reconnect of the same form,
     // which a Turbo cache restore performs, must not render a second widget
     // beside the one the container already holds.
+  }
+
+  /**
+   * The view includes Cloudflare's loader as a plain `<script src>`, which the
+   * browser executes while the page parses, before Stimulus has fetched this
+   * controller. The loader is therefore asked for no callback name: the page
+   * cannot define a name the vendor looks up that early, and a hint naming one
+   * only produces the vendor's "unable to find onload callback" warning.
+   *
+   * Two arrivals remain. A cached or already executed loader has left
+   * `window.turnstile` behind, so the widget is rendered here. A loader still in
+   * flight announces itself with its own `load` event, which is Cloudflare's
+   * explicit rendering flow, and `renderTurnstile()` renders once either way.
+   */
+  private initialiseTurnstile():void {
+    if (window.turnstile) {
+      this.renderTurnstile();
+      return;
+    }
+
+    const loader = document.querySelector<HTMLScriptElement>(TURNSTILE_LOADER_SELECTOR);
+
+    if (!loader) {
+      console.error('recaptcha--perform: the Turnstile loader or its container is missing, so the widget was not rendered.');
+      return;
+    }
+
+    this.turnstileLoader = loader;
+    loader.addEventListener('load', this.onTurnstileLoaderSettled);
+    loader.addEventListener('error', this.onTurnstileLoaderSettled);
+  }
+
+  private removeTurnstileLoaderListeners():void {
+    const loader = this.turnstileLoader;
+
+    if (!loader) {
+      return;
+    }
+
+    loader.removeEventListener('load', this.onTurnstileLoaderSettled);
+    loader.removeEventListener('error', this.onTurnstileLoaderSettled);
+    this.turnstileLoader = null;
   }
 
   /**
@@ -171,55 +224,6 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
     return document.getElementsByName(name).item(0);
   }
 
-  /**
-   * reCAPTCHA v3 is the one variant whose token arrives without the visitor
-   * acting: the gem emits a nonced script that defines
-   * `executeRecaptchaForLogin`, registers it with `grecaptcha.ready` and invokes
-   * it while the page is still parsing, and the `.then` of that call invokes
-   * `submitRecaptchaForm` by name. The promise can settle before this lazily
-   * loaded controller connects, and the call then finds no global and throws,
-   * leaving the field empty and the visitor on the please-wait paragraph. The gem
-   * documents the function as callable again to reset the flow, so it is called
-   * once more here, after the global it calls exists.
-   *
-   * A token that did arrive is left alone, and the field is found by the prefix
-   * the gem builds its id from rather than by a hardcoded action, so a view
-   * rendered with another action is recognised as well.
-   */
-  private rearmRecaptchaV3():void {
-    if (this.hasV3Token()) {
-      return;
-    }
-
-    const execute = window.executeRecaptchaForLogin;
-
-    if (!execute) {
-      // The gem's script never ran, so there is nothing to re-arm: only a blocked
-      // or unreachable api.js gets here.
-      console.error(V3_REARM_ERROR);
-      return;
-    }
-
-    try {
-      execute();
-    } catch {
-      // The vendor API is absent or refused the call; the page stays on its
-      // please-wait paragraph, exactly as a blocked captcha leaves it.
-      console.error(V3_REARM_ERROR);
-    }
-  }
-
-  /**
-   * The gem renders reCAPTCHA v3's response field as
-   * `id="g-recaptcha-response-data-<dasherized action>"`, so its id prefix is
-   * what tells the field apart from the one v2 and hCaptcha post under.
-   */
-  private hasV3Token():boolean {
-    const field = document.querySelector(`input[id^="${V3_TOKEN_FIELD_ID_PREFIX}"]`);
-
-    return isTokenField(field) && field.value !== '';
-  }
-
   private fillAndSubmit(field:Element | null, token:string | undefined):void {
     if (!isTokenField(field) || token === undefined) {
       console.error('recaptcha--perform: the captcha response field or token is missing, so the form was not submitted.');
@@ -243,11 +247,22 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
       return;
     }
 
+    // Attempted, and never attempted twice: the vendor refuses a site key it
+    // cannot use every time, so a retry could only throw again.
     this.turnstileRendered = true;
     // A widget restored from Turbo's cache sits in this container. It is dead, and
     // left in place it would stand beside the one rendered below.
     container.replaceChildren();
-    turnstile.render(`#${TURNSTILE_CONTAINER_ID}`, { sitekey: this.siteKeyValue, callback: this.submitTurnstile });
+
+    try {
+      turnstile.render(`#${TURNSTILE_CONTAINER_ID}`, { sitekey: this.siteKeyValue, callback: this.submitTurnstile });
+    } catch {
+      // The vendor throws synchronously for a site key it rejects, and that throw
+      // would reach Stimulus as a connection error with the page left unexplained.
+      // It carries vendor values, so the message here is this controller's own and
+      // names none of them.
+      console.error('recaptcha--perform: the Turnstile widget refused to render, so the captcha cannot be solved.');
+    }
   }
 
   /**
@@ -255,8 +270,9 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
    * instead would let Turbo intercept the captcha verification request, which is
    * a behaviour this controller exists to leave exactly as it was.
    *
-   * Only the first token submits: re-arming reCAPTCHA v3 starts a second
-   * execution whose token can arrive after the visitor has been sent on.
+   * Only the first token submits: a widget can hand its token over more than once
+   * for one challenge, and a second submission would send the visitor on while the
+   * first is still in flight.
    */
   private submitForm():void {
     if (this.formSubmitted) {

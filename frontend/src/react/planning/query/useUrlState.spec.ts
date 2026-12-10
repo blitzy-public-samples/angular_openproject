@@ -25,13 +25,17 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { act, renderHook } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import {
   basePathWithoutDetails,
+  documentNavigation,
+  meetingDocumentPath,
   openFullView,
+  openMeetingDocument,
+  openWorkPackageDocument,
   readUrlState,
   setViewState,
   subscribeToPopState,
@@ -40,7 +44,7 @@ import {
   visitSplitView,
 } from './useUrlState';
 import type { Mock } from 'vitest';
-import type { NavigationPort } from './useUrlState';
+import type { DocumentNavigationPort, NavigationPort } from './useUrlState';
 
 const CALENDAR_PATH = '/projects/demo/calendars/7';
 const PLANNER_PATH = '/projects/demo/team_planners/7';
@@ -291,6 +295,84 @@ describe('planning URL state', () => {
       openFullView(7, navigation);
 
       expect(visitSpy.mock.calls[0]).toEqual(['/demo/work_packages/7']);
+    });
+  });
+
+  describe('meetingDocumentPath', () => {
+    it('builds the page of a meeting', () => {
+      expect(meetingDocumentPath('5')).toBe('/meetings/5');
+    });
+
+    it('prefixes the application base path', () => {
+      window.appBasePath = '/demo';
+
+      expect(meetingDocumentPath(5)).toBe('/demo/meetings/5');
+    });
+
+    it('encodes an id that would otherwise change the path', () => {
+      window.appBasePath = '/demo';
+
+      // `PathHelperService#meetingPath` interpolated the id, so an id carrying a separator added a
+      // segment to the path; the builders beside this one encode what they interpolate.
+      expect(meetingDocumentPath('a/b?c#d')).toBe('/demo/meetings/a%2Fb%3Fc%23d');
+    });
+  });
+
+  describe('openMeetingDocument', () => {
+    it('opens the meeting page as a whole-document navigation', () => {
+      const assignSpy = vi.fn<DocumentNavigationPort['assign']>();
+
+      openMeetingDocument('5', { assign: assignSpy });
+
+      expect(assignSpy).toHaveBeenCalledTimes(1);
+      expect(assignSpy).toHaveBeenCalledWith('/meetings/5');
+      // A document load and a Turbo visit are two different pipelines, so the other port stays
+      // untouched.
+      expect(visitSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('openWorkPackageDocument', () => {
+    it('opens the work package page as a whole-document navigation', () => {
+      const assignSpy = vi.fn<DocumentNavigationPort['assign']>();
+
+      openWorkPackageDocument('DEMO-7', { assign: assignSpy });
+
+      expect(assignSpy).toHaveBeenCalledTimes(1);
+      expect(assignSpy).toHaveBeenCalledWith('/work_packages/DEMO-7');
+      expect(visitSpy).not.toHaveBeenCalled();
+    });
+
+    it('prefixes the application base path', () => {
+      window.appBasePath = '/demo';
+      const assignSpy = vi.fn<DocumentNavigationPort['assign']>();
+
+      openWorkPackageDocument(7, { assign: assignSpy });
+
+      expect(assignSpy).toHaveBeenCalledWith('/demo/work_packages/7');
+    });
+  });
+
+  describe('documentNavigation', () => {
+    it('assigns window.location, the whole-document navigation it stands for', async () => {
+      const reached:string[] = [];
+      const record = ():void => {
+        reached.push(window.location.hash);
+      };
+
+      window.addEventListener('hashchange', record);
+      try {
+        // A fragment is the one address that reaches `window.location` without leaving the page, so
+        // the assignment itself is what this case observes.
+        documentNavigation.assign('#document-navigation-port');
+
+        expect(window.location.hash).toBe('#document-navigation-port');
+        // A write through the History API leaves the same fragment behind without announcing a
+        // navigation; the location assignment does announce one.
+        await waitFor(() => expect(reached).toHaveLength(1));
+      } finally {
+        window.removeEventListener('hashchange', record);
+      }
     });
   });
 

@@ -27,15 +27,13 @@
 
 export interface LocaleInfo {
   locale:string;
-  firstDayOfWeek:number;
+  /** The week start Rails supplied, 0 (Sunday) to 6 (Saturday); `undefined` means the language's own. */
+  firstDayOfWeek:number | undefined;
   firstWeekOfYear:number;
 }
 
 const DEFAULT_LOCALE = 'en';
 
-// Monday. Rails emits a blank first day of week when the admin left the language default in
-// place, and `parseInt('', 10)` is NaN — a value FullCalendar renders as a broken week.
-const DEFAULT_FIRST_DAY_OF_WEEK = 1;
 const DEFAULT_FIRST_WEEK_OF_YEAR = 1;
 
 const FIRST_DAY_OF_WEEK_RANGE = { min: 0, max: 6 };
@@ -100,18 +98,26 @@ function i18nLocale():string|undefined {
  * initializer installed on `window.I18n`.
  *
  * The first day of week is an index counted from Sunday
- * (`lib/open_project/internationalization/date.rb`), so `0` is Sunday and `1` is Monday. A blank
- * attribute, an absent initializer meta or an out-of-range value falls back to Monday and to
- * week 1 rather than propagating `NaN`, which every FullCalendar consumer would render as a
- * broken week. Both spellings of the week attributes are accepted: Rails writes
- * `data-firstDayOfWeek`, which the HTML parser lowercases to `data-firstdayofweek`, while the
- * dashed `data-first-day-of-week` is the documented form a fixture may carry.
+ * (`lib/open_project/internationalization/date.rb`), so `0` is Sunday and `1` is Monday. It is
+ * `undefined` when the page supplied no weekday — a blank attribute, an absent initializer meta or
+ * an out-of-range value — because blank is what Rails means by "use the language default":
+ * `ApplicationHelper#locale_first_day_of_week` answers an empty string for an unset
+ * `Setting.start_of_week`, whose default is nil, and `ConfigurationService#startOfWeek` falls back
+ * to `moment.localeData(I18n.locale).firstDayOfWeek()` for the same null setting. The replaced
+ * calendar therefore started on the locale's own day — Sunday for `en` — and every FullCalendar
+ * consumer must be left to do the same rather than be handed Monday. Week 1 is the fallback for a
+ * blank first week of year, where no language default applies. Both spellings of the week
+ * attributes are accepted: Rails writes `data-firstDayOfWeek`, which the HTML parser lowercases to
+ * `data-firstdayofweek`, while the dashed `data-first-day-of-week` is the documented form a
+ * fixture may carry.
  *
  * No date format is exposed here, by design: it is not part of the initializer meta Rails emits,
- * and adding a meta tag of our own is likewise forbidden. No shipped caller reads a configured date
- * format either — the application configuration is not part of this tree's closed endpoint
- * inventory — so the calendar keeps FullCalendar's own header text and no day-header renderer is
- * built from a setting.
+ * and adding a meta tag of our own is likewise forbidden. The configured format is published only
+ * by the application configuration resource, which is not an endpoint this front end calls, so
+ * nothing reads it and `buildCalendarOptions` receives no day-header renderer. A page that
+ * configures a date format therefore keeps FullCalendar's own header text — the same text the
+ * Angular calendar rendered whenever no date format was configured
+ * (`OpCalendarService#dayHeaderContent` answers `event.text` when `dateFormatPresent()` is false).
  */
 export function readLocale():LocaleInfo {
   const meta = initializerMeta();
@@ -119,7 +125,7 @@ export function readLocale():LocaleInfo {
   const locale = i18nLocale() ?? firstNonEmpty(meta?.getAttribute('data-locale')) ?? DEFAULT_LOCALE;
 
   const firstDayOfWeek = withinRange(readInteger(meta, FIRST_DAY_OF_WEEK_ATTRIBUTES), FIRST_DAY_OF_WEEK_RANGE)
-    ?? DEFAULT_FIRST_DAY_OF_WEEK;
+    ?? undefined;
   const firstWeekOfYear = withinRange(readInteger(meta, FIRST_WEEK_OF_YEAR_ATTRIBUTES), FIRST_WEEK_OF_YEAR_RANGE)
     ?? DEFAULT_FIRST_WEEK_OF_YEAR;
 

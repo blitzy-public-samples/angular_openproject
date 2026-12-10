@@ -30,8 +30,12 @@ import {
 } from 'react';
 import type { ChangeEvent, ReactElement } from 'react';
 import { apiPost } from '../api/client';
-import { queryFiltersPath, queryFormPath, queryOperatorsPath, sameOriginHref } from '../api/endpoints';
-import { extractCollection, extractEmbedded, findLink } from '../api/hal';
+import {
+  queryFiltersPath, queryFormPath, queryOperatorsPath, sameOriginHref,
+} from '../api/endpoints';
+import {
+  asRecord, extractCollection, extractEmbedded, findLink, readField,
+} from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import { useI18n } from '../i18n/useI18n';
 import type { QueryProps, QueryPropsFilter } from '../query/useQueryProps';
@@ -86,8 +90,13 @@ const LOADED_MODIFIER = '-loaded';
 const FORM_CONTENT_ID = 'query_form_content';
 /** The id of the search field, which the page object sets by id. */
 const SEARCH_INPUT_ID = 'filter-by-text-input';
-/** The filter the search field writes, as the query payload names it. */
-const SEARCH_FILTER = 'search';
+/**
+ * The filter the search field writes, as the query payload names it.
+ *
+ * Exported because the chrome counts it: the replaced button counted every filter the view applies
+ * except the ones the view never offers, and `search` is not one of those.
+ */
+export const SEARCH_FILTER = 'search';
 /** The operator the search field writes, as the Angular component sets it. */
 const SEARCH_OPERATOR = '**';
 /** How long the search field waits for the typing to settle before it writes. */
@@ -118,8 +127,11 @@ const CLOSE_ICON_PATH = 'M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.74
  * views set on the user's behalf, and the filters the work package list writes internally. A view
  * adds to it through `hiddenFilters`; it cannot remove an entry, which is why the base list lives
  * here rather than in the view.
+ *
+ * Exported because the chrome's badge counts with this same list, as the replaced button did: the
+ * count and the panel's rows have to describe one set of filters.
  */
-const BASE_HIDDEN_FILTERS:string[] = [
+export const BASE_HIDDEN_FILTERS:string[] = [
   'datesInterval',
   'precedes',
   'follows',
@@ -220,8 +232,13 @@ function emptyFilterSchemas():FilterSchemas {
   return { candidates: [], byFilter: new Map() };
 }
 
-/** One applied filter: its payload name, and the document that carries the row's own links. */
-interface AppliedFilter {
+/**
+ * One applied filter: its payload name, and the document that carries the row's own links.
+ *
+ * Exported with the two readers below because the chrome describes a page whose URL carries no
+ * settings from the query document, and it has to name the filters the way the panel's rows do.
+ */
+export interface AppliedFilter {
   /** The id the query payload names the filter by. */
   id:string;
   /** The filter instance document, handed to the row unchanged. */
@@ -282,16 +299,27 @@ export function FilterContainer({
   // and the row of the filter being filled in shows at once, as it does there.
   const [draft, setDraft] = useState<QueryPropsFilter[]|null>(null);
 
+  /**
+   * The filters the query document carried when the panel's own edit was made, as one comparable key.
+   *
+   * A document arrives either because the edit was taken up — its filters are then the ones the edit
+   * produced — or because the view put the set the edit replaced back, which is what it does when the read
+   * of the edit was refused. Only the first answers the edit: the second carries the very filters the edit
+   * was made against, so it does not replace the rows the panel holds and the row of the filter that failed
+   * stays visible, as AAP 0.12.2 asks the container to keep showing.
+   */
+  const draftBase = useRef<string>('');
+
   const current = draft ?? baseline;
 
   // A document that arrives is the set of filters the query holds now, and the panel follows it from
   // then on: the draft was written to the view by then, or the view was asked for another query and
   // the panel shows that one rather than the edits made for the query before.
   useEffect(() => {
-    if (query !== undefined) {
+    if (query !== undefined && filtersKeyOf(filtersOf(applied)) !== draftBase.current) {
       setDraft(null);
     }
-  }, [query]);
+  }, [applied, query]);
 
   // The names of the filters an edit of the panel holds, which is the set its rows describe while the
   // view has not been told about them yet. The chrome counts them, because the badge counts what the
@@ -367,12 +395,13 @@ export function FilterContainer({
    * refuses such a query as a whole and the view could only report that refusal over the rows.
    */
   const commit = useCallback((filters:QueryPropsFilter[]) => {
+    draftBase.current = filtersKeyOf(filtersOf(applied));
     setDraft(filters);
 
     if (isComplete(filters, byFilter)) {
       emit(filters);
     }
-  }, [byFilter, emit]);
+  }, [applied, byFilter, emit]);
 
   const changeFilter = useCallback((name:string, change:FilterValueChange) => {
     commit(upsertFilter(current, name, change));
@@ -694,7 +723,7 @@ function useFilterSchemas(query?:HalResourceShape):FilterSchemas {
   const [schemas, setSchemas] = useState<FilterSchemas>(emptyFilterSchemas);
   const address = formAddressOf(query);
   const projectHref = findLink(query, 'project')?.href ?? null;
-  const queryName = readString(asRecord(query), 'name');
+  const queryName = readField(asRecord(query), 'name');
   // A query with no name of its own is asked about under the placeholder, so the API answers a document
   // it considers valid rather than one it reports a missing name for.
   const name = queryName === undefined || queryName === '' ? FORM_PLACEHOLDER_NAME : queryName;
@@ -813,13 +842,13 @@ function readPublishedFilter(entry:unknown):PublishedFilter|undefined {
 function readCandidate(entry:unknown):CandidateFilter|undefined {
   const schema = asRecord(entry);
   const filterLink = allowedFilterLink(schema);
-  const id = lastSegment(readString(filterLink, 'href'));
+  const id = lastSegment(readField(filterLink, 'href'));
 
   if (id === '') {
     return undefined;
   }
 
-  const name = readString(filterLink, 'title') ?? id;
+  const name = readField(filterLink, 'title') ?? id;
 
   return {
     id,
@@ -856,7 +885,7 @@ function firstAllowedOperator(schema:Record<string, unknown>|undefined):string {
   const allowed = asRecord(asRecord(schema?.operator)?._links)?.allowedValues;
   const first = Array.isArray(allowed) ? asRecord(allowed[0]) : undefined;
 
-  return decodeSegment(lastSegment(readString(first, 'href')));
+  return decodeSegment(lastSegment(readField(first, 'href')));
 }
 
 /** Orders the filters by their label, comparing them the way the Angular `sortBy` does. */
@@ -874,7 +903,7 @@ function byName(left:CandidateFilter, right:CandidateFilter):number {
  * They are a top-level array of the document (`QueryRepresenter#filters`), not an embedded
  * collection, so a reader that looked under `_embedded` would find no applied filter at all.
  */
-function appliedFilters(query?:HalResourceShape):AppliedFilter[] {
+export function appliedFilters(query?:HalResourceShape):AppliedFilter[] {
   const filters = asRecord(query)?.filters;
 
   if (!Array.isArray(filters)) {
@@ -883,7 +912,7 @@ function appliedFilters(query?:HalResourceShape):AppliedFilter[] {
 
   return filters
     .map((element) => {
-      const id = lastSegment(readString(asRecord(asRecord(asRecord(element)?._links)?.filter), 'href'));
+      const id = lastSegment(readField(asRecord(asRecord(asRecord(element)?._links)?.filter), 'href'));
 
       return id === '' ? undefined : { id, document: element as HalResourceShape };
     })
@@ -891,16 +920,27 @@ function appliedFilters(query?:HalResourceShape):AppliedFilter[] {
 }
 
 /** The query payload entries of the applied filters, for a panel that has no URL settings to write from. */
-function filtersOf(applied:AppliedFilter[]):QueryPropsFilter[] {
+export function filtersOf(applied:AppliedFilter[]):QueryPropsFilter[] {
   return applied
     .map((entry) => propsOfFilter(entry.id, entry.document))
     .filter((filter):filter is QueryPropsFilter => filter !== undefined);
 }
 
+/**
+ * One filter set as a single comparable key.
+ *
+ * Two documents whose filters read the same are one set of rows, however many times the API has answered
+ * the request that carries them — which is what tells the document the panel's edit was made against from
+ * the one that answers the edit.
+ */
+function filtersKeyOf(filters:QueryPropsFilter[]):string {
+  return JSON.stringify(filters);
+}
+
 /** One applied filter as the query payload carries it: its name, its operator and its values. */
 function propsOfFilter(id:string, document:HalResourceShape):QueryPropsFilter|undefined {
   const operator = decodeSegment(lastSegment(
-    readString(asRecord(asRecord(asRecord(document)?._links)?.operator), 'href'),
+    readField(asRecord(asRecord(asRecord(document)?._links)?.operator), 'href'),
   ));
 
   if (operator === '') {
@@ -946,13 +986,13 @@ function valueParam(value:unknown):string {
     return String(value);
   }
 
-  const id = readString(asRecord(value), 'id');
+  const id = readField(asRecord(value), 'id');
 
   if (id !== undefined) {
     return id;
   }
 
-  const href = readString(asRecord(value), 'href');
+  const href = readField(asRecord(value), 'href');
 
   return href === undefined ? '' : lastSegment(href);
 }
@@ -978,7 +1018,7 @@ function isTemplated(document:HalResourceShape):boolean {
     return false;
   }
 
-  return values.some((value) => (readString(asRecord(value), 'href') ?? '').includes('{id}'));
+  return values.some((value) => (readField(asRecord(value), 'href') ?? '').includes('{id}'));
 }
 
 /**
@@ -1058,13 +1098,13 @@ function searchValueOf(filters:QueryPropsFilter[]):string {
 /** The id of the entry a hosted element reported, which is the item's id or the last segment of its link. */
 function idOf(detail:unknown):string {
   const entry = asRecord(Array.isArray(detail) ? detail[0] : detail);
-  const id = readString(entry, 'id');
+  const id = readField(entry, 'id');
 
   if (id !== undefined) {
     return id;
   }
 
-  const href = readString(entry, 'href');
+  const href = readField(entry, 'href');
 
   return href === undefined ? '' : lastSegment(href);
 }
@@ -1092,19 +1132,4 @@ function decodeSegment(segment:string):string {
 /** An attribute value a hosted element parses as JSON. */
 function jsonAttribute(value:unknown):string {
   return JSON.stringify(value) ?? 'null';
-}
-
-
-/** The object view of a value, for reading a document whose shape is not known yet. */
-function asRecord(value:unknown):Record<string, unknown>|undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
-
-/** A string field of a document, or `undefined` when it carries anything else there. */
-function readString(record:Record<string, unknown>|undefined, key:string):string|undefined {
-  const value = record?.[key];
-
-  return typeof value === 'string' ? value : undefined;
 }

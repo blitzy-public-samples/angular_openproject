@@ -39,6 +39,7 @@ import {
   unassignableLanePrincipalHrefs,
   unassignableLaneRange,
   type PlannerBackgroundDay,
+  type PlannerBackgroundEventSource,
   type PlannerCalendarHandle,
   type PlannerLaneBackgroundEvent,
 } from './backgroundEvents';
@@ -252,8 +253,44 @@ describe('removeBackgroundEvents', () => {
     expect(events).toEqual([]);
   });
 
-  it('tolerates events without a source and without a source id', () => {
-    const { calendar, events } = seededCalendar(march2024(1), march2024(5), [null, {}, undefined]);
+  it('takes the shading source off the calendar as a unit when the calendar names its sources', () => {
+    const sourceRemove = vi.fn<() => void>();
+    const addEventSource = vi.fn<(source:PlannerBackgroundEventSource) => void>();
+    const calendar:PlannerCalendarHandle = {
+      view: { activeStart: march2024(1), activeEnd: march2024(5) },
+      addEvent: vi.fn(),
+      getEvents: () => [],
+      getEventSourceById: () => ({ remove: sourceRemove }),
+      addEventSource,
+    };
+
+    removeBackgroundEvents(calendar);
+
+    // A gesture's shading is the whole content of that source, so the source is what the release takes
+    // off the calendar, and the empty descriptor is registered again for the next gesture.
+    expect(sourceRemove).toHaveBeenCalledTimes(1);
+    expect(addEventSource).toHaveBeenCalledWith(plannerBackgroundEventSource);
+  });
+
+  it('asks for the source every background event is added to, by its id', () => {
+    const requested:string[] = [];
+    const calendar:PlannerCalendarHandle = {
+      view: { activeStart: march2024(1), activeEnd: march2024(5) },
+      addEvent: vi.fn(),
+      getEvents: () => [],
+      getEventSourceById: (id:string) => {
+        requested.push(id);
+
+        return null;
+      },
+    };
+
+    removeBackgroundEvents(calendar);
+
+    expect(requested).toEqual([PLANNER_BACKGROUND_SOURCE_ID]);
+  });
+
+  it('tolerates events without a source and without a source id', () => {    const { calendar, events } = seededCalendar(march2024(1), march2024(5), [null, {}, undefined]);
 
     expect(() => removeBackgroundEvents(calendar)).not.toThrow();
 

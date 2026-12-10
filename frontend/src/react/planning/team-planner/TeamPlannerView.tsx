@@ -31,6 +31,7 @@ import {
 import type { ReactElement } from 'react';
 
 import { apiGet } from '../api/client';
+import { isHalApiError, messageFor } from '../api/errors';
 import { encodeFilters, principalsPath } from '../api/endpoints';
 import { extractCollection, findLink } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
@@ -43,7 +44,7 @@ import type { PageContext } from '../context/pageContext';
 import { translate, useI18n } from '../i18n/useI18n';
 import { useQueryResource } from '../query/useQueryResource';
 import { serializeQueryProps } from '../query/useQueryProps';
-import type { QueryProps } from '../query/useQueryProps';
+import type { QueryProps, QueryPropsFilter } from '../query/useQueryProps';
 import { openFullView, useUrlState, visitSplitView } from '../query/useUrlState';
 import { useQuery, useQueryClient } from '../state/QueryProvider';
 import { queryKeys } from '../state/keys';
@@ -143,6 +144,9 @@ const TEAM_PLANNERS_LABEL_KEY = 'js.team_planner.label_team_planner_plural';
 const ADD_EXISTING_KEY = 'js.team_planner.add_existing';
 const ADD_EXISTING_TITLE_KEY = 'js.team_planner.add_existing_title';
 const FAILURE_KEY = 'js.hal.error.general';
+
+/** The one diagnostic the page logs when the response behind the query cannot be read. */
+const QUERY_READ_FAILURE_MESSAGE = 'The query response could not be read.';
 
 /**
  * The settings the planner renders with while its URL carries none, which is the state every planner
@@ -328,7 +332,17 @@ function filterNameOf(document:unknown):string {
  * kind of filter it asked for.
  */
 function documentFilterValuesOf(query:HalResourceShape|undefined, name:string):unknown[] {
-  const document = queryFiltersOf(query).find((filter) => filterNameOf(filter) === name);
+  return filterValuesOf(queryFiltersOf(query).find((filter) => filterNameOf(filter) === name));
+}
+
+/**
+ * The values a filter document carries, in whichever place the API publishes them.
+ *
+ * A filter on primitives publishes a plain `values` array; one on records — the `assignee` filter
+ * among them — publishes them as `_links.values`. Both are read, so a filter is written back with
+ * the values it arrived with.
+ */
+function filterValuesOf(document:unknown):unknown[] {
   const record = asRecord(document);
   const values = record?.values;
 
@@ -339,6 +353,50 @@ function documentFilterValuesOf(query:HalResourceShape|undefined, name:string):u
   const linked = asRecord(record?._links)?.values;
 
   return Array.isArray(linked) ? linked : [];
+}
+
+/** One filter change, held from the write it makes until the read that write caused answers. */
+interface PendingFilterChange {
+  /** The `query_props` value the address carried before the change; `null` when it carried none. */
+  raw:string|null;
+  /** The names of the filters the change rewrote, which are what a refused read is reported by. */
+  names:string[];
+}
+
+/** A filter's operator and values as one comparable string, which is how a rewrite is recognised. */
+function filterKeyOf(filter:QueryPropsFilter):string {
+  return JSON.stringify([filter.o, filter.v ?? null]);
+}
+
+/**
+ * The names of the filters a change to the settings rewrites.
+ *
+ * A filter change writes the previous set with its own edit applied, so the filters it is about are
+ * the ones the previous set did not carry, the ones whose operator or values it altered, and the ones
+ * it dropped. They are the filters a refused read is reported by, and the user's way of telling which
+ * one the view put back — a dropped filter included, since the restore brings it back.
+ */
+function changedFilterNames(previous:QueryProps|undefined, next:QueryProps):string[] {
+  const carried = new Map((previous?.f ?? []).map((filter) => [filter.n, filterKeyOf(filter)]));
+  const carriedNow = new Set((next.f ?? []).map((filter) => filter.n));
+
+  const rewritten = (next.f ?? [])
+    .filter((filter) => carried.get(filter.n) !== filterKeyOf(filter))
+    .map((filter) => filter.n);
+
+  const dropped = [...carried.keys()].filter((name) => !carriedNow.has(name));
+
+  return [...new Set([...rewritten, ...dropped])];
+}
+
+/**
+ * The fallback a refused read reports the filters it could not apply by.
+ *
+ * The toast prefers the API's own wording and falls back on this one, so the names are what a user
+ * sees when the server answered without a message of its own.
+ */
+function failureFallbackOf(base:string, failedFilterNames:string[]):string {
+  return failedFilterNames.length === 0 ? base : `${base} ${failedFilterNames.join(', ')}`;
 }
 
 /**
@@ -528,6 +586,21 @@ function TeamPlannerScreen():ReactElement {
   } = useQueryResource();
 
   /*
+   * Whether the timeline has had something to sit beside yet, which is when the side controls appear.
+   *
+   * The condition is the first answer rather than a read in flight: a filter change re-reads the query
+   * under a new cache entry, so `isLoading` is true again for that read, and unmounting the controls
+   * with it would close the add-existing pane and drop the search typed into it — the pane is meant to
+   * follow the page's filters, not to be rebuilt by them. A refused read counts as an answer too, so
+   * the controls stand beside the message.
+   */
+  const sideControlsReady = useRef(false);
+
+  if (query !== undefined || (error !== undefined && !isLoading)) {
+    sideControlsReady.current = true;
+  }
+
+  /*
    * Re-read the work packages the timeline draws whenever the split pane beside the planner loads.
    *
    * Creating a work package from a dragged day range, or closing one after an edit, changes that set
@@ -566,11 +639,19 @@ function TeamPlannerScreen():ReactElement {
   const canUpdateQuery = canUpdateQueryFrom(query) || (query === undefined && !isLoading);
   /*
    * The settings the view renders, the toolbar counts and every write builds on. A URL that carries
-   * `query_props` states them itself; one that carries only a query id does not, and the planner then
-   * renders with its own defaults -- the settings the replaced page opened the same URL with -- so the
-   * badge, the filter panel and the assignee write all describe the set the timeline is drawing.
+   * `query_props` states them itself, and one that names a saved query is described by that query's
+   * document, which `useQueryResource` derives them from: the address states none, and the stored
+   * filters are the set an assignee change amends. A page that names neither — the unsaved planner —
+   * is described by the planner's own defaults, never by the default query document it reads: that
+   * document filters to the set the work package table opens on, which is not the set the planner or
+   * the page it replaces ever opened on. They reach the chrome as `appliedQueryProps`, which is
+   * separate from the URL's own settings because the chrome's save affordance stays derived from the
+   * address alone.
    */
-  const effectiveQueryProps = queryProps ?? PLANNER_DEFAULT_PROPS;
+  const effectiveQueryProps = useMemo(
+    () => queryProps ?? PLANNER_DEFAULT_PROPS,
+    [queryProps],
+  );
 
   const breadcrumbItems = useMemo(
     () => breadcrumbItemsFor(pageContext, title),
@@ -627,6 +708,52 @@ function TeamPlannerScreen():ReactElement {
     navigateTo(url);
   }, [navigateTo]);
 
+  // The filter change whose read has not answered yet, if there is one.
+  const filterChange = useRef<PendingFilterChange|undefined>(undefined);
+
+  /*
+   * Put back the `query_props` value a refused filter change replaced.
+   *
+   * The set the view shows lives in the address, so the restore is a URL write like the change was,
+   * made through `navigateTo` so that the query is read again from the settings that were in force
+   * before. An address that carried no `query_props` is restored by dropping the parameter again.
+   */
+  const restoreQueryProps = useCallback((raw:string|null):void => {
+    const url = new URL(window.location.href);
+
+    if (raw === null) {
+      url.searchParams.delete(QUERY_PROPS_PARAM);
+    } else {
+      url.searchParams.set(QUERY_PROPS_PARAM, raw);
+    }
+
+    navigateTo(url);
+  }, [navigateTo]);
+
+  /*
+   * A filter change: the settings reach the address at once and the view reloads from them, while the
+   * set they replace is held until that read answers, because the read is what tells the view whether
+   * the change was applied.
+   */
+  const handleFiltersChange = useCallback((next:QueryProps):void => {
+    filterChange.current = {
+      raw: new URL(window.location.href).searchParams.get(QUERY_PROPS_PARAM),
+      names: changedFilterNames(effectiveQueryProps, next),
+    };
+
+    writeQueryProps(next);
+  }, [effectiveQueryProps, writeQueryProps]);
+
+  /*
+   * A read that answered clears the record: the settings the change wrote are the ones the view is now
+   * showing, so there is nothing left to put back and a later failure is not this change's.
+   */
+  useEffect(() => {
+    if (error === undefined && !isLoading) {
+      filterChange.current = undefined;
+    }
+  }, [error, isLoading]);
+
   /*
    * Follow a query the API stored, the way the replaced page followed one: to the saved query itself,
    * with the settings it was just saved with no longer in the URL.
@@ -656,6 +783,18 @@ function TeamPlannerScreen():ReactElement {
     navigateTo(url);
   }, [navigateTo]);
 
+  /*
+   * Follow a stored assignee change: the settings the API now holds are the query's own, so the
+   * address loses the `query_props` it was given while the change was in flight and the page goes back
+   * to describing the stored query. That is what the replaced page showed after its reload -- a stored
+   * query with no unsaved change -- and it is why the URL, and not a flag of this view's, decides
+   * whether the save affordance is offered. The path and the query id stay untouched, so the lost
+   * parameter is the whole of the change and the query is read again for the filter just written.
+   */
+  const followStoredAssignees = useCallback(():void => {
+    navigateTo(urlWithout(new URL(window.location.href), QUERY_PROPS_PARAM));
+  }, [navigateTo]);
+
   /* The assignee write path: optimistic, saved through the query form, reverted with the API's message. */
   const { addAssignee, removeAssignee } = useAssigneeFilterSave({
     query,
@@ -663,6 +802,7 @@ function TeamPlannerScreen():ReactElement {
     queryName:title,
     canUpdateQuery,
     onChange:writeQueryProps,
+    onSaved:followStoredAssignees,
   });
 
   /*
@@ -703,11 +843,61 @@ function TeamPlannerScreen():ReactElement {
     setShowAddExisting((open) => !open);
   }, []);
 
+  /* The toast a refused request raises, in the API's own words. */
   const reportQueryFailure = useCallback((failure:unknown):void => {
     toast.showApiError(failure, t(FAILURE_KEY));
   }, [t, toast]);
 
-  useReportedFailure(error, reportQueryFailure);
+  /*
+   * The toast a refused filter change raises: the API's own wording, with the filters the change could
+   * not apply named after it.
+   *
+   * The name is what the user acts on — the set those filters were applied to has already gone back to
+   * what it was, so a message that only says "something failed" leaves them looking for a filter that is
+   * no longer there. It is composed here rather than left to the fallback because the toast prefers the
+   * API's message, and an HTTP refusal always carries one.
+   */
+  const reportRefusedFilterChange = useCallback((failure:unknown, names:string[]):void => {
+    const headline = messageFor(failure, t(FAILURE_KEY));
+
+    toast.showError(
+      failureFallbackOf(headline, names),
+      isHalApiError(failure)
+        ? failure.errors
+          .map((fieldError) => fieldError.message)
+          .filter((text) => text !== '' && text !== headline)
+        : [],
+    );
+  }, [t, toast]);
+
+  /*
+   * The query read's own failure: the failed-load state whose toast the chrome keeps working beside,
+   * the one diagnostic an unreadable query response owes, and, when a filter change is what the read
+   * carried, the restore of the filter set that change replaced together with the names of the filters
+   * it could not apply. `useReportedFailure` reports each distinct failure value a single time, which
+   * keeps the diagnostic and the restore to one per response.
+   */
+  const reportQueryReadFailure = useCallback((failure:unknown):void => {
+    const refused = filterChange.current;
+
+    // Cleared before the restore writes, so the read the restore issues is never restored again.
+    filterChange.current = undefined;
+
+    console.error(QUERY_READ_FAILURE_MESSAGE, failure);
+
+    if (refused === undefined) {
+      toast.showApiError(failure, t(FAILURE_KEY));
+
+      return;
+    }
+
+    reportRefusedFilterChange(failure, refused.names);
+    restoreQueryProps(refused.raw);
+  }, [reportRefusedFilterChange, restoreQueryProps, t, toast]);
+
+  useReportedFailure(error, reportQueryReadFailure);
+  // The principals lookup names the lanes, not the query response, so it reports through the toast
+  // alone.
   useReportedFailure(principalsRequest.error, reportQueryFailure);
 
   /*
@@ -733,22 +923,26 @@ function TeamPlannerScreen():ReactElement {
       breadcrumbItems={breadcrumbItems}
       query={query}
       queryProps={queryProps}
+      appliedQueryProps={effectiveQueryProps}
       hiddenFilters={HIDDEN_FILTERS}
       canUpdateQuery={canUpdateQuery}
       canDeleteQuery={false}
       showCalendarSharing={false}
       canShareCalendar={false}
       partition={PARTITION}
-      onFiltersChange={writeQueryProps}
+      onFiltersChange={handleFiltersChange}
       onQuerySaved={followSavedQuery}
       onQueryDeleted={followDefaultPlanner}
     >
       <div className={containerClasses}>
         {/*
-          The side controls belong to the desktop layout: the replaced template rendered them only while
-          the device was not mobile, and a narrow screen keeps the timeline alone.
+          The side controls belong to the desktop layout and to a timeline that is there to sit beside:
+          the replaced template rendered them only once the calendar options were ready and only while
+          the device was not mobile. `sideControlsReady` is the first half — false until the view has
+          an answer to draw, true from then on, so a refused query leaves its controls standing beside
+          the planner's own frame — and the width is the second.
         */}
-        {isMobile
+        {isMobile || !sideControlsReady.current
           ? null
           : (
             <>

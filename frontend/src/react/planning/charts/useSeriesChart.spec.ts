@@ -28,28 +28,25 @@
 // The hook the sprint report charts share, held against the payload Rails hands them: a payload it
 // can draw, a payload holding nothing to draw, and a payload it cannot draw at all -- reported once
 // rather than once per render. The non-working days join its series and its plugin together, the id
-// the canvas points its `aria-describedby` at is settled once per mount, the spoken summary is
-// handed the zone the axis placed the points in, and the chart instance the hook holds is released
-// on unmount.
+// the canvas points its `aria-describedby` at is settled once per mount, and the spoken summary is
+// handed the zone the axis placed the points in.
 //
 // The hook renders nothing of its own -- the canvas, the fallback content and the no-results state
-// belong to each chart -- so a case that reads its result mounts it through a probe that hands that
-// result out, the way `components/Toast.spec.ts` hands out a provider's API, and a case that holds a
-// chart.js instance mounts it through the chart component the charts are drawn with.
+// belong to each chart -- so a case mounts it through a probe that hands its result out, the way
+// `components/Toast.spec.ts` hands out a provider's API.
 
-import { render } from '@testing-library/react';
+import { cleanup, render } from '@testing-library/react';
 import { StrictMode, createElement } from 'react';
-import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
-import { Chart } from 'chart.js';
-import { Line } from 'react-chartjs-2';
+import type { ChartOptions, LegendItem, TooltipItem } from 'chart.js';
 import { PageContextProvider } from '../context/pageContext';
 import type { PageContext } from '../context/pageContext';
 import { NON_WORKING_KEY, getCSSVariable } from './series';
 import type {
   ChartSeries, NonWorkingKey, SeriesStyle, Translator,
 } from './series';
+import type { ChartStep } from './options.timeChart';
 import { useSeriesChart } from './useSeriesChart';
 import type { UseSeriesChartOptions, UseSeriesChartResult } from './useSeriesChart';
 
@@ -63,6 +60,20 @@ const ZONE = 'Europe/Berlin';
 const Y_AXIS_TITLE = 'Work packages';
 const ID_PREFIX = 'op-burndown-chart';
 const SPOKEN_SUMMARY = 'spoken:2026-10-12 2 created, 1 resolved';
+
+// An instance configured through `GET /api/v3/configuration`, and an instant the page's zone places on
+// another day than UTC does: 00:30 on 18 October in Berlin is 22:30 on 17 October UTC. A reading that
+// ignored the zone would name the 17th, which is what makes the zone prove itself here.
+const CONFIGURED_DATE_FORMAT = 'DD.MM.YYYY';
+const CONFIGURED_TIME_FORMAT = 'HH:mm';
+const SPELLED_INSTANT = '2026-10-17T22:30:00.000Z';
+
+// What that instant reads in the locale's defaults -- moment's English 'L' and 'L LT' -- and in the
+// instance's own formats.
+const LOCALE_TICK = '10/18/2026';
+const LOCALE_TOOLTIP_HEADER = '10/18/2026 12:30 AM';
+const CONFIGURED_TICK = '18.10.2026';
+const CONFIGURED_TOOLTIP_HEADER = '18.10.2026 00:30';
 
 // The window is the server's rather than the points' extent, so it is stated.
 const RANGE = { from: '2026-10-12T00:00:00.000Z', to: '2026-10-23T23:59:59.999Z' };
@@ -155,6 +166,10 @@ interface ValueScale {
   title:{ text:string };
 }
 
+interface TickScale {
+  ticks:{ callback:(value:string|number) => string };
+}
+
 interface HookHandle {
   result?:UseSeriesChartResult;
 }
@@ -239,46 +254,35 @@ function mountChart(overrides:Partial<UseSeriesChartOptions<SeriesKey>> = {}) {
   };
 }
 
-/**
- * Draws the chart the hook describes with the component the sprint report draws it with, so that a
- * case holds a real chart.js instance -- one the library built on a real canvas -- and releases it
- * the way the views do, rather than through a stand-in that only records being told to go away.
- */
-function LineProbe({ options, handle }:HookProbeProps):ReactElement|null {
-  handle.result = useSeriesChart(options);
+// The axis names a tick through the callback the option builder installs, and the tooltip names its
+// header through its title callback. Reading those two back is what proves both readings of an instant
+// came from the one formatter the hook built -- and, through it, from the instance's own formats.
+function tickOf(options:ChartOptions<'line'>|null, instant:number):string {
+  const x = options?.scales?.x as unknown as TickScale|undefined;
 
-  const { data, options: chartOptions, chartRef } = handle.result;
-
-  if (data === null || chartOptions === null) {
-    return null;
+  if (x === undefined) {
+    throw new Error('the hook built no time axis');
   }
 
-  return createElement(Line, { ref: chartRef, data, options: chartOptions });
+  return x.ticks.callback(instant);
 }
 
-/** Mounts the hook through the chart component, so that `chartRef` holds a real chart.js instance. */
-function mountLineChart(overrides:Partial<UseSeriesChartOptions<SeriesKey>> = {}) {
-  const handle:HookHandle = {};
-  const view = render(createElement(
-    PageContextProvider,
-    { value: PAGE_CONTEXT },
-    createElement(LineProbe, { options: optionsFor(overrides), handle }),
-  ));
+function tooltipHeaderOf(options:ChartOptions<'line'>|null, instant:number):string {
+  const title = options?.plugins?.tooltip?.callbacks?.title as unknown as
+    ((items:TooltipItem<'line'>[]) => string)|undefined;
 
-  return {
-    ...view,
-    result: () => resultOf(handle),
-  };
-}
-
-function canvasOf(container:HTMLElement):HTMLCanvasElement {
-  const canvas = container.querySelector<HTMLCanvasElement>('canvas');
-
-  if (canvas === null) {
-    throw new Error('the chart component drew no canvas');
+  if (title === undefined) {
+    throw new Error('the hook installed no tooltip title');
   }
 
-  return canvas;
+  // The point a cursor reports on an hourly payload, which is all the default title reads of it.
+  const item = {
+    parsed: { x: instant, y: 2 },
+    dataset: { label: 'Created' },
+    datasetIndex: 0,
+  } as unknown as TooltipItem<'line'>;
+
+  return title([item]);
 }
 
 let consoleErrorSpy:MockInstance<typeof console.error> | undefined;
@@ -289,6 +293,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
+  // Called here rather than left to the library: the runner sets no `globals`, so testing-library's own
+  // automatic cleanup is never registered and a tree a case mounted would otherwise stay mounted, and
+  // drawing, for the rest of the file.
   consoleErrorSpy?.mockRestore();
   consoleErrorSpy = undefined;
   vi.unstubAllGlobals();
@@ -314,6 +322,148 @@ describe('a payload the chart can draw', () => {
       .toEqual(['Created', 'Resolved', NON_WORKING_LABEL]);
     // The one string the hook reads: the legend entry standing in for the painted non-working days.
     expect(tMock).toHaveBeenCalledWith('js.sprint_charts.non_working_day', {});
+  });
+});
+
+// The axis and the tooltip spell an instant the way the instance configured it to be spelled, not the
+// way the locale happens to spell it: an instance reading 17.10.2026 elsewhere in the application
+// reads its chart's days that way too, which is the text the Angular charts rendered.
+describe('the formats its instants are read in', () => {
+  it.each<[string, string|undefined, string|undefined, string, string]>([
+    ['the locale defaults', undefined, undefined, LOCALE_TICK, LOCALE_TOOLTIP_HEADER],
+    ['the instance formats', CONFIGURED_DATE_FORMAT, CONFIGURED_TIME_FORMAT, CONFIGURED_TICK, CONFIGURED_TOOLTIP_HEADER],
+  ])('names its axis tick and its tooltip header in %s', (_name, dateFormat, timeFormat, tick, header) => {
+    const chart = mountChart({ dateFormat, timeFormat });
+    const instant = Date.parse(SPELLED_INSTANT);
+
+    expect(tickOf(chart.result().options, instant)).toBe(tick);
+    expect(tooltipHeaderOf(chart.result().options, instant)).toBe(header);
+  });
+});
+
+// A chart whose series are sampled at different rates takes its header from the finest of them, which
+// is why it names the series it prefers rather than building the header itself: the step the header
+// closes is the one the axis drew, and only the hook holds it.
+describe('the series it takes its tooltip header from', () => {
+  // The two instants a burndown reports at one cursor position: the hourly remaining series at 14:00,
+  // the daily guideline at the day that closes.
+  const HOURLY_INSTANT = Date.parse('2026-10-17T14:00:00.000Z');
+  const DAILY_INSTANT = Date.parse('2026-10-17T23:59:59.999Z');
+
+  const items = [
+    { parsed: { x: DAILY_INSTANT, y: 6 }, dataset: { label: 'Guideline' }, datasetIndex: 0 },
+    { parsed: { x: HOURLY_INSTANT, y: 5 }, dataset: { label: 'Created' }, datasetIndex: 1 },
+  ] as unknown as TooltipItem<'line'>[];
+
+  function headerOf(options:ChartOptions<'line'>|null, reported:TooltipItem<'line'>[]):string {
+    const title = options?.plugins?.tooltip?.callbacks?.title as unknown as
+      ((given:TooltipItem<'line'>[]) => string)|undefined;
+
+    if (title === undefined) {
+      throw new Error('the hook installed no tooltip title');
+    }
+
+    return title(reported);
+  }
+
+  it('names the header from the preferred series the cursor reports', () => {
+    const chart = mountChart({ titleFrom: ['resolved', 'created'] });
+
+    // 'resolved' is the series at index 1 of this payload, and the hourly reading is the one its
+    // header closes, in the viewer's zone: taken from the guideline instead, the day would be named.
+    expect(headerOf(chart.result().options, items)).toBe('10/17/2026 4:00 PM');
+  });
+
+  it('falls back to the first item reported when no preferred series is under the cursor', () => {
+    const chart = mountChart({ titleFrom: ['non-working-days'] as const });
+
+    expect(headerOf(chart.result().options, items)).toBe('10/18/2026 2:00 AM');
+  });
+
+  it('names the header from the first item when the chart states no preference', () => {
+    const chart = mountChart();
+
+    expect(headerOf(chart.result().options, items)).toBe('10/18/2026 2:00 AM');
+  });
+});
+
+// The granularity is the payload's own, handed out with the parse it was read from: a chart naming a
+// tooltip header off it names the granularity the axis drew, rather than one a second reader of the
+// same attribute could disagree about.
+describe('the step its payload was sampled at', () => {
+  it.each<[string, string, ChartStep|null]>([
+    ['hands out the step of a daily payload', payload(SERIES, WEEKEND, 'day'), 'day'],
+    ['hands out the step of an hourly payload', payload(SERIES, WEEKEND, 'hour'), 'hour'],
+    ['hands out no step at all for a payload it cannot read', NOT_JSON, null],
+  ])('%s', (_name, chartData, expected) => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Intentionally empty: this case reads the step, not the diagnostic.
+    });
+
+    expect(mountChart({ chartData }).result().step).toBe(expected);
+  });
+});
+
+// A chart names itself by the entries its legend draws: the payload's own words for its series, in the
+// order it declared them, each paired with the id a control standing beside the canvas toggles.
+describe('the entries its legend draws', () => {
+  it('pairs each drawn dataset with its id, in the order the legend reads them', () => {
+    const chart = mountChart();
+
+    // The payload's two series first, then the stand-in for the non-working days the payload carries
+    // intervals for -- the same order, and the same labels, as the datasets themselves.
+    expect(chart.result().legendEntries).toEqual([
+      { id: 'created', label: 'Created' },
+      { id: 'resolved', label: 'Resolved' },
+      { id: NON_WORKING_KEY, label: NON_WORKING_LABEL },
+    ]);
+    expect(chart.result().legendEntries.map((entry) => entry.label))
+      .toEqual(chart.result().data?.datasets.map((dataset) => dataset.label));
+  });
+
+  it('leaves the stand-in out when the payload carries no interval to paint', () => {
+    const chart = mountChart({ chartData: payload(SERIES) });
+
+    expect(chart.result().legendEntries).toEqual([
+      { id: 'created', label: 'Created' },
+      { id: 'resolved', label: 'Resolved' },
+    ]);
+  });
+
+  it('hands out no entry at all for a payload it cannot read', () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Intentionally empty: this case reads the entries, not the diagnostic.
+    });
+
+    expect(mountChart({ chartData: NOT_JSON }).result().legendEntries).toEqual([]);
+  });
+});
+
+describe('the legend click it reports', () => {
+  it('names the entry clicked to the chart\'s own reporter', () => {
+    const onToggleSeries = vi.fn<(id:SeriesKey|NonWorkingKey) => void>();
+    const { options } = mountChart({ onToggleSeries }).result();
+    const onClick = options?.plugins?.legend?.onClick;
+
+    if (onClick === undefined) {
+      throw new Error('the hook installed no legend click');
+    }
+
+    // The entries are the datasets in the order they are built, so the third is the stand-in for the
+    // non-working days -- a series the chart names by an id of this module's, which is the id a legend
+    // entry and the control that stands for it both report.
+    onClick.call(undefined, {} as never, { datasetIndex: 2 } as LegendItem, {} as never);
+
+    expect(onToggleSeries).toHaveBeenCalledTimes(1);
+    expect(onToggleSeries).toHaveBeenCalledWith(NON_WORKING_KEY);
+  });
+
+  // A chart that reports nothing to its legend leaves chart.js's own toggle in place, which is what
+  // every chart of this hook had before a click could be reported.
+  it('leaves chart.js its own toggle where the chart reports nothing', () => {
+    const { options } = mountChart().result();
+
+    expect(options?.plugins?.legend).not.toHaveProperty('onClick');
   });
 });
 
@@ -368,6 +518,30 @@ describe('a payload holding no point', () => {
   });
 });
 
+// A chart's own controls switch a series off, and the dataset it draws is the one chart.js is told
+// about. The flag is stated on every dataset rather than only on the series switched off, because
+// `react-chartjs-2` assigns each new dataset onto the one the chart already holds: a dataset that said
+// nothing would keep the mark an earlier render put on it, and the series could not be drawn again.
+describe('a series a reader has hidden', () => {
+  it.each<[string, ReadonlySet<SeriesKey|NonWorkingKey>, boolean[]]>([
+    ['one of the payload\'s own series', new Set<SeriesKey|NonWorkingKey>(['resolved']), [false, true, false]],
+    ['the non-working stand-in', new Set<SeriesKey|NonWorkingKey>([NON_WORKING_KEY]), [false, false, true]],
+  ])('marks exactly the dataset of %s as hidden', (_name, hiddenSeries, expected) => {
+    const datasets = mountChart({ hiddenSeries }).result().data?.datasets ?? [];
+
+    expect(datasets.map((dataset) => dataset.hidden === true)).toEqual(expected);
+    // Stated on every dataset, the visible ones included: chart.js draws a dataset that says it is not
+    // hidden exactly as it draws one that says nothing, and only the stated flag can be withdrawn again.
+    expect(datasets.filter((dataset) => 'hidden' in dataset)).toHaveLength(datasets.length);
+  });
+
+  it('tells chart.js every dataset is drawn when no series is hidden', () => {
+    const datasets = mountChart().result().data?.datasets ?? [];
+
+    expect(datasets.map((dataset) => dataset.hidden)).toEqual([false, false, false]);
+  });
+});
+
 describe('a payload the hook cannot draw', () => {
   it('leaves nothing to draw and reports the payload once', () => {
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
@@ -409,6 +583,76 @@ describe('a payload the hook cannot draw', () => {
 
     expect(consoleErrorSpy).toHaveBeenCalledTimes(2);
     expect(consoleErrorSpy.mock.calls[1][0]).toContain('The chart data cannot be drawn: The chart data has no step');
+  });
+
+  // A diagnostic belongs to a render the reader is shown. `StrictMode` renders a mount twice and throws
+  // the first render away, which is what a discarded render does under concurrent rendering: reported
+  // from the render body, that discarded pass would both duplicate the line and spend the guard that
+  // remembers the payload, so the genuine report of the same payload would never come.
+  it('reports once per undrawable payload however many renders React discards', () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Intentionally empty: the diagnostic is what this case asserts.
+    });
+
+    const handle:HookHandle = {};
+    const tree = (chartData:string) => createElement(
+      StrictMode,
+      null,
+      createElement(
+        PageContextProvider,
+        { value: PAGE_CONTEXT },
+        createElement(HookProbe, { options: optionsFor({ chartData }), handle }),
+      ),
+    );
+    const { rerender } = render(tree(NOT_JSON));
+
+    expect(handle.result?.malformed).toBe(true);
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+
+    rerender(tree(NOT_JSON));
+    rerender(tree(NOT_JSON));
+
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+
+    // A different undrawable payload is a different report, and earns its own line.
+    rerender(tree(WRONG_STEP));
+
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(2);
+    expect(consoleErrorSpy.mock.calls[1][0]).toContain('The chart data cannot be drawn: The chart data has no step');
+  });
+
+  // The other half of the same hazard: a render that throws before it commits is thrown away, so a
+  // diagnostic reported from it would name a payload nobody was shown -- and spend the guard that
+  // remembers the payload, leaving the genuine report of it never to come.
+  it('reports nothing for a render React never commits', () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Intentionally empty: the diagnostic is what this case asserts.
+    });
+
+    const handle:HookHandle = {};
+
+    function Explode():never {
+      throw new Error('render failed');
+    }
+
+    expect(() => render(createElement(
+      'div',
+      null,
+      createElement(
+        PageContextProvider,
+        { value: PAGE_CONTEXT },
+        createElement(HookProbe, { options: optionsFor({ chartData: NOT_JSON }), handle }),
+      ),
+      createElement(Explode),
+    ))).toThrow('render failed');
+
+    // React reports a thrown error through the console itself, so the diagnostic is looked for by its
+    // own words rather than by the console having been spoken to at all.
+    const reported = consoleErrorSpy?.mock.calls
+      .map((call) => String(call[0]))
+      .filter((message) => message.includes('The chart data cannot be drawn'));
+
+    expect(reported).toEqual([]);
   });
 });
 
@@ -493,55 +737,5 @@ describe('the spoken summary', () => {
     // Only a chart that has a summary in mind passes one. Without it the canvas is described by
     // nothing, rather than by a sentence the hook made up on its behalf.
     expect(mountChart().result().description).toBe('');
-  });
-});
-
-describe('the chart instance it holds', () => {
-  it('has nothing to release when no chart was ever drawn, and reports nothing about it', () => {
-    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
-      // Intentionally empty: the case asserts that nothing is reported.
-    });
-
-    const { destroy, chartRef } = mountChart().result();
-
-    expect(chartRef.current).toBeNull();
-    expect(() => destroy()).not.toThrow();
-    // A teardown can arrive more than once -- a view unmounting after its chart was released by
-    // hand -- and the second release is not a defect.
-    expect(() => destroy()).not.toThrow();
-    expect(consoleErrorSpy).not.toHaveBeenCalled();
-  });
-
-  it('is released by hand, and a second release reaches no chart again', () => {
-    const destroySpy = vi.spyOn(Chart.prototype, 'destroy');
-    const chart = mountLineChart();
-    const canvas = canvasOf(chart.container);
-    const { destroy, chartRef } = chart.result();
-
-    // The chart component attached the instance the hook holds, which is the one chart.js draws with.
-    expect(Chart.getChart(canvas)).toBe(chartRef.current);
-
-    destroy();
-
-    expect(chartRef.current).toBeNull();
-    expect(Chart.getChart(canvas)).toBeUndefined();
-
-    destroy();
-
-    expect(destroySpy).toHaveBeenCalledTimes(1);
-  });
-
-  it('leaves nothing drawing behind when the view it lives in unmounts', () => {
-    const chart = mountLineChart();
-    const canvas = canvasOf(chart.container);
-
-    expect(Chart.getChart(canvas)).toBeDefined();
-
-    chart.unmount();
-
-    // The canvas went with the tree and the instance that drew on it was released, so neither the
-    // detached node, nor the drawing context, nor the library's own listeners survive the view.
-    expect(chart.container.querySelector('canvas')).toBeNull();
-    expect(Chart.getChart(canvas)).toBeUndefined();
   });
 });

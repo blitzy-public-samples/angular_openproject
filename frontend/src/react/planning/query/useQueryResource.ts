@@ -51,9 +51,9 @@ import { readUrlState } from './useUrlState';
  * page's project, because that is the query such a page shows — the replaced implementation loads it the same
  * way for a request that names no query id.
  *
- * The settings a saved query is then filtered with are derived from the document that arrived rather than by a
- * second request: dropping the window the query stored and appending the one the view shows is the adaptation
- * the Angular calendar makes by re-reading the query, and it needs no round trip.
+ * The settings a saved query renders with are derived from the document that arrived rather than by a second
+ * request, which is the adaptation the Angular calendar makes by re-reading the query: the hook reports what
+ * that document stores and leaves the window to the view that knows the one on screen.
  *
  * Nothing here writes to the URL — `setViewState` owns that — and nothing is cached outside React: the query
  * client belongs to the mounted view (see `../state/QueryProvider`), so two views on one page share neither a
@@ -73,6 +73,15 @@ export interface QueryResourceOptions {
   endDate?:string;
   /** Whether a request may be issued at all. `false` issues none. Defaults to `true`. */
   enabled?:boolean;
+  /**
+   * The query a save of this view adopted, when there is one.
+   *
+   * A save writes the new query's id into the address with the History API, which is not a navigation:
+   * nothing re-reads the URL that way, and a page whose own state did not change runs no further render,
+   * so the load would keep asking for the query the save replaced. The id the save adopted is therefore
+   * handed in and wins over the URL read, which is what makes the load follow the address the save wrote.
+   */
+  queryId?:string;
 }
 
 /**
@@ -81,7 +90,13 @@ export interface QueryResourceOptions {
 export interface QueryResourceState {
   /** The query document, once it has loaded. */
   query?:HalResourceShape;
-  /** The settings the query renders with: the URL's own, or the ones derived from the loaded document. */
+  /**
+   * The settings the query renders with: the URL's own, or the ones the loaded document describes.
+   *
+   * Absent while nothing has loaded, after a refused read, and on a page whose only document is the
+   * default query — that one describes the work package table's default, and both views open such a page
+   * on their own settings instead.
+   */
   queryProps?:QueryProps;
   /** Whether a request is in flight. */
   isLoading:boolean;
@@ -92,35 +107,41 @@ export interface QueryResourceState {
 }
 
 /**
- * The settings a loaded query describes, with the visible window replacing the one it stored.
+ * The settings a loaded query describes, with the visible window replacing the one it stored when a caller
+ * names one.
  *
  * This is the port of the Angular `encodeQueryJsonParams` applied to a HAL query document, so a query saved
  * from any page opens here with the settings it was saved with. Every member is read defensively: a document
  * missing a relation, or carrying one of an unexpected shape, yields the settings it does describe instead of
  * throwing, because a query load must not take a planning view down.
+ *
+ * A caller that names both bounds of a window gets the stored `datesInterval` replaced by that window; a
+ * caller that names none gets the settings exactly as the document stores them, its own window included.
+ * Neither gets `pp` or `pa`: the pagination is the view's, and both views pin it on the one request they
+ * send, together with the window they show.
  */
 export function deriveQueryPropsFromQuery(
   query:HalResourceShape,
-  startDate:string,
-  endDate:string,
+  startDate?:string,
+  endDate?:string,
 ):QueryProps {
-  return replaceDatesInterval(
-    {
-      c: columnIdsOf(query),
-      hi: memberOf(query, 'showHierarchies') === true,
-      g: groupByIdOf(query),
-      ...displayRepresentationProps(query),
-      ...subprojectProps(query),
-      ...sumsProps(query),
-      ...timelineProps(query),
-      ...highlightingProps(query),
-      ...sortByProps(query),
-      f: filtersOf(query),
-      ...timestampProps(query),
-    },
-    startDate,
-    endDate,
-  );
+  const props:QueryProps = {
+    c: columnIdsOf(query),
+    hi: memberOf(query, 'showHierarchies') === true,
+    g: groupByIdOf(query),
+    ...displayRepresentationProps(query),
+    ...subprojectProps(query),
+    ...sumsProps(query),
+    ...timelineProps(query),
+    ...highlightingProps(query),
+    ...sortByProps(query),
+    f: filtersOf(query),
+    ...timestampProps(query),
+  };
+
+  return startDate === undefined || endDate === undefined
+    ? props
+    : replaceDatesInterval(props, startDate, endDate);
 }
 
 /**
@@ -131,8 +152,12 @@ export function deriveQueryPropsFromQuery(
  * rendered for.
  */
 export function useQueryResource(options:QueryResourceOptions = {}):QueryResourceState {
-  const { startDate, endDate, enabled = true } = options;
-  const { queryId, queryProps } = readUrlState();
+  const { startDate, endDate, enabled = true, queryId: adoptedQueryId } = options;
+  const urlState = readUrlState();
+  // The id a save adopted comes first: the address it wrote is read here on every render, and a save
+  // that changed nothing else on the page would leave this hook reading the one it replaced.
+  const queryId = adoptedQueryId ?? urlState.queryId;
+  const { queryProps } = urlState;
   const { project } = usePageContext();
   const projectIdentifier = project?.identifier;
 
@@ -152,12 +177,13 @@ export function useQueryResource(options:QueryResourceOptions = {}):QueryResourc
   const document = result.data;
 
   const derivedProps = useMemo(() => {
-    // Settings the URL carries are the settings in force. Every other request answers with a document
-    // whose own filters and properties are what the view shows, and the window is the one the view adds.
-    if (request.kind === 'props'
-      || document === undefined
-      || startDate === undefined
-      || endDate === undefined) {
+    // Settings the URL carries are the settings in force. A page that names a saved query sends none, and
+    // the document it answers with is the only statement of the settings that query renders with.
+    //
+    // A page that names no query keeps the view's own defaults instead: the document it reads is the work
+    // package table's default query, which filters to the work packages the table opens on, and neither the
+    // calendar nor the planner has ever opened on that set.
+    if (request.kind !== 'saved' || document === undefined) {
       return undefined;
     }
 
@@ -478,6 +504,13 @@ function filtersOf(document:HalResourceShape):QueryPropsFilter[] {
  *
  * A filter whose name or operator cannot be read is dropped rather than sent unnamed: the API would refuse the
  * request, and a name chosen by guesswork would silently narrow the query to something else.
+ *
+ * Its values are read from whichever of the two arrays the API renders them in. A filter on records — an
+ * assignee, a status, a project — publishes its values as resource links under `_links.values`; every other
+ * filter, a text filter or a window included, carries them as the filter's own `values` array and publishes no
+ * links at all, the two being alternatives of one representer rather than a pair. Reading only one of them
+ * drops the values of every filter of the other kind, which is what turned a saved query's text filter into an
+ * unfiltered request the API refused.
  */
 function filterOf(entry:unknown):QueryPropsFilter|undefined {
   const record = asRecord(entry);
@@ -494,10 +527,12 @@ function filterOf(entry:unknown):QueryPropsFilter|undefined {
     return undefined;
   }
 
+  const values = asArray(record.values) ?? asArray(links?.values) ?? [];
+
   return {
     n: name,
     o: operator,
-    v: (asArray(links?.values) ?? []).map(filterValueParam),
+    v: values.map(filterValueParam),
   };
 }
 
@@ -505,8 +540,7 @@ function filterOf(entry:unknown):QueryPropsFilter|undefined {
  * One filter value in the form the `filters` parameter carries.
  *
  * A boolean travels as `t`/`f`, an empty value as nothing, a resource as its id and a link as the last segment
- * of its href. A link without an href carries its value in its title, which is how the API renders a value that
- * is not a resource — a date, for instance — so that is the value sent.
+ * of its href. A link that carries no href still names the value in its title, so that is what is sent.
  */
 function filterValueParam(value:unknown):string {
   if (typeof value === 'boolean') {

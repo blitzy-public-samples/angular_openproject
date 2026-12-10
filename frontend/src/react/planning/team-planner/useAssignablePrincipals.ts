@@ -147,15 +147,30 @@ export interface AssignablePrincipalsOptions {
   projectId?:string;
 }
 
+/**
+ * The answer about one project's assignable principals, as a gesture reads it.
+ */
+export interface AssignablesAnswer {
+  /**
+   * Whether the read has answered at all.
+   *
+   * `false` says nothing is known yet — the request is in flight or it failed — and the caller marks no
+   * lane rather than marking every lane on an answer it does not have.
+   */
+  answered:boolean;
+  /** The principals the project lists, `undefined` when it lists nobody. */
+  assignable?:string[];
+}
+
 export interface AssignablePrincipalsResult {
   /**
-   * The principals the given project lists as assignable, or `undefined` when it lists none — which is
-   * also the answer for a project the request never asked about.
+   * The principals the given project lists as assignable, read from the answer the page already holds.
    *
-   * Rejects when the request failed, so the caller can leave the lanes unmarked rather than mark every
-   * lane on the strength of a failed read.
+   * The read is asked for as the lanes fill, so a gesture finds the answer here without waiting for
+   * anything: a shading that started with the gesture would otherwise be drawn for the lanes the
+   * gesture has already left.
    */
-  assignablesFor:(projectHref:string|undefined) => Promise<string[]|undefined>;
+  assignablesFor:(projectHref:string|undefined) => AssignablesAnswer;
 }
 
 /**
@@ -222,23 +237,23 @@ export function useAssignablePrincipals(options:AssignablePrincipalsOptions):Ass
     }).catch(() => undefined);
   }, [contextKey, principalKey, queryClient, queryKey]);
 
-  const assignablesFor = useCallback(async (projectHref:string|undefined):Promise<string[]|undefined> => {
+  const assignablesFor = useCallback((projectHref:string|undefined):AssignablesAnswer => {
     const current = filters.current;
 
     // Nothing to ask about: no lane to mark, no workspace to ask in, or no project to ask for.
     if (projectHref === undefined
       || current.principalIds.length === 0
       || current.contexts.length === 0) {
-      return undefined;
+      return { answered: true };
     }
 
-    const byProject = await queryClient.fetchQuery({
-      queryKey: queryKeys.capabilities(`${current.principalIds.join(',')}|${current.contexts.join(',')}`),
-      queryFn: ({ signal }) => readAssignables(current.principalIds, current.contexts, signal),
-      staleTime: ASSIGNABLES_STALE_TIME_MS,
-    });
+    const byProject = queryClient.getQueryData<PlannerProjectAssignables>(
+      queryKeys.capabilities(`${current.principalIds.join(',')}|${current.contexts.join(',')}`),
+    );
 
-    return byProject[projectHref];
+    return byProject === undefined
+      ? { answered: false }
+      : { answered: true, assignable: byProject[projectHref] };
   }, [queryClient]);
 
   return useMemo(() => ({ assignablesFor }), [assignablesFor]);

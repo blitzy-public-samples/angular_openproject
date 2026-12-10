@@ -34,6 +34,7 @@
 // styling, the interaction mode, the plugins, and the y axis title.
 
 import { ChartOptions } from 'chart.js';
+import moment from 'moment-timezone';
 
 const MINUTE_IN_MS = 60 * 1000;
 
@@ -44,6 +45,33 @@ export type ChartStep = 'day'|'hour';
 export interface InstantFormatter {
   formattedDatetimeAsDate(iso:string):string;
   formattedDatetime(iso:string):string;
+}
+
+// Both readings of one instant, in the zone an axis places it in: the date alone for an axis tick and
+// for a daily tooltip header, and the date with the time for a payload sampled by the hour.
+//
+// The formats are the instance's own, the ones `GET /api/v3/configuration` publishes -- the values the
+// Angular charts read through the timezone service, whose `getDateFormat()` answers the configured date
+// format and 'L' when none is configured, and whose `getTimeFormat()` answers the time format and 'LT'.
+// 'L' and 'L LT' are therefore the locale's defaults rather than a choice of this module, and stay here
+// as the fallback for an instance that configures neither, so that a site configuring a format such as
+// DD.MM.YYYY reads its axis and its tooltips in that spelling instead of the locale's.
+export function instantFormatter(zone:string, dateFormat?:string, timeFormat?:string):InstantFormatter {
+  const date = configuredOr(dateFormat, 'L');
+  const time = configuredOr(timeFormat, 'LT');
+
+  return {
+    formattedDatetimeAsDate: (iso) => moment.tz(iso, zone).format(date),
+    formattedDatetime: (iso) => moment.tz(iso, zone).format(`${date} ${time}`),
+  };
+}
+
+// A format the instance configures, or the locale's own when it configures none. An empty value counts
+// as none: the configuration reports an unset format as empty, and the Angular charts answer 'L' and
+// 'LT' for it through `getDateFormat()` and `getTimeFormat()` rather than handing moment an empty
+// pattern.
+function configuredOr(format:string|undefined, fallback:string):string {
+  return format === undefined || format.length === 0 ? fallback : format;
 }
 
 // Read off the body, where the theme defines its custom properties, at the moment a chart is

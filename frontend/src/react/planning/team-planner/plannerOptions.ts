@@ -124,7 +124,10 @@ export interface PlannerOptionsInput {
   datesSet?:(arg:DatesSetArg) => void;
   /** `window.I18n.locale`, matched against the locale packs. */
   locale:string;
-  /** FullCalendar locale packs, e.g. the default export of `@fullcalendar/core/locales-all`. */
+  /**
+   * The FullCalendar locale packs, one module per locale from `@fullcalendar/core/locales` —
+   * `FULL_CALENDAR_LOCALES` in `i18n/fullCalendarLocales.ts`.
+   */
   locales:unknown[];
   /** Non-working weekdays as `GET /api/v3/days/week` reports them: 1 (Monday) to 7 (Sunday). */
   nonWorkingDays:number[];
@@ -136,13 +139,14 @@ export interface PlannerOptionsInput {
   /** Whether to narrow the resource area for a small screen. */
   isMobile?:boolean;
   /**
-   * The user's time zone, as the application configuration reports it. Left out, FullCalendar renders
-   * in its own `local` zone, which is what the Angular planner does when no time zone is configured.
+   * The user's time zone, as the page's `current_user` meta tag names it. Left out, FullCalendar
+   * renders in its own `local` zone, which is what the Angular planner does when no time zone is
+   * configured.
    */
   timeZone?:string;
   /**
-   * The configuration's `startOfWeek`, handed to FullCalendar as it is. `0` is Sunday, so a supplied
-   * value is recognised by its presence and never by its truthiness.
+   * The week start, handed to FullCalendar as it is. `0` is Sunday, so a supplied value is recognised
+   * by its presence and never by its truthiness.
    */
   firstDay?:number;
 }
@@ -366,13 +370,13 @@ function asFullCalendarView(definition:PlannerViewDefinition):FullCalendarViewOp
  * the days `GET /api/v3/days/non_working` reports. Each of the five view definitions carries the
  * assignee `resourceAreaColumns` that heads the resource area.
  *
- * `timeZone` and `firstDay` are optional inputs the caller may supply, and each is placed on the
- * option object only when it is supplied. No shipped caller reads a configured time zone or week
- * start from the application configuration — that address is not part of this tree's closed endpoint
- * inventory — so the planner keeps FullCalendar's own zone and the locale pack's first day, which is
- * what the Angular planner renders when neither is configured. `dayHeaderContent` has
- * no counterpart here: this grid renders timeline views, whose labels come from each view's
- * `slotLabelFormat`, so the day-header renderer the calendar hands over draws nothing in it.
+ * `timeZone` and `firstDay` are inputs of the caller's, not values read from the application
+ * configuration: that resource is not an address this front end calls, so neither is fetched. Each is
+ * placed on the option object only when the caller supplies it, so a planner mounted without them
+ * keeps FullCalendar's own zone and the locale pack's first day — which is what the Angular planner
+ * renders in those cases. `dayHeaderContent` has no counterpart here: this grid renders timeline
+ * views, whose labels come from each view's `slotLabelFormat`, so the day-header renderer the calendar
+ * hands over draws nothing in it.
  */
 export function createPlannerCalendarOptions(input:PlannerOptionsInput):CalendarOptions {
   const initialView = input.initialView ?? DEFAULT_PLANNER_VIEW;

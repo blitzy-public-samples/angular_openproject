@@ -86,6 +86,10 @@ export interface PlannerCalendarHandle {
     source?:{ id?:string } | null;
     remove():void;
   }[];
+  /** The shading source as a live calendar reports it, which the gesture's cleanup removes as a unit. */
+  getEventSourceById?(id:string):{ remove():void } | null;
+  /** Registers an event source again, which the empty shading descriptor does. */
+  addEventSource?(source:PlannerBackgroundEventSource):void;
 }
 
 function formatDay(date:Date):string {
@@ -146,7 +150,24 @@ export function addBackgroundEvents(
   });
 }
 
+/**
+ * Take the gesture's shading off the calendar.
+ *
+ * The shading is the whole content of its own source, so the source is taken off the calendar and the
+ * empty descriptor registered again: a source is removed as a unit, which is the removal that cannot be
+ * left half-done when a gesture ends while the timeline is rendering. Removing the single events is the
+ * fallback for a calendar that does not name its sources, and for a source that is somehow absent.
+ */
 export function removeBackgroundEvents(calendar:PlannerCalendarHandle):void {
+  const source = calendar.getEventSourceById?.(PLANNER_BACKGROUND_SOURCE_ID) ?? null;
+
+  if (source !== null) {
+    source.remove();
+    calendar.addEventSource?.(plannerBackgroundEventSource);
+
+    return;
+  }
+
   calendar
     .getEvents()
     .filter((event) => event.source?.id === PLANNER_BACKGROUND_SOURCE_ID)

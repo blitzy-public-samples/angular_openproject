@@ -25,7 +25,7 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { apiFetch, apiGet, apiPatch, apiPost } from './client';
+import { apiFetch, apiGet, apiGetFragment, apiPatch, apiPost } from './client';
 import { HalApiError, HalClientError } from './errors';
 import type { Mock } from 'vitest';
 
@@ -37,6 +37,19 @@ const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 const HAL_ACCEPT = 'application/hal+json';
 const WORK_PACKAGE_URL = '/api/v3/work_packages/42';
 const PATCH_BODY = { dueDate: '2026-01-01' };
+// A fragment address and type: the log time dialog is a Rails page answered as a
+// Turbo stream, not a HAL resource.
+const TIME_ENTRY_DIALOG_URL = '/work_packages/42/time_entries/dialog';
+const TURBO_STREAM_ACCEPT = 'text/vnd.turbo-stream.html';
+const STREAM_FRAGMENT = '<turbo-stream action="append" target="primerized-flash-messages"><template></template></turbo-stream>';
+
+/** A Turbo stream, as a Rails page answers one. */
+function streamResponse():Response {
+  return new Response(STREAM_FRAGMENT, {
+    status: 200,
+    headers: { 'Content-Type': TURBO_STREAM_ACCEPT },
+  });
+}
 
 /** A HAL document, as API v3 answers a successful call. */
 function jsonResponse(status:number, body:unknown):Response {
@@ -419,6 +432,77 @@ describe('planning api client', () => {
 
       expect(error).toBeInstanceOf(HalClientError);
       expect(error.cause).toBeInstanceOf(TypeError);
+    });
+  });
+
+  describe('fragment reads', () => {
+    it('resolves the body and the type of a Turbo stream answer', async () => {
+      fetchMock.mockResolvedValue(streamResponse());
+
+      // The caller hands the fragment to Turbo as it arrives, so the body travels
+      // unparsed and the type travels with it for the caller's own guard.
+      await expect(apiGetFragment(TIME_ENTRY_DIALOG_URL, { accept: TURBO_STREAM_ACCEPT }))
+        .resolves
+        .toEqual({ body: STREAM_FRAGMENT, contentType: TURBO_STREAM_ACCEPT });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('names the fragment type the caller asked for, and signs the request with the page\'s token', async () => {
+      await apiGetFragment(TIME_ENTRY_DIALOG_URL, { accept: TURBO_STREAM_ACCEPT });
+
+      const headers = requestHeadersAt(0);
+
+      // The one difference from the HAL reads: the caller names the type, because
+      // a fragment is not a HAL document. Everything else is the same request.
+      expect(headers.Accept).toBe(TURBO_STREAM_ACCEPT);
+      expect(headers['X-CSRF-Token']).toBe(CSRF_TOKEN);
+      expect(requestUrlAt(0)).toBe(TIME_ENTRY_DIALOG_URL);
+      expect(requestInitAt(0).method).toBe('GET');
+      expect(requestInitAt(0).credentials).toBe('same-origin');
+    });
+
+    it.each([401, 403, 404, 500])(
+      'maps a %i answer to a HalApiError carrying that status',
+      async (status:number) => {
+        fetchMock.mockResolvedValue(jsonResponse(status, { _type: 'Error', message: `Rejected with ${status}.` }));
+
+        const error = await rejectionOf(apiGetFragment(TIME_ENTRY_DIALOG_URL, { accept: TURBO_STREAM_ACCEPT }));
+
+        expect(error).toBeInstanceOf(HalApiError);
+        expect((error as HalApiError).status).toBe(status);
+      },
+    );
+
+    it('stops a fragment read that never answers at the deadline', async () => {
+      vi.useFakeTimers();
+      fetchMock.mockImplementation(stallUntilAborted());
+
+      const request = rejectionOf(apiGetFragment(TIME_ENTRY_DIALOG_URL, { accept: TURBO_STREAM_ACCEPT }));
+
+      // Far beyond any plausible deadline, so the case does not restate its value.
+      await vi.advanceTimersByTimeAsync(300_000);
+      const error = await request as HalClientError;
+
+      expect(error).toBeInstanceOf(HalClientError);
+      expect((error.cause as Error).name).toBe('TimeoutError');
+      expect(error.message).toMatch(/took too long/);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('lets a cancellation of a fragment read through untouched', async () => {
+      const controller = new AbortController();
+      fetchMock.mockImplementation(stallUntilAborted());
+
+      const request = rejectionOf(apiGetFragment(TIME_ENTRY_DIALOG_URL, {
+        accept: TURBO_STREAM_ACCEPT,
+        signal: controller.signal,
+      }));
+      controller.abort();
+
+      const error = await request;
+
+      expect(error.name).toBe('AbortError');
+      expect(error).not.toBeInstanceOf(HalClientError);
     });
   });
 

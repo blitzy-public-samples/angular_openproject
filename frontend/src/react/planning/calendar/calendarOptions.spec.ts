@@ -26,9 +26,10 @@
 //++
 
 import type { DayHeaderContentArg } from '@fullcalendar/core';
-import allLocales from '@fullcalendar/core/locales-all';
 import dayGridPlugin from '@fullcalendar/daygrid';
 import interactionPlugin from '@fullcalendar/interaction';
+
+import { FULL_CALENDAR_LOCALES } from '../i18n/fullCalendarLocales';
 import {
   BACKGROUND_EVENT_SOURCE,
   CALENDAR_HEADER_TOOLBAR,
@@ -51,6 +52,12 @@ import {
 
 type CalendarOptionsInput = Parameters<typeof buildCalendarOptions>[0];
 
+/** The fields FullCalendar reads off a locale pack; `LocaleInput` itself declares only `code`. */
+interface LocalePack {
+  code:string;
+  week?:{ dow:number; doy:number };
+}
+
 interface ClassNameArg {
   date?:Date;
 }
@@ -69,7 +76,6 @@ const SATURDAY_AND_SUNDAY_OFF = [
 function buildInput(overrides:Partial<CalendarOptionsInput> = {}):CalendarOptionsInput {
   return {
     locale: 'en',
-    firstDayOfWeek: 1,
     weekdays: [],
     nonWorkingDays: [],
     eventSources: [],
@@ -342,6 +348,22 @@ describe('calendarOptions', () => {
     };
     const eventSources = [{ id: 'work_packages', events: [] }];
 
+    // The packs arrive one module at a time from `@fullcalendar/core/locales`, so what FullCalendar
+    // reads off them — the `code` the `locale` option selects and the `week` its lookup merges — is
+    // asserted here rather than trusted to the import list alone.
+    it('hands FullCalendar the per-locale packs, not the aggregate entry point', () => {
+      const locales = buildCalendarOptions(buildInput()).locales as LocalePack[];
+
+      expect(locales).toBe(FULL_CALENDAR_LOCALES);
+      expect(Array.isArray(locales)).toBe(true);
+      expect(locales.length).toBeGreaterThan(0);
+      expect(locales.slice(0, 3).map((locale) => locale.code)).toEqual(['af', 'ar', 'az']);
+      locales.slice(0, 3).forEach((locale) => {
+        expect(locale.week?.dow).toEqual(expect.any(Number));
+        expect(locale.week?.doy).toEqual(expect.any(Number));
+      });
+    });
+
     it('reproduces the options the Angular calendar builds', () => {
       const options = buildCalendarOptions(buildInput({
         initialDate: '2024-01-15',
@@ -354,7 +376,7 @@ describe('calendarOptions', () => {
 
       expect(options.plugins).toBe(CALENDAR_PLUGINS);
       expect(options.plugins).toEqual([dayGridPlugin, interactionPlugin]);
-      expect(options.locales).toBe(allLocales);
+      expect(options.locales).toBe(FULL_CALENDAR_LOCALES);
       expect(options.locale).toBe('de');
       expect(options.height).toBe('100%');
       expect(options.headerToolbar).toBe(CALENDAR_HEADER_TOOLBAR);
@@ -381,6 +403,16 @@ describe('calendarOptions', () => {
       [6, 6],
     ])('passes a first day of week of %i through as firstDay %i', (firstDayOfWeek, expected) => {
       expect(buildCalendarOptions(buildInput({ firstDayOfWeek })).firstDay).toBe(expected);
+    });
+
+    // Rails answers a blank week start for an unset `Setting.start_of_week`, which the replaced
+    // calendar rendered as the locale's own first day. Leaving the option off is what gets FullCalendar
+    // to do the same; a value here would move every column off Sunday on a default `en` instance.
+    it('omits the first day of week when the page supplied none', () => {
+      // `context/locale.ts` reports `undefined` for such a page and the view hands that value on
+      // unchanged, so both an absent and an explicit `undefined` input are covered here.
+      expect('firstDay' in buildCalendarOptions(buildInput())).toBe(false);
+      expect('firstDay' in buildCalendarOptions(buildInput({ firstDayOfWeek: undefined }))).toBe(false);
     });
 
     // 7 is Sunday in OpenProject's own start-of-week numbering and lies outside FullCalendar's
@@ -428,17 +460,18 @@ describe('calendarOptions', () => {
       expect('initialView' in options).toBe(false);
     });
 
-    // Both options are optional inputs the caller may supply, so they reach FullCalendar only when
-    // the caller handed the values on; nothing in this tree supplies them, and no configured zone or
-    // date format is read from the application configuration.
-    it('omits the time zone and the day header content when the configuration supplies neither', () => {
+    // The configured time zone and the configured date format have no source this front end can
+    // reach: the configuration resource is not one of the addresses the tree calls, so a date format
+    // is never available and the day header renderer stays off. Each option still reaches FullCalendar
+    // only when a caller supplies it.
+    it('omits the time zone and the day header content when no caller supplies them', () => {
       const options = buildCalendarOptions(buildInput());
 
       expect('timeZone' in options).toBe(false);
       expect('dayHeaderContent' in options).toBe(false);
     });
 
-    it('carries the configured time zone and day header renderer unchanged', () => {
+    it('carries the time zone and day header renderer it is given unchanged', () => {
       const dayHeader = (arg:DayHeaderContentArg) => `header:${arg.text}`;
       const options = buildCalendarOptions(buildInput({ timeZone: 'Europe/Berlin', dayHeaderContent: dayHeader }));
       const renderer = options.dayHeaderContent as (arg:DayHeaderContentArg) => string;

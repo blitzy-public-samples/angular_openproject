@@ -251,13 +251,14 @@ describe('useAssignablePrincipals', () => {
     vi.restoreAllMocks();
   });
 
-  it('asks for the assignment action, of the lanes’ principals, in the query’s projects', async () => {
+  it('answers with the assignment-capability principals of the lanes, asked as they fill', async () => {
     stubCapabilities();
     const { result } = mountHook({ queryProps: { f: [{ n: 'project', o: '=', v: ['1', '2'] }] } });
 
-    const assignable = await result.current.assignablesFor(PROJECT_HREF);
+    await waitFor(() => {
+      expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: true, assignable: [ADA] });
+    });
 
-    expect(assignable).toEqual([ADA]);
     expect(requests).toHaveLength(1);
     expect(filtersOf(requests[0])).toEqual([
       { action: { operator: '=', values: [ASSIGNABLE_ACTION] } },
@@ -275,26 +276,36 @@ describe('useAssignablePrincipals', () => {
     }));
   });
 
+  it('answers that nothing is known while the read is still on its way', () => {
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => undefined)));
+    const { result } = mountHook();
+
+    // A card picked up before the answer arrives marks no lane: the shading is never drawn on a guess.
+    expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: false });
+  });
+
   it('answers with no list for a project the answer never mentioned', async () => {
     stubCapabilities([capability(ADA, PROJECT_HREF)]);
     const { result } = mountHook();
 
-    await expect(result.current.assignablesFor(OTHER_PROJECT_HREF)).resolves.toBeUndefined();
+    await waitFor(() => {
+      expect(result.current.assignablesFor(OTHER_PROJECT_HREF)).toEqual({ answered: true });
+    });
   });
 
-  it('asks nothing when the timeline draws no lane', async () => {
+  it('asks nothing when the timeline draws no lane', () => {
     stubCapabilities();
     const { result } = mountHook({ principals: [] });
 
-    await expect(result.current.assignablesFor(PROJECT_HREF)).resolves.toBeUndefined();
+    expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: true });
     expect(requests).toHaveLength(0);
   });
 
-  it('asks nothing when neither the query nor the page names a project', async () => {
+  it('asks nothing when neither the query nor the page names a project', () => {
     stubCapabilities();
     const { result } = mountHook({ queryProps: { f: [] }, projectId: '' });
 
-    await expect(result.current.assignablesFor(PROJECT_HREF)).resolves.toBeUndefined();
+    expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: true });
     expect(requests).toHaveLength(0);
   });
 
@@ -309,11 +320,11 @@ describe('useAssignablePrincipals', () => {
     });
   });
 
-  it('asks nothing for a work package whose project is unknown', async () => {
+  it('answers that nothing is known about a work package with no project', async () => {
     stubCapabilities();
     const { result } = mountHook();
 
-    await expect(result.current.assignablesFor(undefined)).resolves.toBeUndefined();
+    expect(result.current.assignablesFor(undefined)).toEqual({ answered: true });
 
     // The lanes' answer was asked for as they filled, and this gesture asked for nothing more.
     await waitFor(() => {
@@ -321,30 +332,38 @@ describe('useAssignablePrincipals', () => {
     });
   });
 
-  it('asks once for two gestures, and answers both from the same read', async () => {
+  it('answers two gestures from the one read it made', async () => {
     stubCapabilities([capability(ADA, PROJECT_HREF)]);
     const { result } = mountHook();
 
-    const [first, second] = await Promise.all([
-      result.current.assignablesFor(PROJECT_HREF),
-      result.current.assignablesFor(PROJECT_HREF),
-    ]);
-    const third = await result.current.assignablesFor(PROJECT_HREF);
+    await waitFor(() => {
+      expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: true, assignable: [ADA] });
+    });
 
-    expect([first, second, third]).toEqual([[ADA], [ADA], [ADA]]);
+    expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: true, assignable: [ADA] });
     expect(requests).toHaveLength(1);
   });
 
-  it('rejects when the read fails, so the caller marks no lane on a failed request', async () => {
-    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(
+  it('answers that nothing is known when the read failed, so no lane is marked on a failed request', async () => {
+    const fetchMock = vi.fn(() => Promise.resolve(
       jsonResponse(500, { _type: 'Error', message: 'The capabilities could not be read.' }),
-    )));
+    ));
+
+    vi.stubGlobal('fetch', fetchMock);
+
     const { result } = mountHook();
 
-    await expect(result.current.assignablesFor(PROJECT_HREF)).rejects.toBeDefined();
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    // The failed read leaves no answer behind: the gesture marks nothing rather than marking every lane.
+    await waitFor(() => {
+      expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: false });
+    });
+    expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: false });
   });
 
-  it('asks with the filters of the latest render, not the ones it was mounted with', async () => {
+  it('answers from the read of the latest render, not the one it was mounted with', async () => {
     stubCapabilities([capability(ADA, PROJECT_HREF)]);
     const wrapper = ({ children }:{ children:ReactNode }) => createElement(
       QueryProvider,
@@ -360,17 +379,17 @@ describe('useAssignablePrincipals', () => {
       { wrapper, initialProps: { principals: PRINCIPALS } },
     );
 
-    // The calendar keeps the callbacks it was built with, so the read has to follow the lanes the
-    // latest render draws rather than the ones the mount happened to hold.
+    // The calendar keeps the callbacks it was built with, so the answer a gesture reads has to be the
+    // one for the lanes the latest render draws rather than the ones the mount happened to hold.
     rerender({ principals: PRINCIPALS.slice(0, 1) });
 
-    await result.current.assignablesFor(PROJECT_HREF);
-
-    // The mount's answer was asked for with both lanes, the rerender's with one: the read the gesture
-    // makes is the one the latest render's lanes name.
     await waitFor(() => {
       expect(requests).toHaveLength(2);
     });
+    await waitFor(() => {
+      expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: true, assignable: [ADA] });
+    });
+
     expect(filtersOf(requests[1])).toEqual([
       { action: { operator: '=', values: [ASSIGNABLE_ACTION] } },
       { principal: { operator: '=', values: ['7'] } },

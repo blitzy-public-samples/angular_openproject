@@ -104,8 +104,8 @@ describe('useI18n', () => {
   it('translates without a rendered component', () => {
     const options = { name: 'Assignee' };
 
-    expect(translate('js.team_planner.title', options)).toBe(PLACEHOLDER);
+    expect(translate('js.team_planner.unsaved_title', options)).toBe(PLACEHOLDER);
     expect(tMock).toHaveBeenCalledTimes(1);
-    expect(tMock).toHaveBeenCalledWith('js.team_planner.title', options);
+    expect(tMock).toHaveBeenCalledWith('js.team_planner.unsaved_title', options);
   });
 });

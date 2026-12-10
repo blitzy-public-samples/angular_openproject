@@ -31,6 +31,7 @@ import {
   type TimeChartOptions,
   formattedTick,
   getCSSVariable,
+  instantFormatter,
   timeChartOptions,
 } from './options.timeChart';
 import * as timeChartModule from './options.timeChart';
@@ -49,6 +50,26 @@ const RANGE_MIN = Date.parse('2026-10-12T00:00:00.000Z');
 const RANGE_MAX = Date.parse('2026-10-23T23:59:59.999Z');
 const Y_TITLE = 'Story points';
 const SUGGESTED_MAX = 21;
+
+// The instant the formatter cases read, and the zone they read it in: the two are 14:30 on 17 October
+// in Honolulu, where the same instant is 00:30 on 18 October UTC. A reading that ignored the zone
+// would therefore name another day, which is what makes the zone prove itself rather than merely
+// appear in the argument list.
+const INSTANCE_ZONE = 'Pacific/Honolulu';
+const INSTANCE_INSTANT = '2026-10-18T00:30:00.000Z';
+
+// The formats an instance configures through `GET /api/v3/configuration`, unlike the locale's own.
+const INSTANCE_DATE_FORMAT = 'DD.MM.YYYY';
+const INSTANCE_TIME_FORMAT = 'HH:mm';
+
+// What that instant reads in each set of formats: the locale's defaults -- moment's English 'L' and
+// 'L LT' -- for an instance that configures none, and the instance's own for one that configures
+// both. They are stated as the formatter's output rather than derived from it, because the fallback
+// being that default is exactly what the cases assert.
+const LOCALE_DATE = '10/17/2026';
+const LOCALE_DATETIME = '10/17/2026 2:30 PM';
+const INSTANCE_DATE = '17.10.2026';
+const INSTANCE_DATETIME = '17.10.2026 14:30';
 
 // Names the method the module chose and the instant it handed over, which is the pair the axis
 // and the tooltip have to agree on.
@@ -130,6 +151,46 @@ describe('formattedTick', () => {
   it('rounds only the seconds away', () => {
     expect(formattedTick(Date.parse('2026-10-12T00:00:00.001Z'), 'day', formatter))
       .toBe('date:2026-10-12T00:00:00.000Z');
+  });
+});
+
+// The instant formatter both readings of a chart's instants come from. Its formats are the instance's
+// own rather than the locale's, which is what keeps a site configuring DD.MM.YYYY reading its axis and
+// its tooltips the way the Angular charts spelled them.
+describe('instantFormatter', () => {
+  it('reads an instant in the locale defaults when the instance configures no format', () => {
+    const readings = instantFormatter(INSTANCE_ZONE);
+
+    expect(readings.formattedDatetimeAsDate(INSTANCE_INSTANT)).toBe(LOCALE_DATE);
+    expect(readings.formattedDatetime(INSTANCE_INSTANT)).toBe(LOCALE_DATETIME);
+  });
+
+  it('reads an instant in the formats of the instance, in the zone it is given', () => {
+    const readings = instantFormatter(INSTANCE_ZONE, INSTANCE_DATE_FORMAT, INSTANCE_TIME_FORMAT);
+
+    expect(readings.formattedDatetimeAsDate(INSTANCE_INSTANT)).toBe(INSTANCE_DATE);
+    expect(readings.formattedDatetime(INSTANCE_INSTANT)).toBe(INSTANCE_DATETIME);
+  });
+
+  // An instance may configure one of the two and not the other, and the reading it did not configure
+  // keeps the locale's default rather than being dropped from the instant it names.
+  it('keeps the locale default for the reading the instance leaves unconfigured', () => {
+    const readings = instantFormatter(INSTANCE_ZONE, INSTANCE_DATE_FORMAT);
+
+    expect(readings.formattedDatetime(INSTANCE_INSTANT)).toBe(`${INSTANCE_DATE} 2:30 PM`);
+  });
+
+  // The configuration reports an unset format as an empty value rather than as an absent one, so an
+  // empty format is no configuration at all: handed to moment it would name the instant in a pattern
+  // the instance never chose.
+  it.each<[string, string|null]>([
+    ['empty', ''],
+    ['absent', null],
+  ])('reads the locale defaults for a %s format', (_name, format) => {
+    const readings = instantFormatter(INSTANCE_ZONE, format ?? undefined, format ?? undefined);
+
+    expect(readings.formattedDatetimeAsDate(INSTANCE_INSTANT)).toBe(LOCALE_DATE);
+    expect(readings.formattedDatetime(INSTANCE_INSTANT)).toBe(LOCALE_DATETIME);
   });
 });
 
@@ -235,8 +296,9 @@ describe('getCSSVariable', () => {
 describe('module surface', () => {
   // Anything else appearing here is either a helper the charts did not ask for or an import that
   // dragged a framework into a directory of plain chart helpers.
-  it('exposes exactly the three helpers its charts use', () => {
-    expect(Object.keys(timeChartModule).sort()).toEqual(['formattedTick', 'getCSSVariable', 'timeChartOptions']);
+  it('exposes exactly the helpers its charts use', () => {
+    expect(Object.keys(timeChartModule).sort())
+      .toEqual(['formattedTick', 'getCSSVariable', 'instantFormatter', 'timeChartOptions']);
   });
 
   it('reaches no network while it builds options and names ticks', () => {

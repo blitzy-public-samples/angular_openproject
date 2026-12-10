@@ -25,7 +25,7 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Bar } from 'react-chartjs-2';
 import {
   Chart, ChartData, ChartOptions, LegendItem, Plugin, registerables,
@@ -35,6 +35,7 @@ import AverageLinePlugin, {
   AVERAGE_LINE_DASH, isAverageLineVisible, toggleAverageLine,
 } from './plugins/averageLine';
 import { getCSSVariable } from './series';
+import { ChartControls, useChartTooltipKeyboard } from './chartControls';
 import { NoResults } from '../components/NoResults';
 import { useI18n } from '../i18n/useI18n';
 
@@ -50,7 +51,7 @@ export interface VelocityChartData {
   sprintColumnTitle:string;
 }
 
-export interface VelocityChartProps {
+interface VelocityChartProps {
   /** The payload as the server rendered it into the element's `chart-data` attribute. */
   chartData:string;
 }
@@ -78,7 +79,7 @@ const CHART_PLUGINS:Plugin<'bar'>[] = [ChartDataLabels, AverageLinePlugin];
 // supply the scales, elements, legend and tooltip it also needs.
 Chart.register(...registerables);
 
-export function truncateLabel(label:string):string {
+function truncateLabel(label:string):string {
   return label.length > MAX_LABEL_LENGTH ? `${label.slice(0, MAX_LABEL_LENGTH - 1).trimEnd()}…` : label;
 }
 
@@ -207,7 +208,7 @@ function hasNothingToDraw({ labels, datasets }:VelocityChartData):boolean {
   return labels.length === 0 || datasets.every((dataset) => dataset.data.length === 0);
 }
 
-function buildChartData(data:VelocityChartData|undefined):ChartData<'bar'> {
+function buildChartData(data:VelocityChartData|undefined, hidden:ReadonlySet<number>):ChartData<'bar'> {
   if (data === undefined) {
     return { labels: [], datasets: [] };
   }
@@ -216,8 +217,13 @@ function buildChartData(data:VelocityChartData|undefined):ChartData<'bar'> {
 
   return {
     labels,
+    // A series a reader switched off is marked rather than taken out: chart.js draws the rest and
+    // keeps the marked one, struck through, in the legend it draws -- which is what a chart that
+    // arrived with the same series hidden would read. `react-chartjs-2` assigns the new datasets
+    // onto the chart on the next render, as it does for a payload change.
     datasets: datasets.map((dataset, index) => ({
       ...dataset,
+      hidden: hidden.has(index),
       backgroundColor: getCSSVariable(`--display-${DATASET_COLORS[index]}-scale-2`),
       borderColor: getCSSVariable(`--display-${DATASET_COLORS[index]}-scale-6`),
       borderWidth: 1,
@@ -225,7 +231,12 @@ function buildChartData(data:VelocityChartData|undefined):ChartData<'bar'> {
   };
 }
 
-function buildChartOptions(data:VelocityChartData|undefined, locale:string):ChartOptions<'bar'> {
+function buildChartOptions(
+  data:VelocityChartData|undefined,
+  locale:string,
+  onToggleDataset:(index:number) => void,
+  onToggleAverage:() => void,
+):ChartOptions<'bar'> {
   if (data === undefined) {
     return {};
   }
@@ -273,12 +284,19 @@ function buildChartOptions(data:VelocityChartData|undefined, locale:string):Char
       'primer-colors': { enabled: false },
       legend: {
         position: 'bottom',
-        onClick(event, item, legend) {
+        // A click on the legend the drawing carries is the same act as a press on the button beside it,
+        // so it takes the same path: the dataset clicked is reported to the component holding which
+        // datasets are drawn, and the average line -- a plugin's fact rather than a dataset's -- to the
+        // component that mirrors it. Nothing is flipped here either way, because chart.js's own toggle
+        // would be a second owner of a fact the buttons already report.
+        onClick(_event, item) {
           if (item.datasetIndex === undefined) {
-            toggleAverageLine(legend.chart);
-          } else {
-            Chart.defaults.plugins.legend.onClick.call(this, event, item, legend);
+            onToggleAverage();
+
+            return;
           }
+
+          onToggleDataset(item.datasetIndex);
         },
         labels: {
           usePointStyle: true,
@@ -315,12 +333,28 @@ function buildChartOptions(data:VelocityChartData|undefined, locale:string):Char
  *
  * The drawing is never the only reading: the canvas is named by the summary and described by a
  * table of the same values, both of which carry the payload's own words rather than a translation
- * of this component's, and both of which are hidden from sight.
+ * of this component's, and both of which are hidden from sight. The legend the drawing offers is
+ * pictures too, so the same series are on offer as controls beside it.
  */
 export function VelocityChart({ chartData }:VelocityChartProps) {
   const { locale } = useI18n();
   const idsRef = useRef<ChartIds|undefined>(undefined);
   const loggedReason = useRef<string|undefined>(undefined);
+
+  // The datasets a reader has switched off, by the place the payload gives them: this chart's
+  // datasets are the payload's own, so a place among them is the only identity a control has.
+  const [hiddenDatasets, setHiddenDatasets] = useState<ReadonlySet<number>>(() => new Set());
+
+  // Whether the average line is drawn. The plugin keeps that fact on the chart instance, which no
+  // render reads; this is the same fact held where the control standing beside the drawing can
+  // report it, and it is taken back from the drawing whenever the control changes it.
+  const [averageShown, setAverageShown] = useState(true);
+
+  // The handle the keys and the average line's control reach the drawing through. The instance is
+  // `react-chartjs-2`'s -- it creates it and releases it with the canvas -- and this holds it only
+  // for as long as it is there.
+  const chartRef = useRef<Chart<'bar'>|null>(null);
+  const keyboard = useChartTooltipKeyboard(chartRef);
 
   // Settled once rather than per render: an id that moved would leave the canvas pointing at
   // nothing.
@@ -329,8 +363,45 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
   const { summaryId, tableId } = idsRef.current;
   const parsed = useMemo(() => parseChartData(chartData), [chartData]);
   const ready = parsed.state === 'ready' ? parsed.data : undefined;
-  const barChartData = useMemo(() => buildChartData(ready), [ready]);
-  const barChartOptions = useMemo(() => buildChartOptions(ready, locale), [ready, locale]);
+  const barChartData = useMemo(() => buildChartData(ready, hiddenDatasets), [ready, hiddenDatasets]);
+
+  // A new set for every press, so that the datasets are rebuilt for it: a set changed in place
+  // would leave the drawing as it was.
+  const toggleDataset = useCallback((index:number) => {
+    setHiddenDatasets((hidden) => {
+      const next = new Set(hidden);
+
+      if (next.has(index)) {
+        next.delete(index);
+      } else {
+        next.add(index);
+      }
+
+      return next;
+    });
+  }, []);
+
+  // The average line is the plugin's rather than a dataset, so it is switched off on the instance
+  // itself. Nothing is drawn before the instance exists, so a press then has no line to switch; once
+  // it does, the state is read back off the drawing rather than assumed.
+  const toggleAverage = useCallback(() => {
+    const chart = chartRef.current;
+
+    if (chart === null) {
+      return;
+    }
+
+    toggleAverageLine(chart);
+    setAverageShown(isAverageLineVisible(chart));
+  }, []);
+
+  // The options are built once the two handlers exist, so that a click on the legend the drawing carries
+  // reaches the very same handlers the controls beside it call: one path for the drawn entry and one for
+  // its button, and one owner of what each reports.
+  const barChartOptions = useMemo(
+    () => buildChartOptions(ready, locale, toggleDataset, toggleAverage),
+    [ready, locale, toggleDataset, toggleAverage],
+  );
 
   // Reported after the render commits rather than in the render body: a render React discards under
   // concurrent rendering would otherwise log for a payload the reader never saw, and the guard
@@ -349,21 +420,42 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
   }
 
   const {
-    labels, datasets, summary, sprintColumnTitle,
+    labels, datasets, summary, sprintColumnTitle, average, averageLabel,
   } = parsed.data;
+
+  // One control per entry the legend draws, in the order it draws them: the payload's datasets as it
+  // lists them, then the average line where the payload carries one. The average line is not a
+  // series of the payload's, so its label is the payload's own word for it rather than a dataset's.
+  const toggles = [
+    ...datasets.map((dataset, index) => ({
+      label: dataset.label,
+      shown: !hiddenDatasets.has(index),
+      toggle: () => {
+        toggleDataset(index);
+      },
+    })),
+    ...(average === null ? [] : [{
+      label: averageLabel,
+      shown: averageShown,
+      toggle: toggleAverage,
+    }]),
+  ];
 
   return (
     <>
       <div className="position-relative" style={{ height: '320px' }}>
         <Bar
+          ref={chartRef}
           data={barChartData}
           options={barChartOptions}
           plugins={CHART_PLUGINS}
           role="img"
           aria-labelledby={summaryId}
           aria-describedby={tableId}
+          {...keyboard}
         />
       </div>
+      <ChartControls label={summary} toggles={toggles} />
       <p id={summaryId} className="sr-only">{summary}</p>
       <table id={tableId} className="sr-only">
         <thead>

@@ -57,7 +57,8 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import {
-  capabilitiesPath, encodeFilters, nonWorkingDaysPath, weekDaysPath, workPackageFormPath, workPackagePath, workPackagesPath,
+  capabilitiesPath, encodeFilters, nonWorkingDaysPath, statusesPath, weekDaysPath, workPackageFormPath,
+  workPackagePath, workPackagesPath,
 } from '../api/endpoints';
 import { ToastProvider } from '../components/Toast';
 import { PageContextProvider } from '../context/pageContext';
@@ -77,9 +78,10 @@ import {
   OPEN_DETAILS_KEY,
 } from './WorkPackageContextMenu';
 import type { PlannerWorkPackage } from './AddExistingPane';
-import { Planner, WORK_PACKAGES_SOURCE_ID, buildDateChangeValues, mapWorkPackageToEvent } from './Planner';
+import {
+  Planner, WORK_PACKAGES_SOURCE_ID, buildDateChangeValues, createSkeletonEventNodes, mapWorkPackageToEvent,
+} from './Planner';
 import type { PlannerCalendarWorkPackage, PlannerProps } from './Planner';
-import { toFullCalendarHiddenDays } from './plannerOptions';
 
 // The page the view is rendered on, and the token the write path signs its requests with. Both are
 // plain test literals: no fixture in this file carries a real credential.
@@ -103,6 +105,18 @@ const WORK_PACKAGE_SUBJECT = 'Fix the login flow';
 const READ_ONLY_SUBJECT = 'Closed design review';
 const DROPPED_SUBJECT = 'Dropped from the pane';
 
+// The type the fixture work packages are of. The card paints its colour from the relation's id.
+const DEFAULT_TYPE_HREF = '/api/v3/types/7';
+const TYPE_ID = '7';
+
+// The statuses the fixture work packages are in: one that closes a work package and one that does not.
+const OPEN_STATUS_HREF = '/api/v3/statuses/1';
+const CLOSED_STATUS_HREF = '/api/v3/statuses/5';
+
+// The statuses the two classes the cards carry are spelled with.
+const CARD_CLOSED_CLASS = 'op-wp-single-card_closed';
+const CARD_GHOSTED_CLASS = 'op-wp-single-card_ghosted';
+
 // The two lanes. A principal's own address is what a lane, an event and the filter all identify it by.
 const ADA = '/api/v3/users/7';
 const GRACE = '/api/v3/users/8';
@@ -116,6 +130,8 @@ const NO_DATA_KEY = 'js.team_planner.no_data';
 const SUCCESS_KEY = 'js.notice_successful_update';
 const NON_WORKING_DAY_KEY = 'js.team_planner.cannot_drag_to_non_working_day';
 const INTERNAL_ERROR_KEY = 'js.error.internal';
+// What a status list that could not be read reports when the failure carries no message of its own.
+const STATUSES_FAILURE_KEY = 'js.hal.error.general';
 
 // The messages the stubbed API answers with. They are fixtures, not translations.
 const API_ERROR_MESSAGE = 'The work packages could not be loaded.';
@@ -266,6 +282,7 @@ const WEEK_DAYS_PATH = pathnameOf(weekDaysPath());
 const NON_WORKING_DAYS_PATH = pathnameOf(nonWorkingDaysPath({ from: '2000-01-01', to: '2000-12-31' }));
 const WORK_PACKAGES_PATH = pathnameOf(workPackagesPath(undefined, PROJECT_ID));
 const CAPABILITIES_PATH = pathnameOf(capabilitiesPath());
+const STATUSES_PATH = pathnameOf(statusesPath());
 const FORM_PATH = pathnameOf(workPackageFormPath(WORK_PACKAGE_ID));
 const PATCH_PATH = pathnameOf(workPackagePath(WORK_PACKAGE_ID));
 const DROPPED_FORM_PATH = pathnameOf(workPackageFormPath(DROPPED_WORK_PACKAGE_ID));
@@ -294,12 +311,20 @@ function workPackageDocument(options:{
   subject?:string;
   assignee?:string;
   update?:boolean;
+  /** The type the document names. `null` leaves the relation out, as a document without one has it. */
+  typeHref?:string|null;
+  /** The status the document is in. */
+  statusHref?:string;
 } = {}):Record<string, unknown> {
   const links:Record<string, unknown> = {
     self: { href: `/api/v3/work_packages/${options.id ?? WORK_PACKAGE_ID}` },
     project: { href: `/api/v3/projects/${PROJECT_ID}`, title: PROJECT_NAME },
-    status: { href: '/api/v3/statuses/1', title: 'New' },
+    status: { href: options.statusHref ?? OPEN_STATUS_HREF, title: 'New' },
   };
+
+  if (options.typeHref !== null) {
+    links.type = { href: options.typeHref ?? DEFAULT_TYPE_HREF, title: 'Task' };
+  }
 
   if (options.assignee !== undefined) {
     links.assignee = { href: options.assignee, title: 'Assignee' };
@@ -324,13 +349,31 @@ function workPackageDocument(options:{
 
 /**
  * The three work packages the query answers with: one changeable, one the API publishes no update
- * link for, and one nobody is assigned to — which has no lane and therefore no event.
+ * link for — in a status that closes it — and one nobody is assigned to, which has no lane and
+ * therefore no event.
  */
 function workPackagesFixture():unknown[] {
   return [
     workPackageDocument({ id: WORK_PACKAGE_ID, subject: WORK_PACKAGE_SUBJECT, assignee: ADA }),
-    workPackageDocument({ id: READ_ONLY_WORK_PACKAGE_ID, subject: READ_ONLY_SUBJECT, assignee: GRACE, update: false }),
+    workPackageDocument({
+      id: READ_ONLY_WORK_PACKAGE_ID,
+      subject: READ_ONLY_SUBJECT,
+      assignee: GRACE,
+      update: false,
+      statusHref: CLOSED_STATUS_HREF,
+    }),
     workPackageDocument({ id: UNASSIGNED_WORK_PACKAGE_ID, subject: 'Nobody owns me' }),
+  ];
+}
+
+/**
+ * The status list the planner reads: the status the changeable fixture work package is in, which is
+ * open, and the one that closes the read-only work package.
+ */
+function statusesFixture():unknown[] {
+  return [
+    { _type: 'Status', id: '1', name: 'New', isClosed: false, _links: { self: { href: OPEN_STATUS_HREF } } },
+    { _type: 'Status', id: '5', name: 'Closed', isClosed: true, _links: { self: { href: CLOSED_STATUS_HREF } } },
   ];
 }
 
@@ -339,12 +382,16 @@ function workPackagesFixture():unknown[] {
  * API will not accept, the field messages it reported.
  *
  * The projection names the `assignee` relation, which is what keeps a dropped assignee a link rather
- * than an attribute in the patch that follows.
+ * than an attribute in the patch that follows. A case that expects the change to be patched answers
+ * with the projection the request asked for, through {@link appliedWorkPackage}.
  */
-function formAnswer(options:{ validationErrors?:Record<string, unknown> } = {}):Record<string, unknown> {
+function formAnswer(options:{
+  validationErrors?:Record<string, unknown>;
+  payload?:Record<string, unknown>;
+} = {}):Record<string, unknown> {
   const embedded:Record<string, unknown> = {
     schema: { _type: 'Schema', startDate: { writable: true } },
-    payload: { ...workPackageDocument({ assignee: ADA }), _links: { assignee: { href: null } } },
+    payload: options.payload ?? { ...workPackageDocument({ assignee: ADA }), _links: { assignee: { href: null } } },
   };
 
   if (options.validationErrors !== undefined) {
@@ -352,6 +399,39 @@ function formAnswer(options:{ validationErrors?:Record<string, unknown> } = {}):
   }
 
   return { _type: 'Form', _embedded: embedded };
+}
+
+/** The id a work package address names, so an answer describes the record the request is about. */
+function workPackageIdOf(url:string):number {
+  const match = /\/work_packages\/(\d+)/.exec(pathnameOf(url));
+
+  return match === null ? WORK_PACKAGE_ID : Number(match[1]);
+}
+
+/**
+ * The work package a write answers with: the fixture document carrying the change the request asked
+ * for.
+ *
+ * A server that applied a write reports the values it now holds, so the stub folds the request's body
+ * onto the fixture document — its attributes at the top level and its relations into `_links` — rather
+ * than answering the dates the work package had before the gesture. An assignee the request sent as a
+ * top-level attribute, which is what a write about a document the view held none of looks like, comes
+ * back as the relation the API publishes.
+ */
+function appliedWorkPackage(request:RecordedRequest):Record<string, unknown> {
+  const body = (request.body ?? {}) as Record<string, unknown>;
+  const { _links:bodyLinks, assignee, ...attributes } = body;
+  const document = workPackageDocument({ id:workPackageIdOf(request.url), assignee:ADA });
+  const relations = {
+    ...document._links as Record<string, unknown>,
+    ...bodyLinks as Record<string, unknown>|undefined,
+  };
+
+  if (assignee !== undefined) {
+    relations.assignee = assignee;
+  }
+
+  return { ...document, ...attributes, _links: relations };
 }
 
 /**
@@ -456,9 +536,12 @@ interface StubOptions {
   formRoute?:Route;
   patchRoute?:Route;
   weekDays?:unknown;
+  weekDaysRoute?:Route;
   nonWorkingDays?:unknown;
   capabilities?:unknown;
   capabilitiesRoute?:Route;
+  statuses?:unknown;
+  statusesRoute?:Route;
 }
 
 /** How many requests the stub has not answered yet. */
@@ -475,6 +558,7 @@ function stubApi(options:StubOptions = {}):void {
   const nonWorkingDaysBody = options.nonWorkingDays ?? [];
   const workPackagesBody = options.workPackages ?? collection(workPackagesFixture());
   const capabilitiesBody = options.capabilities ?? collection([]);
+  const statusesBody = options.statuses ?? collection(statusesFixture());
 
   /**
    * Counts one request as outstanding until its answer has arrived.
@@ -498,7 +582,9 @@ function stubApi(options:StubOptions = {}):void {
     requests.push(request);
 
     if (path === WEEK_DAYS_PATH) {
-      return tracked(Promise.resolve(jsonResponse(200, collection(weekDaysBody as unknown[]))));
+      return tracked(Promise.resolve(options.weekDaysRoute !== undefined
+        ? options.weekDaysRoute(request)
+        : jsonResponse(200, collection(weekDaysBody as unknown[]))));
     }
 
     if (path === NON_WORKING_DAYS_PATH) {
@@ -509,6 +595,12 @@ function stubApi(options:StubOptions = {}):void {
       return tracked(Promise.resolve(options.workPackagesRoute !== undefined
         ? options.workPackagesRoute(request)
         : jsonResponse(options.workPackagesStatus ?? 200, workPackagesBody)));
+    }
+
+    if (path === STATUSES_PATH) {
+      return tracked(Promise.resolve(options.statusesRoute !== undefined
+        ? options.statusesRoute(request)
+        : jsonResponse(200, statusesBody)));
     }
 
     if (path === CAPABILITIES_PATH) {
@@ -522,13 +614,13 @@ function stubApi(options:StubOptions = {}):void {
     if (writeKind === 'form') {
       return tracked(Promise.resolve(options.formRoute !== undefined
         ? options.formRoute(request)
-        : jsonResponse(200, formAnswer())));
+        : jsonResponse(200, formAnswer({ payload: appliedWorkPackage(request) }))));
     }
 
     if (writeKind === 'patch') {
       return tracked(Promise.resolve(options.patchRoute !== undefined
         ? options.patchRoute(request)
-        : jsonResponse(200, workPackageDocument({ assignee: ADA }))));
+        : jsonResponse(200, appliedWorkPackage(request))));
     }
 
     unexpectedRequests.push(request.url);
@@ -593,9 +685,9 @@ let queryClient:QueryClient;
 /**
  * Every calendar the library built, in the order it was built.
  *
- * The planner rebuilds its instance once when the configured working week arrives, because the
- * `hiddenDays` of the work-week view are part of the option set it is constructed with. The last
- * entry is therefore the instance the view is showing.
+ * The planner builds its instance once per mount and applies what arrives later to it, so a case that
+ * finds more than one entry has found a rebuild — which takes every lane header's React root, every
+ * card and the scroll position down with it. The last entry is the instance the view is showing.
  */
 const instances:Calendar[] = [];
 
@@ -610,6 +702,12 @@ const instances:Calendar[] = [];
 // `this` the rule warns about is exactly what is preserved here.
 // eslint-disable-next-line @typescript-eslint/unbound-method
 const fullCalendarRender = Calendar.prototype.render;
+
+/** The hidden days the work-week view of one instance is built with. */
+/** How many days the view the calendar is showing covers. */
+function visibleDayCount(calendar:Calendar):number {
+  return Math.round((calendar.view.activeEnd.getTime() - calendar.view.activeStart.getTime()) / 86400000);
+}
 
 /** The live calendar, or a failure naming that nothing was built. */
 function currentCalendar():Calendar {
@@ -664,10 +762,10 @@ function mountView(options:MountOptions = {}):ReturnType<typeof render> {
 /**
  * Waits until the view has stopped asking for anything.
  *
- * The planner rebuilds its calendar once, when the configured working week answers, and that rebuild
- * reports a new window and re-asks the query. A state read before the rebuild has settled is the state
- * of the window the next render replaces, so every case reads the DOM after this point rather than
- * during it.
+ * The answers arrive one after another and each can re-ask the query — the working week arrives after
+ * the first window and the hidden days it brings change that window. A state read before the last
+ * answer has settled is the state of the window the next render replaces, so every case reads the DOM
+ * after this point rather than during it.
  */
 async function waitForIdle():Promise<void> {
   let seen = -1;
@@ -706,6 +804,24 @@ async function waitForEvent(container:HTMLElement, subject:string):Promise<HTMLE
   }, `the event for "${subject}"`);
 
   return requireElement<HTMLElement>(found, `event for "${subject}"`);
+}
+
+/** The principal one lane header was handed, read back from the serialised input it parses. */
+function laneHeaderPrincipal(element:Element):Record<string, unknown> {
+  return JSON.parse(element.getAttribute('data-principal') ?? '{}') as Record<string, unknown>;
+}
+
+/** Every principal the lane headers were handed, in the order the lanes are drawn. */
+function laneHeaderPrincipals(root:ParentNode):Record<string, unknown>[] {
+  return [...root.querySelectorAll('[data-principal]')].map((element) => laneHeaderPrincipal(element));
+}
+
+/** The card of one fixture work package, once the timeline has drawn its event. */
+async function cardOf(container:HTMLElement, subject:string = WORK_PACKAGE_SUBJECT):Promise<HTMLElement> {
+  return requireElement(
+    (await waitForEvent(container, subject)).querySelector<HTMLElement>('.op-wp-single-card'),
+    "the event's card",
+  );
 }
 
 /** A gesture as the calendar's callbacks receive one: the event, and what to undo it with. */
@@ -922,13 +1038,17 @@ describe('Planner', () => {
 
       // `Pages::TeamPlanner#wait_for_loaded` waits for exactly these two: the pane, and a literal
       // `full-calendar` node inside it.
-      expect(pane.querySelector('full-calendar')).not.toBeNull();
+      const host = requireElement(pane.querySelector('full-calendar'), 'the full-calendar host');
+
       expect(pane.querySelector('.fc')).not.toBeNull();
+      // The host's own classes are the replaced template's, and a planner drawing lanes carries no
+      // empty modifier.
+      expect(host.className).toBe('op-team-planner--calendar fc-scroller');
       expect(container.querySelector('[data-test-selector="op-team-planner-footer"]')).not.toBeNull();
       expect(currentCalendar().view.type).toBe('resourceTimelineWorkWeek');
     });
 
-    it('reaches only the four collection addresses the builders produce, for the window it draws', async () => {
+    it('reaches exactly the five addresses the endpoint builders produce, for the window it draws', async () => {
       stubApi();
       const { container } = mountView();
 
@@ -958,9 +1078,16 @@ describe('Planner', () => {
         pageSize: -1,
       }));
 
-      // Reach is closed: the four addresses above, and nothing else (AAP 0.10.2).
+      // The inventory of the addresses this tree's endpoint builders produce: one builder per address,
+      // and nothing reached that no builder produces (AAP 0.10.2). A builder-level closed set, not a
+      // restatement of AAP 0.14.2's endpoint table — the capabilities address is the one member that
+      // table has no row for, named here so the two inventories are reconciled where the plan settles
+      // them rather than silently diverging, and the status list is a member because the cards read
+      // their closed treatment from it.
       expect(new Set(requests.map((request) => pathnameOf(request.url))))
-        .toEqual(new Set([WEEK_DAYS_PATH, NON_WORKING_DAYS_PATH, WORK_PACKAGES_PATH, CAPABILITIES_PATH]));
+        .toEqual(new Set([
+          WEEK_DAYS_PATH, NON_WORKING_DAYS_PATH, WORK_PACKAGES_PATH, CAPABILITIES_PATH, STATUSES_PATH,
+        ]));
     });
   });
 
@@ -987,8 +1114,65 @@ describe('Planner', () => {
     });
   });
 
+  describe('the instance', () => {
+    it('builds one calendar per mount, even though the working week answers after the first paint', async () => {
+      const answer = deferred<Response>();
+
+      stubApi({ weekDaysRoute: () => answer.promise });
+
+      const { container } = mountView();
+
+      await waitUntil(() => container.querySelector('.fc') !== null, 'the first render of the timeline');
+
+      // The grid it drew while the working week was still unknown is the one it keeps: a second instance
+      // would take the lane headers, the cards and the scroll position down with it.
+      expect(instances).toHaveLength(1);
+
+      // The week is not known yet, so the work week draws every day of it.
+      expect(visibleDayCount(currentCalendar())).toBe(7);
+
+      answer.resolve(jsonResponse(200, collection(WEEKDAYS)));
+
+      // The working week hides the weekend on the instance that was already there, which is what the
+      // view the page object counts its columns off shows: five days, not seven.
+      await waitUntil(
+        () => visibleDayCount(currentCalendar()) === 5,
+        'the working week to reach the instance',
+      );
+
+      expect(instances).toHaveLength(1);
+      expect(currentCalendar()).toBe(instances[0]);
+    });
+  });
+
+  describe('the loading placeholder', () => {
+    it('draws the content-loader frame the skeleton payload shapes, with the bars the replaced view drew', () => {
+      const [placeholder] = createSkeletonEventNodes('0 0 1200 80') as HTMLElement[];
+
+      // The classes the stylesheet sizes and the replaced component's own box, in that order.
+      expect(placeholder.className).toBe('op-team-planner--wp-loading-skeleton');
+
+      const frame = requireElement(
+        placeholder.querySelector<SVGSVGElement>('.op-wp-loading-skeleton svg'),
+        "the placeholder's frame",
+      );
+
+      // Shaped by the `viewBox` the skeleton payload carries rather than by a fixed height, and stretched
+      // with the event it stands in for.
+      expect(frame.getAttribute('viewBox')).toBe('0 0 1200 80');
+      expect(frame.getAttribute('preserveAspectRatio')).toBe('none');
+      expect(frame.getAttribute('aria-hidden')).toBe('true');
+
+      const bars = [...frame.querySelectorAll('rect')];
+
+      expect(bars.map((bar) => [bar.getAttribute('x'), bar.getAttribute('y'), bar.getAttribute('width'), bar.getAttribute('height')]))
+        .toEqual([['0', '0', '20%', '35%'], ['0', '40%', '100%', '35%']]);
+      expect(bars.map((bar) => bar.getAttribute('rx'))).toEqual(['3', '3']);
+    });
+  });
+
   describe('the lanes', () => {
-    it('draws one lane per assignee, named as text, with the control that removes it', async () => {
+    it('draws one lane per assignee, hosting the principal element, with the control that removes it', async () => {
       stubApi();
       const { container } = mountView();
 
@@ -1009,15 +1193,31 @@ describe('Planner', () => {
       expect(grace.querySelectorAll('.fc-event')).toHaveLength(1);
 
       // `#expect_assignee` reads the name off a `.fc-resource`, which is where a lane header's React
-      // tree is mounted; the header is a `.tp-assignee` naming the principal as text.
+      // tree is mounted. The header hosts the registered principal element, which is what draws the
+      // avatar and the name in the page; what this tree hands it is asserted here, because the element
+      // is not upgraded in this runner.
       await waitUntil(
         () => PRINCIPALS.every((principal) => (
-          Array.from(container.querySelectorAll<HTMLElement>('.fc-resource'))
-            .some((header) => (header.textContent ?? '').includes(principal.name))
+          laneHeaderPrincipals(container).some((handed) => handed.name === principal.name)
         )),
         'a lane header naming each assignee',
       );
-      expect(container.querySelector<HTMLElement>('.tp-assignee')?.textContent).toContain('Ada');
+
+      // The header sits in the resource area rather than in the lane row, so it is found by the principal
+      // it was handed rather than by a cell class this file does not own.
+      const adaHeader = requireElement(
+        [...container.querySelectorAll<HTMLElement>('.fc-resource .tp-assignee opce-principal')]
+          .find((header) => laneHeaderPrincipal(header).name === 'Ada') ?? null,
+        "Ada's lane header",
+      );
+
+      // The classes the replaced template put on the element itself, and the inputs it read from the
+      // dataset: the principal, and the name left in because the screen is wide.
+      expect(adaHeader.className).toBe('tp-assignee--principal op-principal_wrapped');
+      expect(laneHeaderPrincipal(adaHeader)).toEqual({
+        id: '7', name: 'Ada', href: ADA, type: 'User',
+      });
+      expect(adaHeader.getAttribute('data-hide-name')).toBe('false');
 
       await waitUntil(
         () => container.querySelectorAll('[data-qa-remove-assignee]').length === PRINCIPALS.length,
@@ -1030,6 +1230,34 @@ describe('Planner', () => {
       ));
 
       expect(handlers.onRemoveAssignee).toHaveBeenCalledWith(ADA);
+    });
+
+    it('leaves the principal name out of the lane header on a narrow screen, and names a group as one', async () => {
+      stubApi();
+      const narrow = mountView({ props: { isMobile: true } });
+
+      await waitForLoaded(narrow.container);
+      await waitUntil(() => narrow.container.querySelector('opce-principal') !== null, 'a lane header');
+
+      // The resource column is 60px wide on a narrow screen, which fits the avatar and not the name; the
+      // replaced template bound `hideName` to the same flag.
+      narrow.container.querySelectorAll('opce-principal').forEach((header) => {
+        expect(header.getAttribute('data-hide-name')).toBe('true');
+      });
+
+      narrow.unmount();
+
+      const group = mountView({
+        props: { principals: [{ id: '3', name: 'Design', href: '/api/v3/groups/3' }] },
+      });
+
+      await waitForLoaded(group.container);
+      await waitUntil(() => group.container.querySelector('opce-principal') !== null, "the group's lane header");
+
+      // The principal's type follows the collection its address names, which is how the element reads it.
+      expect(laneHeaderPrincipal(
+        requireElement(group.container.querySelector('opce-principal'), "the group's lane header"),
+      )).toEqual({ id: '3', name: 'Design', href: '/api/v3/groups/3', type: 'Group' });
     });
 
     it('re-measures the timeline when a lane cannot show the cards it holds', async () => {
@@ -1121,6 +1349,18 @@ describe('Planner', () => {
       container.querySelector('.fc-timeline-lane')!.dispatchEvent(onGrid);
       expect(onGrid.defaultPrevented).toBe(false);
 
+      // The id anchor is a link, and the replaced card deliberately kept the browser's own menu on
+      // hrefs: nothing is taken from the node the browser would offer it for.
+      const onLink = new MouseEvent('contextmenu', {
+        bubbles: true, cancelable: true, clientX: 10, clientY: 20,
+      });
+
+      requireElement(card.querySelector<HTMLAnchorElement>('.__ui-state-link'), "the card's id link")
+        .dispatchEvent(onLink);
+
+      expect(onLink.defaultPrevented).toBe(false);
+      expect(container.querySelector('[role="menu"]')).toBeNull();
+
       const onCard = new MouseEvent('contextmenu', {
         bubbles: true, cancelable: true, clientX: 120, clientY: 240,
       });
@@ -1167,6 +1407,11 @@ describe('Planner', () => {
       expect(emptyState.textContent).toContain(NO_DATA_KEY);
       expect(container.querySelector('.op-team-planner--wp-loading-skeleton')).toBeNull();
 
+      // The modifier the replaced template bound to the host, which is what hides the empty scrollgrid
+      // body behind the blankslate; the base classes stay, `fc-scroller` included.
+      expect(requireElement(container.querySelector('full-calendar'), 'the full-calendar host').className)
+        .toBe('op-team-planner--calendar fc-scroller op-team-planner--calendar_empty');
+
       fireEvent.click(requireElement(
         container.querySelector<HTMLElement>('[data-test-selector="op-team-planner--empty-state-button"]'),
         'the empty state button',
@@ -1176,10 +1421,261 @@ describe('Planner', () => {
     });
   });
 
+  describe('the card', () => {
+    it('paints the type-colour band of a card, and leaves the band of an untyped one unpainted', async () => {
+      stubApi({
+        workPackages: collection([
+          workPackageDocument({ id: WORK_PACKAGE_ID, subject: WORK_PACKAGE_SUBJECT, assignee: ADA }),
+          workPackageDocument({
+            id: READ_ONLY_WORK_PACKAGE_ID, subject: READ_ONLY_SUBJECT, assignee: GRACE, update: false, typeHref: null,
+          }),
+        ]),
+      });
+      const { container } = mountView();
+
+      const typed = requireElement(
+        (await waitForEvent(container, WORK_PACKAGE_SUBJECT)).querySelector<HTMLElement>('.op-wp-single-card'),
+        "the typed work package's card",
+      );
+      const band = requireElement(typed.firstElementChild as HTMLElement|null, "the card's highlight band");
+
+      // The pair `Highlighting.backgroundClass('type', id)` produced, on the card's first child where
+      // the replaced card kept it; the stylesheets turn it into the type colour.
+      expect(band.className).toBe(`op-wp-single-card--highlighting __hl_background __hl_type_${TYPE_ID}`);
+
+      const untyped = requireElement(
+        (await waitForEvent(container, READ_ONLY_SUBJECT)).querySelector<HTMLElement>('.op-wp-single-card'),
+        "the untyped work package's card",
+      );
+
+      // A document that names no type still draws the band; it is simply not painted.
+      expect(untyped.firstElementChild?.className).toBe('op-wp-single-card--highlighting');
+    });
+
+    it('marks the card of a work package a closed status closes, and leaves an open one alone', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const closed = await cardOf(container, READ_ONLY_SUBJECT);
+      const open = await cardOf(container, WORK_PACKAGE_SUBJECT);
+
+      await waitUntil(
+        () => closed.classList.contains(CARD_CLOSED_CLASS),
+        'the closed treatment of the work package in a closed status',
+      );
+
+      // The status list decides it, not the card's own document: the replaced card read `isClosed` off
+      // the same collection.
+      expect(open.classList.contains(CARD_CLOSED_CLASS)).toBe(false);
+    });
+
+    it('marks the cards already drawn when the status list answers after them', async () => {
+      const answer = deferred<Response>();
+
+      stubApi({ statusesRoute: () => answer.promise });
+
+      const { container } = mountView();
+
+      // The cards are read off the DOM rather than through the loading state, which waits for every
+      // request to answer — and this one deliberately has not.
+      await cardOf(container, READ_ONLY_SUBJECT);
+
+      // The two requests are independent: the cards are on screen while the list is still on its way.
+      expect(container.querySelectorAll(`.${CARD_CLOSED_CLASS}`)).toHaveLength(0);
+
+      answer.resolve(jsonResponse(200, collection(statusesFixture())));
+
+      // Read off the card the timeline is drawing now: a window that changes redraws the events, so the
+      // node read before the answer is not necessarily the one carrying the class afterwards.
+      await waitUntil(
+        () => (container.querySelector(`.${CARD_CLOSED_CLASS}`)?.textContent ?? '').includes(READ_ONLY_SUBJECT),
+        'the closed treatment to arrive',
+      );
+    });
+
+    it('reports a status list it could not read, and leaves every card un-closed', async () => {
+      stubApi({ statusesRoute: () => Promise.reject(new Error('the statuses are unavailable')) });
+
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+      await waitUntil(() => toastText(container, 'error') !== '', 'the failure toast');
+
+      // A read that failed reports itself and costs the timeline nothing: the grid, the lanes and the
+      // cards are still there, simply without the closed treatment.
+      expect(toastText(container, 'error')).toContain(STATUSES_FAILURE_KEY);
+      expect(container.querySelector('full-calendar .fc')).not.toBeNull();
+      expect(container.querySelectorAll(`.${CARD_CLOSED_CLASS}`)).toHaveLength(0);
+    });
+
+    it('ghosts every card a drag is not moving, and clears them when the gesture ends', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+      const dragged = await cardOf(container, WORK_PACKAGE_SUBJECT);
+      const other = await cardOf(container, READ_ONLY_SUBJECT);
+
+      await runGesture(calendar, 'eventDragStart', dragStartGesture(workPackageOf(calendar)));
+
+      expect(dragged.classList.contains(CARD_GHOSTED_CLASS)).toBe(false);
+      expect(other.classList.contains(CARD_GHOSTED_CLASS)).toBe(true);
+
+      await runGesture(calendar, 'eventDragStop', dragStartGesture(workPackageOf(calendar)));
+
+      expect(container.querySelectorAll(`.${CARD_GHOSTED_CLASS}`)).toHaveLength(0);
+    });
+  });
+
+  describe('the click on a card', () => {
+    it('opens nothing while no split view is open, which is the rule the replaced planner followed', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const card = await cardOf(container);
+
+      fireEvent.click(requireElement(
+        card.querySelector<HTMLElement>('[data-test-selector="op-wp-single-card--content-subject"]'),
+        "the card's subject",
+      ));
+
+      // Without a split view the card is a list entry the info button opens, not a link away from the
+      // planner; the baseline split-view spec asserts exactly that.
+      expect(handlers.onOpenWorkPackage).not.toHaveBeenCalled();
+    });
+
+    it('opens the work package from its details control, which is what a frame visit follows', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const card = await cardOf(container);
+
+      fireEvent.click(requireElement(
+        card.querySelector<HTMLElement>('[data-test-selector="op-wp-single-card--details-button"]'),
+        "the card's details control",
+      ));
+
+      // The page turns this into the Turbo frame visit of `details/<id>`; the card asks for the same
+      // split view the drop, the select-create and the info button ask for (AAP 0.13 B8).
+      expect(handlers.onOpenWorkPackage).toHaveBeenCalledWith(String(WORK_PACKAGE_ID), 'split');
+    });
+
+    it('follows a click on the card into the split view that is already open', async () => {
+      window.history.replaceState({}, '', `${PLANNER_PATH}/details/${WORK_PACKAGE_ID}`);
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const card = await cardOf(container);
+
+      fireEvent.click(requireElement(
+        card.querySelector<HTMLElement>('[data-test-selector="op-wp-single-card--content-subject"]'),
+        "the card's subject",
+      ));
+
+      expect(handlers.onOpenWorkPackage).toHaveBeenCalledWith(String(WORK_PACKAGE_ID), 'split');
+    });
+
+    it('leaves a modified click to the browser, opening nothing of its own', async () => {
+      window.history.replaceState({}, '', `${PLANNER_PATH}/details/${WORK_PACKAGE_ID}`);
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const card = await cardOf(container);
+      const subject = requireElement(
+        card.querySelector<HTMLElement>('[data-test-selector="op-wp-single-card--content-subject"]'),
+        "the card's subject",
+      );
+
+      // A ctrl-, shift- or meta-click on the card's id link opens a new tab; the replaced planner
+      // returned early on every one of them, so the split view is not opened as well.
+      [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }].forEach((modifier) => {
+        fireEvent.click(subject, modifier);
+      });
+      fireEvent.click(subject, { button: 1 });
+
+      expect(handlers.onOpenWorkPackage).not.toHaveBeenCalled();
+
+      // The double click is refused the same way, which is the other entry point the replaced planner
+      // guarded.
+      fireEvent.doubleClick(card, { ctrlKey: true });
+
+      expect(handlers.onOpenWorkPackage).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the truncation notice', () => {
+    it('is there under the timeline with nothing in it while everything the query matched is drawn', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const notice = requireElement(
+        container.querySelector<HTMLElement>('.op-wp-calendar--notification'),
+        'the notification element',
+      );
+
+      // The replaced template rendered the element unconditionally; its text is empty unless the
+      // answer reported more results than were sent.
+      expect(notice.textContent).toBe('');
+    });
+
+    it('carries the truncation message when the answer reports more results than it sent', async () => {
+      stubApi({
+        workPackages: {
+          count: 2,
+          total: 600,
+          _embedded: { elements: workPackagesFixture() },
+        },
+      });
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      await waitUntil(
+        () => (container.querySelector('.op-wp-calendar--notification')?.textContent ?? '') !== '',
+        'the truncation message',
+      );
+
+      // The translator answers with the key it was asked for, so the key is what the notice carries;
+      // the count and the cap are the message's options, which the calendar's notice passes as well.
+      expect(container.querySelector('.op-wp-calendar--notification')?.textContent)
+        .toContain('js.calendar.too_many');
+    });
+  });
+
   describe('the mapping from a work package to an event', () => {
     it('skips a work package nobody is assigned to', () => {
       expect(mapWorkPackageToEvent(plannerWorkPackage({ assignee: null }))).toBeUndefined();
       expect(mapWorkPackageToEvent(plannerWorkPackage({ assignee: { href: '' } }))).toBeUndefined();
+    });
+
+    it('pins a work package whose dates may not change to the days it covers', () => {
+      // A parent derives its dates from its children: the replaced planner's `eventConstraints` fixed
+      // its start and end, so it could be handed to another assignee but not dragged in time.
+      const parent = plannerWorkPackage({ isLeaf: false, scheduleManually: false });
+
+      expect(parent.isLeaf).toBe(false);
+      expect(mapWorkPackageToEvent(parent)?.constraint).toEqual({ start: '2024-06-10', end: '2024-06-13' });
+
+      // A changeable work package carries no constraint, and neither does a milestone: its single date
+      // is both ends of an event the library would not let stretch anyway.
+      expect(mapWorkPackageToEvent(plannerWorkPackage())?.constraint).toBeUndefined();
+      expect(mapWorkPackageToEvent(plannerWorkPackage({
+        startDate: null, dueDate: null, date: '2024-06-10', isLeaf: false, scheduleManually: false,
+      }))?.constraint).toBeUndefined();
     });
 
     it('draws an assigned work package as an all-day event ending the day after its due date', () => {
@@ -1281,19 +1777,25 @@ describe('Planner', () => {
   });
 
   describe('the views', () => {
-    it('hides the configured non-working weekdays of the work-week view, and only of that view', async () => {
+    it('hides the configured non-working weekdays of the work-week view, and draws them in the longer ones', async () => {
       stubApi();
-      const { container } = mountView();
 
-      await waitForLoaded(container);
+      const workWeek = mountView();
 
-      const views = optionOf<Record<string, { hiddenDays?:number[] }>>(currentCalendar(), 'views') ?? {};
+      await waitForLoaded(workWeek.container);
 
-      // The answer `GET /api/v3/days/week` gave decides the columns, which is the promise of
-      // `hiddenDays`: the four longer views keep every day of the week.
-      expect(views.resourceTimelineWorkWeek.hiddenDays).toEqual(toFullCalendarHiddenDays([6, 7]));
-      expect(views.resourceTimelineWeek.hiddenDays).toBeUndefined();
-      expect(views.resourceTimelineTwoWeeks.hiddenDays).toBeUndefined();
+      // The answer `GET /api/v3/days/week` gave decides the columns: five days, the weekend hidden.
+      expect(visibleDayCount(currentCalendar())).toBe(5);
+
+      workWeek.unmount();
+      stubApi();
+
+      mountView({ props: { currentView: 'resourceTimelineWeek' } });
+
+      await waitForIdle();
+
+      // The four longer views keep every day of the week, and mark the days nobody works instead.
+      expect(visibleDayCount(currentCalendar())).toBe(7);
     });
   });
 

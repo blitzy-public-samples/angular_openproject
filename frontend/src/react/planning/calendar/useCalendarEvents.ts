@@ -368,12 +368,26 @@ export interface CalendarEventsOptions {
    * value to decide whether its title needs the project's name in front of it.
    */
   projectId?:number | string;
-  /** The props the view resolved from the URL. Absent when the URL carries none. */
+  /**
+   * The props the view resolved from its query. Absent while the page has none to hand over: a query that
+   * is still loading and one the API refused both leave the calendar without settings.
+   */
   queryProps?:QueryProps;
   /** The first day of FullCalendar's visible range. Nothing is fetched without it. */
   startDate?:Date;
   /** The day after the visible range's last day, as FullCalendar reports it. */
   endDate?:Date;
+  /**
+   * Whether the query the page shows could not be read.
+   *
+   * Neither collection is then requested and both sources are empty, so the calendar draws an empty frame.
+   * A window of its own built in the place of the settings the failed read never produced would draw work
+   * packages the query never selected, which is exactly the frame a query that could not be read must not
+   * show (AAP 0.12.1). The frame itself keeps its grid, its non-working-day shading and its navigation: only
+   * the two event sources go quiet. Defaults to `false`, and absent props are not this state: a page whose
+   * URL carries no settings keeps the default window below.
+   */
+  loadFailed?:boolean;
 }
 
 /** Everything the calendar needs to draw its events, its shading and its notices. */
@@ -416,7 +430,7 @@ export interface CalendarEventsResult {
  * both keeps them predictable.
  */
 export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsResult {
-  const { projectId, queryProps, startDate, endDate } = options;
+  const { projectId, queryProps, startDate, endDate, loadFailed = false } = options;
   const { t } = useI18n();
   const queryClient = useQueryClient();
 
@@ -431,7 +445,7 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
 
   const workPackagesQuery = useQuery({
     queryKey: workPackagesKey(projectKey, props),
-    enabled: props !== null,
+    enabled: !loadFailed && props !== null,
     queryFn: async ({ signal }):Promise<WorkPackageCollection> => {
       if (props === null) {
         return EMPTY_COLLECTION;
@@ -455,7 +469,7 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
    */
   const meetingsQuery = useQuery({
     queryKey: meetingsKey(meetingWindow),
-    enabled: meetingWindow !== null,
+    enabled: !loadFailed && meetingWindow !== null,
     queryFn: async ({ signal }):Promise<MeetingLike[]> => {
       if (meetingWindow === null) {
         return NO_MEETINGS;
@@ -476,8 +490,14 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
     },
   });
 
-  const workPackages = workPackagesQuery.data?.workPackages ?? NO_WORK_PACKAGES;
-  const meetings = meetingsQuery.data ?? NO_MEETINGS;
+  // A failed query load draws nothing: the two sources are reported empty rather than left to the
+  // documents a previous window may have left in the cache, and a truncation notice the request that
+  // was never made cannot have produced is withdrawn with them.
+  const workPackages = loadFailed
+    ? NO_WORK_PACKAGES
+    : workPackagesQuery.data?.workPackages ?? NO_WORK_PACKAGES;
+  const meetings = loadFailed ? NO_MEETINGS : meetingsQuery.data ?? NO_MEETINGS;
+
   const { weekdays } = weekdaysResult;
   const { nonWorkingDays } = nonWorkingDaysResult;
 
@@ -496,7 +516,7 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
     [weekdays, nonWorkingDays],
   );
 
-  const hiddenCount = tooManyResultsCount(workPackagesQuery.data);
+  const hiddenCount = tooManyResultsCount(loadFailed ? undefined : workPackagesQuery.data);
   const tooManyResultsText = hiddenCount === null
     ? undefined
     : t('js.calendar.too_many', { count: hiddenCount, max: MAX_DISPLAYED });
@@ -703,7 +723,10 @@ function calendarWindow(startDate?:Date, endDate?:Date):DateWindow | null {
  * pagination pinned to the first page of the largest collection the calendar draws.
  * When the URL carried no props at all, the default set is the one the Angular
  * service built for that same case rather than an empty one: a request without the
- * default status filter would list a different set of work packages.
+ * default status filter would list a different set of work packages. An ordinary
+ * saved calendar reaches this path, because the page has no settings of its own to
+ * hand over until a filter is edited; only a query the page could not read is
+ * emptied instead, by `loadFailed` above.
  */
 function calendarPropsFor(
   queryProps:QueryProps | undefined,

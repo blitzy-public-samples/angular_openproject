@@ -49,12 +49,13 @@ export interface ApiRequestOptions {
   method?:ApiMethod;
   body?:unknown;
   /**
-   * The caller's cancellation. The query layer must forward the signal TanStack
-   * Query hands its query or mutation function —
-   * `({ signal }) => apiGet(url, { signal })` — because that signal is what
-   * cancels the request when the view unmounts or the query is superseded. A
-   * request that arrives without one still cannot hang: the transport stops it
-   * at its own deadline.
+   * The caller's cancellation. A read forwards the signal TanStack Query v5 hands
+   * its query function — `({ signal }) => apiGet(url, { signal })` — because that
+   * signal is what cancels the request when the view unmounts or the query is
+   * superseded. A v5 mutation function is handed its variables and a context that
+   * carries no signal, so a write's caller owns the controller — one aborted when
+   * the component unmounts — and passes its signal in. A request that arrives
+   * without one still cannot hang: the transport stops it at its own deadline.
    */
   signal?:AbortSignal;
 }
@@ -145,9 +146,10 @@ export function apiGet<T>(url:string, options?:{ signal?:AbortSignal }):Promise<
  * the work package form endpoint's decision, taken before this is called, and
  * the client never re-validates or retries it.
  *
- * Forward the signal TanStack Query hands the mutation function
- * (`({ signal }) => apiPatch(url, body, { signal })`) so a cancelled mutation
- * stops the request; without it the transport's own deadline is what stops a
+ * A write passes a signal its own caller owns —
+ * `apiPatch(url, body, { signal })` — because TanStack Query v5 hands a mutation
+ * function its variables and no signal: the caller aborts that signal when the
+ * component unmounts. Without one the transport's own deadline is what stops a
  * stalled request.
  */
 export function apiPatch<T>(url:string, body:unknown, options?:{ signal?:AbortSignal }):Promise<T> {
@@ -157,13 +159,73 @@ export function apiPatch<T>(url:string, body:unknown, options?:{ signal?:AbortSi
 /**
  * Create a resource.
  *
- * Forward the signal TanStack Query hands the mutation function
- * (`({ signal }) => apiPost(url, body, { signal })`) so a cancelled mutation
- * stops the request; without it the transport's own deadline is what stops a
+ * A write passes a signal its own caller owns —
+ * `apiPost(url, body, { signal })` — because TanStack Query v5 hands a mutation
+ * function its variables and no signal: the caller aborts that signal when the
+ * component unmounts. Without one the transport's own deadline is what stops a
  * stalled request.
  */
 export function apiPost<T>(url:string, body:unknown, options?:{ signal?:AbortSignal }):Promise<T> {
   return apiFetch<T>(url, { method: 'POST', body, signal: options?.signal });
+}
+
+/**
+ * Read a server-rendered fragment: a Rails page's own answer rather than a HAL document.
+ *
+ * This is deliberately the client's only second read mode. Two reaches of the planning tree ask Rails
+ * for markup it renders and hands to Turbo — the log time dialog a work package card opens, and the
+ * conflict banner a write refused for a conflicting modification is reported through — and neither has
+ * an API v3 resource behind it, so there is nothing for `apiFetch` to parse. Routing them through this
+ * module anyway is what keeps the transport boundary real: the same CSRF token, the same deadline, the
+ * same typed failures and the same single place a component can complain from.
+ *
+ * The one intentional difference from `apiFetch` is the Accept header, which the caller names because
+ * the answer is a Rails-rendered fragment and only the caller knows which fragment type it asked for.
+ * Everything else is shared: the token is read per call and never held, a stalled request is stopped at
+ * the transport's own deadline, a non-ok answer rejects with the mapped `HalApiError`, any other failure
+ * arrives as a `HalClientError`, and a cancellation the caller raised passes through named `AbortError`.
+ *
+ * Resolves with the fragment's body and the `Content-Type` the server named, which is empty when it
+ * named none, so the caller can refuse an answer of the wrong kind.
+ */
+export async function apiGetFragment(
+  url:string,
+  options:{ accept:string; signal?:AbortSignal },
+):Promise<{ body:string; contentType:string }> {
+  const csrfToken = readCsrfToken();
+
+  // Built per call and handed to no one else, so no header outlives its request.
+  const headers:Record<string, string> = {
+    Accept: options.accept,
+    'X-CSRF-Token': csrfToken,
+  };
+
+  const deadline = startDeadline(options.signal);
+
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers,
+      signal: deadline.signal,
+    });
+
+    if (!response.ok) {
+      throw halApiErrorFromResponse(response.status, await readFailureBody(response), url);
+    }
+
+    // Awaited inside the guarded block so the deadline covers the body read, which can stall on its
+    // own after the response headers have arrived.
+    return {
+      body: await response.text(),
+      contentType: response.headers.get('Content-Type') ?? '',
+    };
+  } catch (error) {
+    throw classifyFailure(error, deadline.expired());
+  } finally {
+    // No timer and no listener outlives the request that armed them.
+    deadline.release();
+  }
 }
 
 /**

@@ -145,7 +145,6 @@ describe('useQueryProps', () => {
       ['columns that are not a list', '{"c":"id"}'],
       ['highlighted attributes that are not a list', '{"hla":7}'],
     ])('treats %s as absent instead of throwing', (_label, raw) => {
-      expect(() => parseQueryProps(raw)).not.toThrow();
       expect(parseQueryProps(raw)).toBeUndefined();
     });
   });
@@ -462,14 +461,74 @@ describe('useQueryProps', () => {
 
     it('takes no popstate once the view that mounted it is gone', () => {
       goTo(`${CALENDAR_PATH}?query_props=abc`);
+
+      /*
+       * The hook's listener is wrapped as it is added, so the dispatch below records
+       * whether the unmount really detached it. React 19 reports nothing for a state
+       * update on an unmounted component, so a bare dispatch would pass either way.
+       */
+      type PassThroughListener = (
+        type:string,
+        listener:EventListenerOrEventListenerObject | null,
+        options?:boolean | AddEventListenerOptions,
+      ) => void;
+
+      const wrappers = new Map<EventListenerOrEventListenerObject, EventListener>();
+      const invocations:PopStateEvent[] = [];
+      const detached:EventListenerOrEventListenerObject[] = [];
+      const addEventListener = window.addEventListener.bind(window) as PassThroughListener;
+      const removeEventListener = window.removeEventListener.bind(window) as PassThroughListener;
+
+      const addSpy = vi.spyOn(window, 'addEventListener').mockImplementation((type, listener, options) => {
+        if (type !== 'popstate' || !listener) {
+          addEventListener(type, listener, options);
+          return;
+        }
+
+        const wrapper:EventListener = (event) => {
+          invocations.push(event as PopStateEvent);
+
+          if (typeof listener === 'function') {
+            listener.call(window, event);
+          } else {
+            listener.handleEvent(event);
+          }
+        };
+
+        wrappers.set(listener, wrapper);
+        addEventListener(type, wrapper, options);
+      });
+      const removeSpy = vi.spyOn(window, 'removeEventListener').mockImplementation((type, listener, options) => {
+        if (!listener) {
+          return;
+        }
+
+        // The hook removes the listener it added; the browser holds the wrapper.
+        const attached = wrappers.get(listener) ?? listener;
+
+        if (type === 'popstate') {
+          detached.push(attached);
+        }
+
+        removeEventListener(type, attached, options);
+      });
+
       const { unmount } = renderHook(() => useSaveButtonVisible());
-
       unmount();
-      goTo(CALENDAR_PATH);
 
-      expect(() => {
-        window.dispatchEvent(new PopStateEvent('popstate'));
-      }).not.toThrow();
+      goTo(CALENDAR_PATH);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+
+      const added = addSpy.mock.calls.filter(([type]) => type === 'popstate');
+      const removed = removeSpy.mock.calls.filter(([type]) => type === 'popstate');
+      expect(added).toHaveLength(1);
+      expect(removed).toHaveLength(1);
+      // The one it removed is the one it added …
+      expect(removed[0][1]).toBe(added[0][1]);
+      // … it detached the wrapper the browser actually holds …
+      expect(detached).toEqual([wrappers.get(added[0][1])]);
+      // … so the browser has nothing left of the hook's listener to call.
+      expect(invocations).toHaveLength(0);
     });
   });
 });

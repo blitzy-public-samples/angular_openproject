@@ -34,14 +34,16 @@
 // The fixtures and the expectations are the Angular chart's own, carried over so that these examples
 // pin the behaviour that chart had rather than describing a new one. What the port adds is what a
 // component spec could not hold that chart to: that the canvas names itself and is described by an
-// element of its own, that the description is a child of the canvas rather than a neighbour of it, and
-// that the chart is destroyed rather than merely detached.
+// element of its own, that the description is a child of the canvas rather than a neighbour of it, that
+// the chart is destroyed rather than merely detached, and that the legend and the tooltip -- a picture
+// in the drawing itself -- are reachable and reportable from the keyboard through the controls beside
+// the canvas.
 //
 // No case here asserts a sentence from a locale file. The translator is stubbed with a map of the keys
 // and their placeholders only, so a composed description is proved by the order its parts arrive in
 // and by the keys the component asked for.
 
-import { cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
 import { Chart } from 'chart.js';
 import type { ChartDataset } from 'chart.js';
 import { createElement } from 'react';
@@ -64,16 +66,19 @@ const SUMMARY_KEY = 'js.burndown_chart.chart_summary';
 const DAY_KEY = 'js.burndown_chart.chart_day';
 const VALUE_KEY = 'js.burndown_chart.chart_value';
 const Y_AXIS_TITLE_KEY = 'js.burndown_chart.story_points';
+const NON_WORKING_DAY_KEY = 'js.sprint_charts.non_working_day';
 
-// The keys and placeholders of the shipped strings, and nothing else of them: what a case asserts is
-// the composition, so a translator that answered in a private vocabulary would serve just as well.
+// A vocabulary of this spec's own, placeholders and all, never the shipped copy: a chart's words come
+// from the locale files, so what a case asserts is the key the component asked for and the arguments
+// it carried. A change to a shipped string therefore cannot fail a correct chart, and a change to a
+// string here cannot stand in for a divergence from production.
 const translations:Record<string, string> = {
-  [CHART_LABEL_KEY]: 'Burndown chart',
-  [SUMMARY_KEY]: 'Burndown chart data: {{days}}.',
-  [DAY_KEY]: 'Day {{day}}: {{values}}',
-  [VALUE_KEY]: '{{label}}: {{value}}',
-  [Y_AXIS_TITLE_KEY]: 'Story points',
-  'js.sprint_charts.non_working_day': 'Non-working day',
+  [CHART_LABEL_KEY]: 'the name the chart gives itself',
+  [SUMMARY_KEY]: 'the summary of {{days}}',
+  [DAY_KEY]: 'day {{day}} holding {{values}}',
+  [VALUE_KEY]: '{{label}} closing at {{value}}',
+  [Y_AXIS_TITLE_KEY]: 'the reading of the drawn values',
+  [NON_WORKING_DAY_KEY]: 'the days nothing was expected on',
 };
 
 // The theme's properties, which every colour the chart paints is read from. A chart drawn without
@@ -109,6 +114,20 @@ function translate(key:string, options:Record<string, unknown> = {}):string {
 
 const tMock = vi.fn((key:string, options:Record<string, unknown> = {}) => translate(key, options));
 
+/** The arguments each call of one key carried, in the order the component asked for them. */
+function askedFor(key:string):Record<string, unknown>[] {
+  return tMock.mock.calls
+    .filter(([asked]) => asked === key)
+    .map(([, options]) => options ?? {});
+}
+
+/** What the translator answered to each call of one key, in the order the component asked. */
+function answersFor(key:string):string[] {
+  return tMock.mock.results
+    .filter((_result, index) => tMock.mock.calls[index][0] === key)
+    .map((result) => String(result.value));
+}
+
 function chartData(series:unknown[], step:'day'|'hour' = 'hour'):string {
   return JSON.stringify({
     step, range: RANGE, series, nonWorkingIntervals: [],
@@ -135,17 +154,23 @@ function pageContextFor(timeZone:string):PageContext {
   };
 }
 
+/** The instance's own date and time formats, as the page that reads the configuration hands them on. */
+interface Formats {
+  dateFormat?:string;
+  timeFormat?:string;
+}
+
 /** Mounts the chart under the page context a planning view supplies for the user's zone. */
-function mountChart(payload:string, timeZone = UTC) {
+function mountChart(payload:string, timeZone = UTC, formats:Formats = {}) {
   return render(createElement(
     PageContextProvider,
     { value: pageContextFor(timeZone) },
-    createElement(BurndownChart, { chartData: payload }),
+    createElement(BurndownChart, { chartData: payload, ...formats }),
   ));
 }
 
-function mountSeries(series:unknown[], step:'day'|'hour' = 'hour', timeZone = UTC) {
-  return mountChart(chartData(series, step), timeZone);
+function mountSeries(series:unknown[], step:'day'|'hour' = 'hour', timeZone = UTC, formats:Formats = {}) {
+  return mountChart(chartData(series, step), timeZone, formats);
 }
 
 // Every canvas a case drew on, so that the teardown can release an instance a failing case left
@@ -163,6 +188,17 @@ function canvasOf(container:HTMLElement):HTMLCanvasElement {
   drawnCanvases.push(canvas);
 
   return canvas;
+}
+
+/** The group the controls beside the canvas form, named by the chart's own name. */
+function groupOf(container:HTMLElement):HTMLElement {
+  const group = container.querySelector<HTMLElement>('[role="group"]');
+
+  if (group === null) {
+    throw new Error('the chart rendered no controls');
+  }
+
+  return group;
 }
 
 /** The id the canvas points its `aria-describedby` at. */
@@ -203,6 +239,29 @@ function chartOf(container:HTMLElement):Chart {
   }
 
   return chart;
+}
+
+/** The tooltip a chart reports the points its reader is on through. */
+function tooltipOf(chart:Chart):NonNullable<Chart['tooltip']> {
+  const { tooltip } = chart;
+
+  if (tooltip === undefined) {
+    throw new Error('the chart drew no tooltip');
+  }
+
+  return tooltip;
+}
+
+/**
+ * Presses a key on the canvas the way a browser delivers it, and reports whether the chart took the
+ * key rather than leaving it to the page.
+ */
+function press(canvas:HTMLCanvasElement, key:string):boolean {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+
+  fireEvent(canvas, event);
+
+  return event.defaultPrevented;
 }
 
 /** One of the chart's axes, as the option object chart.js resolved it to. */
@@ -305,10 +364,23 @@ describe('the canvas it draws on', () => {
     expect(tMock).toHaveBeenCalledWith(CHART_LABEL_KEY, {});
 
     // Remaining is sampled hourly and the guideline once a day, so a day holds several values of the
-    // one and a single value of the other. Each is reported by what it closed the day at.
-    expect(description).toHaveTextContent(
-      'Burndown chart data: Day 1: Story points: 5, Guideline: 6; Day 2: Story points: 3, Guideline: 4.',
-    );
+    // one and a single value of the other. Each is reported by what it closed the day at, and the
+    // days carry those values in reading order.
+    expect(askedFor(VALUE_KEY)).toEqual([
+      { label: 'Story points', value: '5' },
+      { label: 'Guideline', value: '6' },
+      { label: 'Story points', value: '3' },
+      { label: 'Guideline', value: '4' },
+    ]);
+
+    const valueReadings = answersFor(VALUE_KEY);
+
+    expect(askedFor(DAY_KEY)).toEqual([
+      { day: 1, values: valueReadings.slice(0, 2).join(', ') },
+      { day: 2, values: valueReadings.slice(2).join(', ') },
+    ]);
+    expect(askedFor(SUMMARY_KEY)).toEqual([{ days: answersFor(DAY_KEY).join('; ') }]);
+
     expect(canvas).toHaveAccessibleDescription(textOf(description));
 
     // The description stands in for the canvas rather than beside it, so it is not also read out as
@@ -331,7 +403,7 @@ describe('the canvas it draws on', () => {
 
 describe('the summary it speaks', () => {
   it('omits a series from a day it has no value on', () => {
-    const { container } = mountSeries([
+    mountSeries([
       { id: 'remaining', label: 'Story points', data: [point('2026-10-12T23:59:59.999Z', 8)] },
       {
         id: 'guideline',
@@ -340,18 +412,24 @@ describe('the summary it speaks', () => {
       },
     ]);
 
-    expect(descriptionOf(canvasOf(container))).toHaveTextContent(
-      'Burndown chart data: Day 1: Story points: 8, Guideline: 8; Day 2: Guideline: 4.',
-    );
+    // The second day is spoken from the guideline alone: the remaining series holds no value there,
+    // and a day is never given a value its series does not have.
+    expect(askedFor(VALUE_KEY)).toEqual([
+      { label: 'Story points', value: '8' },
+      { label: 'Guideline', value: '8' },
+      { label: 'Guideline', value: '4' },
+    ]);
+    expect(askedFor(DAY_KEY).map((options) => options.day)).toEqual([1, 2]);
   });
 
   // The days are the viewer's rather than UTC's: east of UTC these two instants fall either side of a
-  // local midnight, so they are two days and not one.
-  it.each<[string, string]>([
-    ['Europe/Berlin', 'Burndown chart data: Day 1: Story points: 8; Day 2: Story points: 5.'],
-    [UTC, 'Burndown chart data: Day 1: Story points: 5.'],
-  ])('groups the days in the viewer\'s zone, %s', (timeZone, expected) => {
-    const { container } = mountSeries([
+  // local midnight, so they are two days closing at a value each, where UTC holds one day that closed
+  // at the later of the two.
+  it.each<[string, string[]]>([
+    ['Europe/Berlin', ['8', '5']],
+    [UTC, ['5']],
+  ])('groups the days in the viewer\'s zone, %s', (timeZone, closingValues) => {
+    mountSeries([
       {
         id: 'remaining',
         label: 'Story points',
@@ -362,7 +440,9 @@ describe('the summary it speaks', () => {
       },
     ], 'hour', timeZone);
 
-    expect(descriptionOf(canvasOf(container))).toHaveTextContent(expected);
+    expect(askedFor(VALUE_KEY)).toEqual(closingValues.map((value) => ({ label: 'Story points', value })));
+    expect(askedFor(DAY_KEY).map((options) => options.day))
+      .toEqual(closingValues.map((_value, index) => index + 1));
   });
 
   it('asks for one value per series and one day per date, in reading order', () => {
@@ -439,6 +519,101 @@ describe('the series it draws', () => {
   });
 });
 
+// The drawing is a picture: its legend entries cannot be reached with a key, and neither can its
+// tooltip. The controls beside it are the legend as buttons, and the canvas takes the keys that report
+// the points a cursor would -- neither of which changes the role, the name or the resting look of the
+// canvas itself.
+describe('the controls beside the canvas', () => {
+  // Two series named by the payload itself, so that a reader can leave one of them drawn: the labels a
+  // control carries are the payload's and the chart's own, never a string of this spec's.
+  const TWO_SERIES = [
+    {
+      id: 'remaining',
+      label: 'Story points',
+      data: [point('2026-10-12T09:00:00.000Z', 8), point('2026-10-12T10:00:00.000Z', 7)],
+    },
+    {
+      id: 'guideline',
+      label: 'Guideline',
+      data: [point('2026-10-12T09:00:00.000Z', 6), point('2026-10-12T10:00:00.000Z', 5)],
+    },
+  ];
+
+  it('holds one button per legend entry, in the legend order, naming the series it stands for', () => {
+    const { container } = mountSeries(TWO_SERIES);
+    const group = groupOf(container);
+    const buttons = within(group).getAllByRole('button');
+
+    // The chart's own name names the group, which is what tells a reader which chart these controls
+    // belong to, and the legend's own order is the order the controls read in.
+    expect(group.getAttribute('aria-label')).toBe(translate(CHART_LABEL_KEY));
+    expect(buttons.map((button) => button.textContent)).toEqual(['Story points', 'Guideline']);
+    expect(buttons.map((button) => button.getAttribute('aria-pressed'))).toEqual(['true', 'true']);
+
+    // Beside the sizer rather than inside it: the wrapper is what the widget's sass gives a height to,
+    // and a row of buttons in it would be drawn inside the plot area.
+    expect(container.querySelector('.op-sprint-chart--canvas')).not.toContainElement(group);
+  });
+
+  it('hides the series whose control is pressed and leaves the others drawn', () => {
+    const { container } = mountSeries(TWO_SERIES);
+    const chart = chartOf(container);
+    const button = within(groupOf(container)).getByRole('button', { name: 'Story points' });
+
+    fireEvent.click(button);
+
+    expect(chart.isDatasetVisible(0)).toBe(false);
+    expect(chart.isDatasetVisible(1)).toBe(true);
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+
+    // Pressing it again puts the series back where it was: the control reports the state of the series
+    // rather than the fact that it was pressed.
+    fireEvent.click(button);
+
+    expect(chart.isDatasetVisible(0)).toBe(true);
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('takes a click on the legend the chart draws through the same state as its control', () => {
+    const { container } = mountSeries(TWO_SERIES);
+    const chart = chartOf(container);
+    const legend = chart.legend;
+    const button = within(groupOf(container)).getByRole('button', { name: 'Story points' });
+    const entry = legend?.legendItems?.find((item) => item.text === 'Story points');
+
+    // The swatch the chart draws and the control beside it are two surfaces of one fact: the swatch
+    // reports its click to the state the control reads, so neither can hide a series the other still
+    // reports as drawn.
+    expect(entry).toBeDefined();
+
+    act(() => {
+      legend?.options.onClick.call(legend, {} as never, entry as never, legend);
+    });
+
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    expect(chart.isDatasetVisible(0)).toBe(false);
+    expect(chart.isDatasetVisible(1)).toBe(true);
+  });
+
+  it('gives the canvas a keyboard path that reports the point a cursor would', () => {
+    const { container } = mountSeries(TWO_SERIES);
+    const canvas = canvasOf(container);
+    const chart = chartOf(container);
+
+    // Focusable, so that the keys are reachable at all, and still the picture the page is told about.
+    expect(canvas).toHaveAttribute('tabindex', '0');
+    expect(canvas).toHaveAttribute('role', 'img');
+    expect(canvas).toHaveAttribute('aria-label', translate(CHART_LABEL_KEY));
+    expect(tooltipOf(chart).getActiveElements()).toEqual([]);
+
+    expect(press(canvas, 'ArrowRight')).toBe(true);
+
+    // The tooltip reports the first point of the series the walk counts its steps in, which is what a
+    // cursor hovering that point would have reported.
+    expect(tooltipOf(chart).getActiveElements()[0]).toEqual(expect.objectContaining({ datasetIndex: 0, index: 0 }));
+  });
+});
+
 // The axis places points in the viewer's zone, so everything naming those points has to use it too.
 // Where it did not, labels slid against the data for anyone whose browser zone differed -- a point
 // drawn at one gridline but named for another.
@@ -466,6 +641,32 @@ describe('naming instants when the browser zone differs', () => {
     const { container } = mountSeries(seriesWithAPointAt('2026-10-16T19:00:00.000Z'), 'day', EAST_OF_UTC);
 
     expect(tooltipTitleAt(chartOf(container), justPastMidnightInKolkata)).toBe('10/17/2026');
+  });
+});
+
+// The formats are the instance's own, as `GET /api/v3/configuration` publishes them: what the Angular
+// chart read through the timezone service, so a site configured for `DD.MM.YYYY` reads 16.10.2026
+// where the locale default reads 10/16/2026. With none configured the locale's 'L' and 'LT' stay in
+// force, which is the reading an instance that configures nothing answered before these inputs existed.
+describe('naming instants in the instance\'s configured formats', () => {
+  // An afternoon hour, which the locale's own 'LT' spells as 2:00 PM and a configured 'HH:mm' as 14:00.
+  const afternoon = '2026-10-16T14:00:00.000Z';
+  // A day boundary, which both the axis and a daily tooltip header name by its date alone.
+  const dayBoundary = '2026-10-17T00:00:00.000Z';
+  const CONFIGURED:Formats = { dateFormat: 'DD.MM.YYYY', timeFormat: 'HH:mm' };
+
+  it.each<[string, Formats, 'day'|'hour', string, string, string]>([
+    ['the configured date and time formats on an hourly point', CONFIGURED, 'hour', afternoon, '16.10.2026', '16.10.2026 14:00'],
+    ['a configured date format alone on an hourly point', { dateFormat: 'DD.MM.YYYY' }, 'hour', afternoon, '16.10.2026', '16.10.2026 2:00 PM'],
+    ['no configured format on an hourly point', {}, 'hour', afternoon, '10/16/2026', '10/16/2026 2:00 PM'],
+    ['the configured date and time formats on a daily point', CONFIGURED, 'day', dayBoundary, '17.10.2026', '17.10.2026'],
+    ['no configured format on a daily point', {}, 'day', dayBoundary, '10/17/2026', '10/17/2026'],
+  ])('spells the axis tick and the tooltip header in %s', (_case, formats, step, instant, axisReading, tooltipReading) => {
+    const { container } = mountSeries(seriesWithAPointAt(instant), step, UTC, formats);
+    const chart = chartOf(container);
+
+    expect(axisLabelAt(chart, Date.parse(instant))).toBe(axisReading);
+    expect(tooltipTitleAt(chart, Date.parse(instant))).toBe(tooltipReading);
   });
 });
 

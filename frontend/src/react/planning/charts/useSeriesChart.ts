@@ -31,7 +31,9 @@
 // What the Angular base class keeps in `computed` signals is what this hook keeps in `useMemo`: the
 // parsed payload, the series with the non-working days among them, the datasets, the axes and the
 // legend of `options.timeChart`, and the spoken summary behind the canvas. What it keeps in a field
-// -- the chart instance to release -- is the ref a caller hands to `react-chartjs-2`.
+// is nothing about the chart instance: that belongs to the component rendering the canvas, which is
+// also what releases it. Two owners of one instance would release it twice, and the component that
+// renders the canvas is the only one that knows when the canvas goes away.
 //
 // Nothing here computes a value: the payload arrives finished from the server, so these are the
 // rendering decisions a series chart makes. What outlives a render is the id counter, which keeps two
@@ -42,13 +44,13 @@ import {
 } from 'chart.js';
 import moment from 'moment-timezone';
 import 'chartjs-adapter-luxon';
-import { useCallback, useEffect, useMemo, useRef } from 'react';
-import type { RefObject } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { NonWorkingDaysPlugin } from './plugins/nonWorkingDays';
-import { InstantFormatter } from './options.timeChart';
+import { ChartStep, instantFormatter } from './options.timeChart';
 import {
-  ChartSeries, NonWorkingKey, SeriesPoint, SeriesStyle, Translator,
-  buildDatasets, buildLineChartOptions, parseSeriesChartData, seriesHasData, seriesWithNonWorkingDays,
+  ChartSeries, NonWorkingKey, SeriesChartData, SeriesPoint, SeriesStyle, Translator,
+  buildDatasets, buildLineChartOptions, defaultTooltipTitle, parseSeriesChartData, seriesHasData,
+  seriesWithNonWorkingDays,
 } from './series';
 import { usePageContext } from '../context/pageContext';
 import { useI18n } from '../i18n/useI18n';
@@ -101,22 +103,31 @@ function resolvedZone(timeZone:string):string {
   return timeZone.length > 0 ? timeZone : moment.tz.guess();
 }
 
-// The two readings of an instant the charts share: the date alone for the axis and for a daily
-// tooltip header, and the date with the time for a payload sampled by the hour.
-//
-// Both are the locale's own defaults ('L' and 'L LT'). This module takes no input for a configured
-// date format and no shipped caller reads one — the application configuration is not part of this
-// tree's closed endpoint inventory — so a site that configures a format keeps the locale's spelling
-// here rather than the configured one.
-function instantFormatter(zone:string):InstantFormatter {
-  return {
-    formattedDatetimeAsDate: (iso) => moment.tz(iso, zone).format('L'),
-    formattedDatetime: (iso) => moment.tz(iso, zone).format('L LT'),
-  };
-}
+// The two outcomes of reading the payload attribute: the data a chart draws with, or the error that
+// left it with nothing to draw. One value rather than a null beside a side effect, so the pass that
+// read the attribute reports nothing itself and the diagnostic can be reported from an effect.
+type ParseOutcome<Key extends string> =
+  | { data:SeriesChartData<Key>; error:null }
+  | { data:null; error:unknown };
 
 function messageOf(error:unknown):string {
   return error instanceof Error ? error.message : 'the payload could not be parsed';
+}
+
+// The item whose instant names a tooltip header: the first of the series the chart prefers that the
+// cursor reports, and the first item reported when none of them is under the cursor. The remaining
+// series of a burndown is sampled hourly while its guideline is sampled once a day, so a header taken
+// from whichever item came first would close the day where the hour was available.
+function preferredItem<Key extends string>(
+  items:TooltipItem<'line'>[],
+  series:ChartSeries<Key|NonWorkingKey>[],
+  order:readonly (Key|NonWorkingKey)[],
+):TooltipItem<'line'>|undefined {
+  const preferred = order
+    .map((id) => items.find((item) => series[item.datasetIndex]?.id === id))
+    .find((item) => item !== undefined);
+
+  return preferred ?? items.at(0);
 }
 
 /**
@@ -138,8 +149,42 @@ export interface UseSeriesChartOptions<Key extends string> {
   /** The reading of the values drawn, shown as the y axis title. */
   yAxisTitle:string;
 
+  /**
+   * The instance's configured date format, as `GET /api/v3/configuration` publishes it -- the value
+   * the Angular charts read through the timezone service's `getDateFormat()`. It is what an axis tick
+   * and a daily tooltip header are spelled in; absent, the locale's own 'L', which is what that
+   * service answered for an instance that configures none.
+   */
+  dateFormat?:string;
+
+  /**
+   * The instance's configured time format, as `GET /api/v3/configuration` publishes it, read through
+   * the timezone service's `getTimeFormat()`. It is what the time of a payload sampled by the hour is
+   * spelled in; absent, the locale's own 'LT'.
+   */
+  timeFormat?:string;
+
   /** How a cursor finds the points it reports; `series-at-x` for series sampled at differing rates. */
   interaction?:ChartOptions<'line'>['interaction'];
+
+  /**
+   * The series a reader has switched off through a control of the chart's own -- a legend entry, or the
+   * average line's toggle. A series hidden this way is drawn as one the reader turned off rather than
+   * one the payload left out, so the dataset built for it is marked hidden and every dataset states its
+   * visibility, because `react-chartjs-2` merges each new dataset onto the one the chart already holds
+   * and a flag the new one omitted would survive the merge. Absent, every series is drawn.
+   */
+  hiddenSeries?:ReadonlySet<Key|NonWorkingKey>;
+
+  /**
+   * The reader switched a series off or on from the legend the chart draws, which is the same act a
+   * control beside the canvas performs. It is reported rather than acted on: `hiddenSeries` above is what
+   * says which series are drawn, and the datasets built from it state that on every one of them, so a
+   * legend click that also flipped chart.js's own visibility would be a second owner of the same fact and
+   * the control and the drawing would disagree until one of them was pressed again. Absent, the drawn
+   * legend keeps chart.js's own toggle.
+   */
+  onToggleSeries?:(id:Key|NonWorkingKey) => void;
 
   /**
    * The first half of the id the canvas points its `aria-describedby` at. Kept per chart so that two
@@ -147,8 +192,16 @@ export interface UseSeriesChartOptions<Key extends string> {
    */
   idPrefix:string;
 
-  /** Takes over the tooltip's header, for a chart that takes it from one series in preference. */
-  tooltipTitle?:(items:TooltipItem<'line'>[], series:ChartSeries<Key|NonWorkingKey>[]) => string;
+  /**
+   * The series a chart takes the tooltip's header from, in the order it prefers them: the header names
+   * the instant of the first of them the cursor reports, and the first item reported when none of them
+   * is under the cursor. Absent, the header names the first item's instant.
+   *
+   * A preference rather than a title builder of the chart's own, because a header closes the hour or
+   * the day the series was sampled in, which is the step the axis drew -- a value this hook holds and
+   * one handed to it could only reach by reading the payload a second time.
+   */
+  titleFrom?:readonly (Key|NonWorkingKey)[];
 
   /**
    * The spoken summary of the chart, given the series, the translator, the reader's locale and the
@@ -162,23 +215,39 @@ export interface UseSeriesChartOptions<Key extends string> {
 }
 
 /**
- * What a chart renders with, and what it releases when the view it lives in goes away.
+ * What a chart renders with. It hands out no chart instance: that one belongs to the component that
+ * renders the canvas, which is also what releases it when its canvas goes away.
  *
  * `data` and `options` are `null` only for a payload that cannot be drawn at all; a payload that is
  * well formed but holds no points leaves both in place and reports it through `hasChartData`, so the
  * chart can still render its axes and its legend around an empty series.
  */
-export interface UseSeriesChartResult {
+export interface UseSeriesChartResult<Key extends string = string> {
   data:ChartData<'line', SeriesPoint[]>|null;
   options:ChartOptions<'line'>|null;
   hasChartData:boolean;
   malformed:boolean;
+  /**
+   * The granularity the payload was sampled at, which a chart names the tooltip header of a point by:
+   * a header closes the hour or the day its series was sampled in. It is the step the axis drew, read
+   * off the parse the data and the options came from rather than off a second reading of the attribute.
+   *
+   * `null` for a payload that cannot be parsed, whose chart has nothing to name.
+   */
+  step:ChartStep|null;
+  /**
+   * The entries the chart's legend draws, in the order it reads them: the id and the label of every
+   * dataset the chart builds, the stand-in for the non-working days among them where the payload
+   * carries intervals.
+   *
+   * It is what a chart names itself by -- a chart drawing created against resolved is named for
+   * those two entries, read off the payload rather than chosen here -- and what a control standing
+   * beside the canvas toggles, each entry being one line a reader may switch off. Empty for a
+   * payload that cannot be parsed, which has no series to be named after.
+   */
+  legendEntries:{ id:Key|NonWorkingKey; label:string }[];
   description:string;
   descriptionId:string;
-  /** Hand to `react-chartjs-2`'s chart component; released by the hook on unmount. */
-  chartRef:RefObject<Chart<'line'>|null>;
-  /** Releases the chart by hand. Calling it again, or with no chart attached, does nothing. */
-  destroy:() => void;
 }
 
 /**
@@ -193,11 +262,15 @@ export function useSeriesChart<Key extends string>({
   chartData,
   seriesStyle,
   yAxisTitle,
+  dateFormat,
+  timeFormat,
   interaction,
+  hiddenSeries,
+  onToggleSeries,
   idPrefix,
-  tooltipTitle,
+  titleFrom,
   describe,
-}:UseSeriesChartOptions<Key>):UseSeriesChartResult {
+}:UseSeriesChartOptions<Key>):UseSeriesChartResult<Key> {
   const { t } = useI18n();
   const { currentUser, locale } = usePageContext();
 
@@ -209,20 +282,33 @@ export function useSeriesChart<Key extends string>({
   // Parsed once per payload rather than once per render: the styling object and the translator are
   // not inputs of the parse, and a chart re-rendering because the theme changed the colors it read
   // would otherwise parse a payload it has already parsed.
-  const parsed = useMemo(() => {
+  //
+  // Both halves of what the parse found are kept -- the payload, or the error that left the chart with
+  // nothing to draw -- because the diagnostic belongs to a commit rather than to the render that read
+  // the payload, and is reported below.
+  const parse = useMemo<ParseOutcome<Key>>(() => {
     try {
-      return parseSeriesChartData<Key>(chartData);
+      return { data: parseSeriesChartData<Key>(chartData), error: null };
     } catch (error) {
-      // One line per payload, not per render. A chart is re-rendered whenever its parent is, and a
-      // malformed payload would otherwise report itself again on every one of those renders.
-      if (lastLoggedPayload.current !== chartData) {
-        lastLoggedPayload.current = chartData;
-        console.error(`The chart data cannot be drawn: ${messageOf(error)}`);
-      }
-
-      return null;
+      return { data: null, error };
     }
   }, [chartData]);
+
+  const parsed = parse.data;
+
+  // Reported after the render commits rather than from the render body: a render React discards would
+  // otherwise report a payload the reader never saw, and would spend the guard that remembers it, so
+  // the genuine report of that payload would never come. One line per payload, not per render -- a
+  // chart is re-rendered whenever its parent is -- while a payload undrawable for another reason earns
+  // its own line.
+  useEffect(() => {
+    if (parse.error === null || lastLoggedPayload.current === chartData) {
+      return;
+    }
+
+    lastLoggedPayload.current = chartData;
+    console.error(`The chart data cannot be drawn: ${messageOf(parse.error)}`);
+  }, [parse, chartData]);
 
   // The non-working days join the series they are drawn among, without points but present, so that
   // the legend and its toggle reach them through chart.js.
@@ -233,12 +319,38 @@ export function useSeriesChart<Key extends string>({
 
   const hasChartData = seriesHasData(series);
 
-  const data = useMemo<ChartData<'line', SeriesPoint[]>|null>(
-    () => (parsed === null ? null : { datasets: buildDatasets(series, seriesStyle) }),
-    [parsed, series, seriesStyle],
+  // The entries the legend draws, read off the drawn series rather than off the parse: the stand-in
+  // for the non-working days is one of them here, because a chart names itself and offers its controls
+  // from what the reader sees in the legend. The series are built in the order the datasets are, so the
+  // entries and the datasets stay in step.
+  const legendEntries = useMemo<{ id:Key|NonWorkingKey; label:string }[]>(
+    () => series.map((entry) => ({ id: entry.id, label: entry.label })),
+    [series],
   );
 
-  const formatter = useMemo(() => instantFormatter(zone), [zone]);
+  // The datasets are the ones the style builds, with the visibility a reader set stated on every one of
+  // them: chart.js reads the flag per dataset, and `react-chartjs-2` assigns each new dataset onto the
+  // object the chart already holds, so a flag the next dataset omitted would survive the merge and a
+  // series a reader switched back on could never be drawn again. Matched by series id rather than by
+  // position, so a stand-in joining the series behind it cannot shift the flag onto another line.
+  const data = useMemo<ChartData<'line', SeriesPoint[]>|null>(() => {
+    if (parsed === null) {
+      return null;
+    }
+
+    return {
+      datasets: buildDatasets(series, seriesStyle)
+        .map((dataset, index) => ({
+          ...dataset,
+          hidden: hiddenSeries?.has(series[index].id) === true,
+        })),
+    };
+  }, [parsed, series, seriesStyle, hiddenSeries]);
+
+  const formatter = useMemo(
+    () => instantFormatter(zone, dateFormat, timeFormat),
+    [zone, dateFormat, timeFormat],
+  );
 
   const options = useMemo<ChartOptions<'line'>|null>(() => {
     if (parsed === null) {
@@ -256,9 +368,14 @@ export function useSeriesChart<Key extends string>({
       // Both readings, so a payload sampled by the hour still names the hour it closes in its
       // tooltip header, as the timezone service let the Angular chart do.
       formatInstant: formatter,
-      tooltipTitle: tooltipTitle === undefined ? undefined : (items) => tooltipTitle(items, series),
+      tooltipTitle: titleFrom === undefined
+        ? undefined
+        : (items) => defaultTooltipTitle(preferredItem(items, series, titleFrom), parsed.step, formatter),
+      // Handed straight through: the chart that holds which series are drawn is the one the legend
+      // reports a click to, so the drawn entry and the control beside the canvas act on one state.
+      onToggleSeries,
     });
-  }, [parsed, series, seriesStyle, yAxisTitle, interaction, zone, formatter, tooltipTitle]);
+  }, [parsed, series, seriesStyle, yAxisTitle, interaction, zone, formatter, titleFrom, onToggleSeries]);
 
   // The zone the axis placed the points in is the one the summary is keyed to, handed on rather
   // than left to the chart to re-derive: a chart that guessed another zone would announce days the
@@ -278,35 +395,14 @@ export function useSeriesChart<Key extends string>({
 
   const descriptionId = descriptionIdRef.current;
 
-  const chartRef = useRef<Chart<'line'>|null>(null);
-
-  const destroy = useCallback(() => {
-    const chart = chartRef.current;
-
-    // Nothing attached, or already released. `react-chartjs-2` clears the ref with `undefined` as it
-    // unmounts the canvas, so an absent instance is not necessarily `null`.
-    if (!chart) {
-      return;
-    }
-
-    chartRef.current = null;
-    chart.destroy();
-  }, []);
-
-  // Without this the chart outlives the component that drew it: chart.js holds the canvas, the
-  // drawing context and its own listening state, and none of them is released by removing the node.
-  useEffect(() => () => {
-    destroy();
-  }, [destroy]);
-
   return {
     data,
     options,
     hasChartData,
     malformed: parsed === null,
+    step: parsed === null ? null : parsed.step,
+    legendEntries,
     description,
     descriptionId,
-    chartRef,
-    destroy,
   };
 }

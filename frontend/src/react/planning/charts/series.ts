@@ -39,7 +39,7 @@
 // rendering decisions a series chart makes, as plain functions over that payload.
 
 import {
-  Chart, ChartDataset, ChartOptions, LegendItem, PointStyle, TooltipItem,
+  Chart, ChartDataset, ChartEvent, ChartOptions, LegendItem, PointStyle, TooltipItem,
 } from 'chart.js';
 import moment from 'moment-timezone';
 import {
@@ -49,7 +49,9 @@ import { NonWorkingInterval } from './plugins/nonWorkingDays';
 
 export interface SeriesPoint {
   x:string;
-  y:number;
+  // `null` is a gap the producer recorded rather than a value: chart.js draws no segment through
+  // it. See `parsePoints` for the shape a series is held to.
+  y:number|null;
 }
 
 // The non-working days are a series too, standing in for the bands a plugin paints. It brings no
@@ -217,6 +219,12 @@ function parseSeries<Key extends string>(value:unknown):ChartSeries<Key>[] {
   });
 }
 
+// What a series is held to. It is dense in x, one point per tick of the charted window, and each
+// point's `y` is a number or `null`. A `null` is a gap, not a malformed payload: chart.js leaves the
+// line open there and draws the rest, which is what the Angular chart did with the same payload, so
+// a producer that starts emitting gaps gets a drawn gap deliberately instead of a blank chart.
+// Anything else about a point -- no `x`, an `x` that is not a string, a `y` that is neither a number
+// nor `null` -- is a payload this module cannot draw and is refused as a whole.
 function parsePoints(id:string, value:unknown):SeriesPoint[] {
   if (!isUnknownArray(value)) {
     throw new MalformedChartDataError(`The series "${id}" holds no data array.`);
@@ -225,7 +233,7 @@ function parsePoints(id:string, value:unknown):SeriesPoint[] {
   return value.map((point, index) => {
     const { x, y } = asRecord(point) ?? {};
 
-    if (typeof x !== 'string' || typeof y !== 'number') {
+    if (typeof x !== 'string' || (typeof y !== 'number' && y !== null)) {
       throw new MalformedChartDataError(`The series "${id}" holds no x and y at point ${index}.`);
     }
 
@@ -287,7 +295,11 @@ export function chartedRange<Key extends string>(data:SeriesChartData<Key>):{ mi
 }
 
 export function yAxisMaximum<Key extends string>(series:ChartSeries<Key|NonWorkingKey>[]):number|undefined {
-  const values = series.flatMap((entry) => entry.data.map((point) => point.y));
+  // A gap is no value to keep clear of the top of the plot area, so the maximum is taken over the
+  // numbers alone, and a payload that is nothing but gaps suggests none at all.
+  const values = series
+    .flatMap((entry) => entry.data.map((point) => point.y))
+    .filter((value):value is number => value !== null);
 
   return values.length === 0 ? undefined : Math.max(...values) * Y_AXIS_HEADROOM;
 }
@@ -335,7 +347,9 @@ function bandFill<Key extends string>(
   return { fill: target === -1 ? false : { target, above: band.above(), below: band.below() } };
 }
 
-export interface LineChartOptionsArgs<Key extends string> {
+// The arguments of `buildLineChartOptions`, kept beside it rather than exported: the builder is the
+// module's public shape for them, and nothing outside reads them on their own.
+interface LineChartOptionsArgs<Key extends string> {
   data:SeriesChartData<Key>;
   series:ChartSeries<Key|NonWorkingKey>[];
   style:Record<Key|NonWorkingKey, SeriesStyle<Key>>;
@@ -354,6 +368,13 @@ export interface LineChartOptionsArgs<Key extends string> {
   // Takes over the header of the tooltip entirely, for a chart that takes it from one series in
   // preference to the others.
   tooltipTitle?:(items:TooltipItem<'line'>[]) => string;
+  // The reader switched a series off or on from the legend the chart draws, which is the same act the
+  // controls standing beside the canvas perform. It is reported rather than acted on here: which series
+  // are drawn is the caller's own state, and the datasets it hands over already state it, so a legend
+  // click that also flipped chart.js's internal visibility would be a second owner of that one fact and
+  // the two would disagree until one of them was pressed again. Absent, the legend keeps chart.js's own
+  // toggle, which is what a chart leaves to it where its series are not a reader's to switch off.
+  onToggleSeries?:(id:Key|NonWorkingKey) => void;
 }
 
 export function buildLineChartOptions<Key extends string>({
@@ -366,6 +387,7 @@ export function buildLineChartOptions<Key extends string>({
   formatDate,
   formatInstant,
   tooltipTitle,
+  onToggleSeries,
 }:LineChartOptionsArgs<Key>):ChartOptions<'line'> {
   const formatter:InstantFormatter = formatInstant
     ?? { formattedDatetimeAsDate: formatDate, formattedDatetime: formatDate };
@@ -390,6 +412,11 @@ export function buildLineChartOptions<Key extends string>({
       },
       legend: {
         position: 'bottom',
+        // Where the caller reports the legend, the entry clicked is named to it and nothing is hidden
+        // here: the datasets this chart was handed state which series are drawn, so hiding one as well
+        // would leave two owners of the same fact. A chart that reports nothing to the legend keeps
+        // chart.js's own toggle.
+        ...(onToggleSeries === undefined ? {} : { onClick: legendClick(series, onToggleSeries) }),
         labels: {
           usePointStyle: true,
           pointStyleWidth: SWATCH_WIDTH,
@@ -404,6 +431,24 @@ export function buildLineChartOptions<Key extends string>({
         },
       },
     },
+  };
+}
+
+// What the legend does with a click where the caller reports one: chart.js addresses the dataset clicked
+// by its index among the datasets, and the series are what those datasets were built from, so the entry
+// is resolved to the id the caller knows the series by -- the same reading `legendStyle` and `datasetRank`
+// take of the same index. An entry with no series of ours behind it reports nothing, because a place in
+// the datasets that the payload did not produce is not a series a reader can have switched.
+function legendClick<Key extends string>(
+  series:ChartSeries<Key|NonWorkingKey>[],
+  onToggleSeries:(id:Key|NonWorkingKey) => void,
+):(_event:ChartEvent, item:LegendItem) => void {
+  return (_event, item) => {
+    const id = seriesId(series, item.datasetIndex);
+
+    if (id !== undefined) {
+      onToggleSeries(id);
+    }
   };
 }
 
@@ -474,27 +519,35 @@ function seriesId<Key extends string>(
 }
 
 // What one series closed each day at, keyed by the day in the viewer's zone: the zone the axis
-// places the points in, so that a day here is the day the reader sees them under.
-export interface SeriesClosingValues {
+// places the points in, so that a day here is the day the reader sees them under. Module-private
+// like the builder's arguments: `closingValuesPerDay` and the two readers below are what a chart
+// calls, and nothing outside names the shape they pass between them.
+interface SeriesClosingValues {
   label:string;
   byDay:Map<string, number>;
 }
 
 // The series run ascending in x, so writing each point under its day leaves the last one written
-// -- the value the day closed at -- as the one that stands for it.
+// -- the value the day closed at -- as the one that stands for it. A gap is not a value the day
+// closed at, so a day whose only point is a gap goes unwritten and is spoken from the series that
+// did close it; a series that is nothing but gaps therefore speaks for no day at all and is left out.
 export function closingValuesPerDay<Key extends string>(
   series:ChartSeries<Key|NonWorkingKey>[],
   zone:string,
 ):SeriesClosingValues[] {
   return series
-    .filter((entry) => entry.data.length > 0)
     .map((entry) => {
       const byDay = new Map<string, number>();
 
-      entry.data.forEach((point) => byDay.set(moment.tz(point.x, zone).format('YYYY-MM-DD'), point.y));
+      entry.data.forEach((point) => {
+        if (point.y !== null) {
+          byDay.set(moment.tz(point.x, zone).format('YYYY-MM-DD'), point.y);
+        }
+      });
 
       return { label: entry.label, byDay };
-    });
+    })
+    .filter(({ byDay }) => byDay.size > 0);
 }
 
 // Spoken a day at a time, however finely the series are sampled: an hourly series says what the day

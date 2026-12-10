@@ -44,12 +44,13 @@
 // that carries none before it reaches the network, so a case without the tag would be asserting on a page
 // whose data never left the browser.
 
-import { waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { act } from 'react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import type { MockInstance } from 'vitest';
+import { API_V3_BASE, defaultQueryPath, queryFormPath, queryPath, viewsPath } from '../react/planning/api/endpoints';
 import { PAGE_CHROME_CSS, PAGE_CHROME_STYLE_ID } from '../react/planning/chrome/chromeStyles';
 import { queryClientOf } from './react-element-base';
 import './react-calendar-element';
@@ -72,6 +73,17 @@ const CALENDAR_PATH = '/projects/demo/calendars';
 const QUERY_API_PREFIX = '/api/v3/queries/';
 // A placeholder the layout would fill from the session. The API client only checks that the tag exists.
 const CSRF_TOKEN = 'test-csrf-token';
+
+/** The hooks the settings menu and its save dialog are reached by, as the page objects select them. */
+const SETTINGS_BUTTON_ID = 'work-packages-settings-button';
+const SAVE_ENTRY_KEY = 'js.toolbar.settings.save';
+const SAVE_MODAL_NAME_ID = 'save-query-name';
+
+/** The calendar a save of the unsaved page creates, as the API answers the write. */
+const SAVED_QUERY_ID = '5';
+const SAVED_QUERY_NAME = 'Saved calendar';
+/** The address the write the form names is posted to, which no builder of the page owns. */
+const QUERY_CREATE_PATH = `${API_V3_BASE}/queries`;
 
 let consoleErrorSpy:MockInstance<typeof console.error>;
 let hrefBefore:string;
@@ -98,6 +110,14 @@ function pathnameOf(url:string):string {
   return new URL(url, window.location.origin).pathname;
 }
 
+/** A HAL document, as API v3 answers a successful call. */
+function jsonResponse(status:number, body:unknown):Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/hal+json' },
+  });
+}
+
 /**
  * Answers every request the mounted page issues by never answering it.
  *
@@ -117,6 +137,59 @@ function stubApi():{ urls:() => string[] } {
 /** The pathnames of the query requests a page issued, so a case can name the calendar it read. */
 function queryRequestPaths(urls:string[]):string[] {
   return urls.map(pathnameOf).filter((pathname) => pathname.startsWith(QUERY_API_PREFIX));
+}
+
+/**
+ * Answers the three requests a save of the unsaved calendar makes, and the document the page then reads.
+ *
+ * Everything else the page issues — the working week, the window's work packages and meetings — is left in
+ * flight, as it is in every other case of this file: nothing here depends on a payload's shape.
+ */
+function stubSaveApi():void {
+  const defaultQuery = {
+    filters: [],
+    _links: { update: { href: queryFormPath(), method: 'post' } },
+  };
+  const createForm = {
+    _embedded: { payload: { name: '' } },
+    _links: { create_new: { href: QUERY_CREATE_PATH, method: 'post' } },
+  };
+  const savedQuery = { id: SAVED_QUERY_ID, name: SAVED_QUERY_NAME };
+  const formPathname = pathnameOf(queryFormPath());
+  const defaultQueryPathname = pathnameOf(defaultQueryPath({ pageSize: 0 }));
+  const savedQueryPathname = pathnameOf(queryPath(SAVED_QUERY_ID, { pageSize: 0 }));
+  const viewsPathname = pathnameOf(viewsPath('work_packages_calendar'));
+
+  const fetchMock = vi.fn((input:unknown, init?:RequestInit):Promise<Response> => {
+    const pathname = pathnameOf(urlOf(input));
+    const method = (init?.method ?? 'GET').toUpperCase();
+
+    if (method === 'GET' && pathname === defaultQueryPathname) {
+      return Promise.resolve(jsonResponse(200, defaultQuery));
+    }
+
+    // The form the filter panel reads its schemas from and the save projects onto the query. The panel finds
+    // no filter to offer in it, which is what a schema publishing none says.
+    if (method === 'POST' && pathname === formPathname) {
+      return Promise.resolve(jsonResponse(200, createForm));
+    }
+
+    if (method === 'POST' && pathname === QUERY_CREATE_PATH) {
+      return Promise.resolve(jsonResponse(201, savedQuery));
+    }
+
+    if (method === 'POST' && pathname === viewsPathname) {
+      return Promise.resolve(jsonResponse(201, { id: '1' }));
+    }
+
+    if (method === 'GET' && pathname === savedQueryPathname) {
+      return Promise.resolve(jsonResponse(200, savedQuery));
+    }
+
+    return new Promise<Response>(() => undefined);
+  });
+
+  vi.stubGlobal('fetch', fetchMock);
 }
 
 /**
@@ -321,6 +394,70 @@ describe('the query id the page is handed', () => {
     // Reported once, naming the attribute, so a page carrying several of them says which one is wrong.
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
     expect(consoleErrorSpy.mock.calls[0][0]).toContain(QUERY_ID_ATTRIBUTE);
+  });
+});
+
+describe('the identity a save adopts', () => {
+  it('writes the created calendar\'s id back into the attribute the host read', async () => {
+    stubSaveApi();
+
+    // The markup a calendar that was never saved carries: the empty JSON string, which the host reads as
+    // "no saved calendar" and the page starts from.
+    const element = createHost({ [QUERY_ID_ATTRIBUTE]: '""' });
+
+    connect(element);
+
+    const mountNode = mountNodeOf(element);
+
+    await waitFor(() => expect(mountNode.childElementCount).toBeGreaterThan(0));
+
+    // The page offers to store the unsaved calendar under a name, which is the one write that gives this
+    // element an identity it did not have.
+    const settingsButton = await waitFor(() => {
+      const button = element.querySelector<HTMLElement>(`#${SETTINGS_BUTTON_ID}`);
+
+      if (button === null) {
+        throw new Error('the page rendered no settings button');
+      }
+
+      return button;
+    });
+
+    fireEvent.click(settingsButton);
+    fireEvent.click(await screen.findByText(SAVE_ENTRY_KEY));
+
+    const nameField = await waitFor(() => {
+      const field = document.getElementById(SAVE_MODAL_NAME_ID);
+
+      if (!(field instanceof HTMLInputElement)) {
+        throw new Error('the save dialog did not open');
+      }
+
+      return field;
+    });
+
+    expect(element.getAttribute(QUERY_ID_ATTRIBUTE)).toBe('""');
+
+    fireEvent.change(nameField, { target: { value: SAVED_QUERY_NAME } });
+
+    const submitButton = await waitFor(() => {
+      const button = nameField.closest('form')?.querySelector('button[type="submit"]');
+
+      if (!(button instanceof HTMLButtonElement)) {
+        throw new Error('the save dialog rendered no submit button');
+      }
+
+      return button;
+    });
+
+    fireEvent.click(submitButton);
+
+    // The element describes the calendar the page shows: the host read the attribute once, at mount, so
+    // without this write the attribute would keep naming the empty calendar until a reload.
+    await waitFor(
+      () => expect(element.getAttribute(QUERY_ID_ATTRIBUTE)).toBe(JSON.stringify(SAVED_QUERY_ID)),
+    );
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 });
 

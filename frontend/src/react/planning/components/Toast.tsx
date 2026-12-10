@@ -32,7 +32,7 @@ import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { useI18n } from '../i18n/useI18n';
 import { isHalApiError, messageFor } from '../api/errors';
 
-export type ToastType = 'success' | 'error';
+export type ToastType = 'success' | 'error' | 'info';
 
 export interface ToastMessage {
   id:number;
@@ -53,6 +53,13 @@ export interface ToastApi {
 
   /** A refusal, with the field messages the API returned alongside its headline. */
   showError(message:string, fieldErrors?:string[]):void;
+
+  /**
+   * A notice: a message the user has to read but nothing failed.
+   *
+   * This is the Angular toaster's `addNotice`, which renders `.op-toast.-info`.
+   */
+  showNotice(message:string):void;
 
   /** A rejection of any shape, mapped to the API message or to `fallback`. */
   showApiError(error:unknown, fallback?:string):void;
@@ -126,6 +133,10 @@ export function ToastProvider({ children }:ToastProviderProps):ReactElement {
     push(message, 'error', fieldErrors);
   }, [push]);
 
+  const showNotice = useCallback((message:string):void => {
+    push(message, 'info');
+  }, [push]);
+
   const showApiError = useCallback((error:unknown, fallback = ''):void => {
     const message = messageFor(error, fallback);
 
@@ -145,9 +156,9 @@ export function ToastProvider({ children }:ToastProviderProps):ReactElement {
   // provider's own state change and can safely list `useToast()`'s result in a dependency array.
   const api = useMemo<ToastApi>(
     () => ({
-      show, showSuccess, showError, showApiError, dismiss,
+      show, showSuccess, showError, showNotice, showApiError, dismiss,
     }),
-    [show, showSuccess, showError, showApiError, dismiss],
+    [show, showSuccess, showError, showNotice, showApiError, dismiss],
   );
 
   return (
@@ -198,8 +209,8 @@ interface ToastItemProps {
 }
 
 /**
- * One toast, in the markup the recorded feature specs select on: `.op-toast` with its `-success`
- * or `-error` modifier, the content region that announces the message, the field messages of a
+ * One toast, in the markup the recorded feature specs select on: `.op-toast` with its `-success`,
+ * `-error` or `-info` modifier, the content region that announces the message, the field messages of a
  * refusal, and a close control that removes the node instead of hiding it.
  *
  * The message and every field message are rendered as text children, so an API or user supplied

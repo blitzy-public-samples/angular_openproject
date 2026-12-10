@@ -177,7 +177,7 @@ function formTarget(query?:HalResourceShape):string {
  */
 function formRequestBody(options:SaveQueryOptions):Record<string, unknown> {
   const body:Record<string, unknown> = {
-    name: options.name ?? textField(options.query, 'name') ?? FORM_PLACEHOLDER_NAME,
+    name: options.name ?? nameOf(options.query) ?? FORM_PLACEHOLDER_NAME,
   };
 
   const projectHref = findLink(options.query, 'project')?.href;
@@ -278,7 +278,7 @@ function writeTarget(form:HalResourceShape, query:HalResourceShape|undefined, cr
 function saveBody(form:HalResourceShape, options:SaveQueryOptions, creating:boolean):Record<string, unknown> {
   const payload = extractEmbedded<Record<string, unknown>>(form, 'payload');
   const body:Record<string, unknown> = { ...payload };
-  const name = options.name ?? textField(payload, 'name');
+  const name = options.name ?? nameOf(payload);
 
   if (name !== undefined) {
     body.name = name;
@@ -338,11 +338,17 @@ function fieldOf(resource:unknown):Record<string, unknown> {
   return (resource ?? {}) as Record<string, unknown>;
 }
 
-/** A non-empty string field of a document, or `undefined` when it carries none. */
-function textField(resource:unknown, key:string):string|undefined {
-  const value = fieldOf(resource)[key];
+/**
+ * The name a document carries, when it carries that property at all — an emptied name included.
+ *
+ * The toolbar title writes the name it was left with, and clearing the field is a name the user chose
+ * to store: the empty string therefore has to reach the form and the write, rather than being read as
+ * an absence and replaced by the placeholder the form needs from a query that has no name yet.
+ */
+function nameOf(resource:unknown):string|undefined {
+  const value = fieldOf(resource).name;
 
-  return typeof value === 'string' && value !== '' ? value : undefined;
+  return typeof value === 'string' ? value : undefined;
 }
 
 /** A boolean field of a document, or `undefined` when it carries none. */

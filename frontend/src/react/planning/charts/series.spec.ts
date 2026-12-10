@@ -140,6 +140,10 @@ const chartData = (series:unknown[], nonWorkingIntervals:unknown[] = [], step:'d
 
 const point = (x:string, y:number) => ({ x, y });
 
+// A tick the producer sampled but recorded no value at. The payload allows it, and chart.js leaves
+// the line open across it, so it is a shape the charts draw rather than refuse.
+const gap = (x:string) => ({ x, y: null });
+
 const bothSeries = () => [
   { id: 'created', label: 'Created', data: [point('2026-10-12T09:00:00.000Z', 2)] },
   { id: 'resolved', label: 'Resolved', data: [point('2026-10-12T09:00:00.000Z', 1)] },
@@ -188,6 +192,7 @@ function optionsFor(
   data:SeriesChartData<SeriesKey>,
   series:ChartSeries<SeriesKey|NonWorkingKey>[],
   style:Record<SeriesKey|NonWorkingKey, SeriesStyle<SeriesKey>>,
+  onToggleSeries?:(id:SeriesKey|NonWorkingKey) => void,
 ):ChartOptions<'line'> {
   return buildLineChartOptions({
     data,
@@ -198,6 +203,7 @@ function optionsFor(
     interaction: { mode: 'index', intersect: false },
     zone: ZONE,
     formatDate: (iso:string) => `date:${iso}`,
+    onToggleSeries,
   });
 }
 
@@ -283,6 +289,17 @@ describe('yAxisMaximum', () => {
 
   it('has no maximum when no series carries a point', () => {
     expect(yAxisMaximum(seriesFor(parsed<SeriesKey>([], WEEKEND)))).toBeUndefined();
+  });
+
+  // A gap is no value to keep clear of the top of the plot area, so it is left out of the maximum
+  // rather than read as one -- and a payload that is nothing but gaps has none at all.
+  it.each<[string, unknown[], number|undefined]>([
+    ['leaves a gap out of the highest value', [gap('2026-10-12T09:00:00.000Z'), point('2026-10-12T10:00:00.000Z', 3)], 3 * Y_AXIS_HEADROOM],
+    ['has no maximum when every point is a gap', [gap('2026-10-12T09:00:00.000Z')], undefined],
+  ])('%s', (_name, data, expected) => {
+    const series = seriesFor(parsed<SeriesKey>([{ id: 'created', label: 'Created', data }]));
+
+    expect(yAxisMaximum(series)).toBe(expected);
   });
 });
 
@@ -527,16 +544,125 @@ describe('buildLineChartOptions', () => {
   });
 });
 
+// Which series are drawn is the caller's state, and the datasets it hands over state it, so a click on
+// the legend chart.js draws is reported to the caller rather than acted on here: a chart that hid the
+// series itself as well would be a second owner of one fact, and its own view of the drawing would
+// disagree with the control beside it until one of them was pressed again.
+describe('a legend entry a reader clicks', () => {
+  // Chart.js is handed a canvas it measures, and the spec page carries none: one is parsed rather
+  // than written into the document, adopted for the length of the example and removed with it.
+  // Every chart built here is destroyed in turn, so one example cannot leak into the next.
+  const liveCharts:Chart[] = [];
+  const liveCanvases:HTMLCanvasElement[] = [];
+
+  beforeAll(() => {
+    Chart.register(...registerables);
+  });
+
+  afterEach(() => {
+    liveCharts.splice(0).forEach((chart) => chart.destroy());
+    liveCanvases.splice(0).forEach((canvas) => canvas.remove());
+  });
+
+  function canvasForChart():HTMLCanvasElement {
+    const parsedDocument = new DOMParser().parseFromString('<canvas width="480" height="320"></canvas>', 'text/html');
+
+    return document.body.appendChild(document.adoptNode(parsedDocument.querySelector('canvas')!));
+  }
+
+  // The click chart.js hands a legend entry to, as the chart resolved it: the one this module installs
+  // where the caller reports the click, and chart.js's own default where it does not. The entry clicked
+  // is all a click reads of it -- the dataset it stands for, by its place among the datasets, which is
+  // how chart.js addresses the series it draws.
+  type LegendClick = (event:unknown, item:LegendItem, legend:unknown) => void;
+
+  function chartFor(
+    onToggleSeries?:(id:SeriesKey|NonWorkingKey) => void,
+  ) {
+    const data = parsed<SeriesKey>(bothSeries(), WEEKEND);
+    const series = seriesFor(data);
+    const canvas = canvasForChart();
+    // Chart.js types the instance by the points it holds, while the spec reads the ambient `Chart` the
+    // legend's callback is handed, so the widening is the one chart.js itself performs.
+    const chart = new Chart(canvas, {
+      type: 'line',
+      data: { datasets: buildDatasets(series, SERIES_STYLE) },
+      options: optionsFor(data, series, SERIES_STYLE, onToggleSeries),
+    }) as unknown as Chart;
+
+    liveCharts.push(chart);
+    liveCanvases.push(canvas);
+
+    const { legend } = chart.options.plugins as unknown as { legend?:{ onClick?:LegendClick } };
+    const { onClick } = legend ?? {};
+
+    if (onClick === undefined) {
+      throw new Error('the chart resolved no legend click');
+    }
+
+    return {
+      chart,
+      click: (datasetIndex:number) => onClick.call(legend, {}, { datasetIndex } as LegendItem, { chart }),
+    };
+  }
+
+  it('reports the series clicked to the caller and draws nothing differently itself', () => {
+    const onToggleSeries = vi.fn<(id:SeriesKey|NonWorkingKey) => void>();
+    const { chart, click } = chartFor(onToggleSeries);
+
+    click(1);
+
+    // The datasets the chart was handed are [created, resolved, non-working-days], so the entry in the
+    // middle is the resolved series, and it is still drawn: the chart hid nothing of its own.
+    expect(onToggleSeries).toHaveBeenCalledTimes(1);
+    expect(onToggleSeries).toHaveBeenCalledWith('resolved');
+    expect([0, 1, 2].map((datasetIndex) => chart.isDatasetVisible(datasetIndex))).toEqual([true, true, true]);
+  });
+
+  // The stand-in for the non-working days is a series like the rest: its legend entry is one a reader
+  // switches off, and it is named by the id the charts themselves name it by.
+  it('reports the non-working days by the id the charts give them', () => {
+    const onToggleSeries = vi.fn<(id:SeriesKey|NonWorkingKey) => void>();
+
+    chartFor(onToggleSeries).click(2);
+
+    expect(onToggleSeries).toHaveBeenCalledWith(NON_WORKING_KEY);
+  });
+
+  // A chart that reports nothing to its legend leaves the toggle exactly where it was: chart.js hides
+  // the dataset itself, which is the behaviour every chart of this module had before the caller could
+  // report the click.
+  it('leaves chart.js its own toggle where the caller reports nothing', () => {
+    const data = parsed<SeriesKey>(bothSeries(), WEEKEND);
+    const series = seriesFor(data);
+    const { plugins } = optionsFor(data, series, SERIES_STYLE);
+
+    expect(plugins?.legend).not.toHaveProperty('onClick');
+
+    const { chart, click } = chartFor();
+
+    click(0);
+
+    // Chart.js keeps the visibility it toggled on the dataset's metadata rather than in the datasets
+    // themselves, which is how it draws the series and how `isDatasetVisible` reports it.
+    expect(chart.isDatasetVisible(0)).toBe(false);
+    expect(chart.isDatasetVisible(1)).toBe(true);
+  });
+});
+
 describe('tooltipLabel', () => {
-  const item = (y:number|undefined, label?:string):TooltipItem<'line'> => ({
+  const item = (y:number|null|undefined, label?:string):TooltipItem<'line'> => ({
     parsed: { y },
     dataset: label === undefined ? {} : { label },
   } as unknown as TooltipItem<'line'>);
 
   // Values divided across working days carry a fraction; counts and story points do not.
-  it.each<[string, number|undefined, string]>([
+  it.each<[string, number|null|undefined, string]>([
     ['reports a divided value to one fraction digit', 5.25, 'Story points: 5.3'],
     ['leaves a whole count whole', 8, 'Story points: 8'],
+    // A gap carries no value to read, and reads as zero rather than as an empty label: the tooltip
+    // says the same thing here as it did before a null y could reach it.
+    ['leaves a gap without a value at zero', null, 'Story points: 0'],
   ])('%s', (_name, y, expected) => {
     expect(tooltipLabel(item(y, 'Story points'))).toBe(expected);
   });
@@ -619,6 +745,28 @@ describe('closingValuesPerDay', () => {
 
     expect(closingValuesPerDay(series, ZONE).map(({ label }) => label)).toEqual(['Created', 'Resolved']);
   });
+
+  // A gap is not a value the day closed at: the day it falls on is left to the points that have
+  // one, and a series whose every point is a gap speaks for no day at all, so it is left out.
+  it('leaves a gapped day to the series that closed it and drops a series that closed none', () => {
+    const series = [
+      {
+        id: 'remaining',
+        label: 'Story points',
+        data: [gap('2026-10-12T23:59:59.999Z'), point('2026-10-13T23:59:59.999Z', 3)],
+      },
+      {
+        id: 'guideline',
+        label: 'Guideline',
+        data: [gap('2026-10-12T23:59:59.999Z'), gap('2026-10-13T23:59:59.999Z')],
+      },
+    ];
+
+    const [remaining, ...closedNothing] = closingOf(ZONE, series);
+
+    expect([...remaining.byDay]).toEqual([['2026-10-13', 3]]);
+    expect(closedNothing).toEqual([]);
+  });
 });
 
 describe('spokenDays', () => {
@@ -651,6 +799,29 @@ describe('spokenDays', () => {
   // A day none of the series reached is not announced at all.
   it('announces nothing when no series closes a day', () => {
     expect(spokenDays([], translator, 'en')).toBe('');
+  });
+
+  // A day every series left a gap on is not announced either, and it does not count towards the
+  // numbering of the days that are: the gap is no number to read out.
+  it('does not announce a day every series left a gap on', () => {
+    const series = [
+      {
+        id: 'remaining',
+        label: 'Story points',
+        data: [point('2026-10-12T23:59:59.999Z', 8), gap('2026-10-13T23:59:59.999Z')],
+      },
+      {
+        id: 'guideline',
+        label: 'Guideline',
+        data: [point('2026-10-12T23:59:59.999Z', 8), gap('2026-10-13T23:59:59.999Z')],
+      },
+    ];
+
+    expect(spokenDays(closingOf(series), translator, 'en')).toBe(spokenDay(
+      1,
+      spokenValue('Story points', 8),
+      spokenValue('Guideline', 8),
+    ));
   });
 });
 
@@ -696,6 +867,27 @@ describe('parseSeriesChartData', () => {
     });
   });
 
+  // A gap is a shape the parser accepts, and the point is kept as it arrived: chart.js breaks the
+  // line there, so the series still counts as something to draw rather than as an empty chart.
+  it('reads a payload holding a gap as something it can still draw', () => {
+    const data = parseSeriesChartData<SeriesKey>(chartData([{
+      id: 'created',
+      label: 'Created',
+      data: [
+        point('2026-10-12T09:00:00.000Z', 2),
+        gap('2026-10-12T10:00:00.000Z'),
+        point('2026-10-12T11:00:00.000Z', 1),
+      ],
+    }]));
+
+    expect(data.series[0].data).toEqual([
+      point('2026-10-12T09:00:00.000Z', 2),
+      gap('2026-10-12T10:00:00.000Z'),
+      point('2026-10-12T11:00:00.000Z', 1),
+    ]);
+    expect(seriesHasData(seriesFor(data))).toBe(true);
+  });
+
   // Every field these charts read is checked, because a payload missing one of them fails deep in
   // chart.js instead, where nothing left can name the field that was wrong.
   it.each<[string, string]>([
@@ -719,6 +911,11 @@ describe('parseSeriesChartData', () => {
     ])],
     ['holds a point whose y is not a number', chartData([
       { id: 'created', label: 'Created', data: [{ x: '2026-10-12T09:00:00.000Z', y: '2' }] },
+    ])],
+    // A gap is written as a `null` the producer recorded; a point that carries no `y` at all is a
+    // broken payload rather than a gap, and stays refused.
+    ['holds a point with no y at all', chartData([
+      { id: 'created', label: 'Created', data: [{ x: '2026-10-12T09:00:00.000Z' }] },
     ])],
     ['holds a non-working interval with no from', chartData(bothSeries(), [{ to: WEEKEND[0].to }])],
     ['holds a non-working interval with no to', chartData(bothSeries(), [{ from: WEEKEND[0].from }])],

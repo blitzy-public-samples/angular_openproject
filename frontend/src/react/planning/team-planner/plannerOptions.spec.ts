@@ -26,11 +26,11 @@
 //++
 
 import type { CalendarOptions } from '@fullcalendar/core';
-import allLocales from '@fullcalendar/core/locales-all';
 import interactionPlugin from '@fullcalendar/interaction';
 import resourceTimelinePlugin from '@fullcalendar/resource-timeline';
 
 import { NON_WORKING_DAY_CLASS } from '../calendar/calendarOptions';
+import { FULL_CALENDAR_LOCALES } from '../i18n/fullCalendarLocales';
 import * as plannerOptionsModule from './plannerOptions';
 import {
   DEFAULT_PLANNER_VIEW,
@@ -132,7 +132,7 @@ function buildInput(overrides:Partial<PlannerOptionsInput> = {}):PlannerOptionsI
   return {
     views: createPlannerViewOptions(recordingTranslator().t, toFullCalendarHiddenDays(SATURDAY_AND_SUNDAY_OFF)),
     locale: 'en',
-    locales: allLocales,
+    locales: FULL_CALENDAR_LOCALES,
     nonWorkingDays: SATURDAY_AND_SUNDAY_OFF,
     ...overrides,
   };
@@ -389,7 +389,7 @@ describe('plannerOptions', () => {
       expect(Array.isArray(options.plugins)).toBe(true);
       expect(options.plugins).toHaveLength(2);
       expect(options.plugins).toEqual([resourceTimelinePlugin, interactionPlugin]);
-      expect(options.locales).toBe(allLocales);
+      expect(options.locales).toBe(FULL_CALENDAR_LOCALES);
       expect(options.locale).toBe('en');
       expect(options.selectable).toBe(true);
       expect(options.headerToolbar).toEqual({ left: '', center: 'title', right: 'prev,next today' });

@@ -38,10 +38,15 @@ import type { NavigationPort } from '../query/useUrlState';
 export const TEAM_PLANNER_SELECT_DATE_EVENT = 'teamPlannerSelectDate';
 
 /**
- * What the event carries: the assignee the slot belongs to, as a principals `href`, and the dates of
- * the clicked slot in `YYYY-MM-DD`.
+ * What the event carries: the assignee the slot belongs to, and the dates of the clicked slot in
+ * `YYYY-MM-DD`.
+ *
+ * The event may name the assignee either by its principals `href` or by handing over the principal
+ * reference the planner's own lanes and assignee lists carry, so `assignee` is read from both and
+ * held as the `href`.
  */
 export interface TeamPlannerSelectDateDetail {
+  /** The principals `href` of the lane the slot belongs to, and `''` when the event names none. */
   assignee:string;
   start:string;
   end:string;
@@ -55,6 +60,27 @@ export interface UseTeamPlannerSelectDateOptions {
 
 function isFilledString(value:unknown):value is string {
   return typeof value === 'string' && value !== '';
+}
+
+/**
+ * The principals `href` an event's assignee names, and `''` when it names none.
+ *
+ * A dispatcher names the assignee in one of two ways: as the principals `href` itself, or as the
+ * principal reference the planner's own lanes and assignee lists carry (`{ id, name, href }`). Both
+ * address the same principal, so both are read; anything else is an event that names no assignee.
+ */
+function readAssigneeHref(assignee:unknown):string {
+  if (isFilledString(assignee)) {
+    return assignee;
+  }
+
+  if (typeof assignee !== 'object' || assignee === null) {
+    return '';
+  }
+
+  const { href } = assignee as Record<string, unknown>;
+
+  return isFilledString(href) ? href : '';
 }
 
 /**
@@ -79,7 +105,7 @@ function readDetail(event:Event):TeamPlannerSelectDateDetail | undefined {
   // An assignee that was not sent leaves the work package unassigned; the split create form reads
   // an empty `assignee_href` as "no prefill".
   return {
-    assignee: isFilledString(assignee) ? assignee : '',
+    assignee: readAssigneeHref(assignee),
     start,
     end,
   };

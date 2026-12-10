@@ -34,7 +34,7 @@
 // The fixtures are the ones the Angular chart's spec holds, so these examples pin the behaviour that
 // chart had rather than describing new behaviour.
 
-import { cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { createElement } from 'react';
 import { Chart } from 'chart.js';
 import type { ChartDataset, LegendItem } from 'chart.js';
@@ -61,12 +61,19 @@ const NO_DATA_TITLE = 'No data';
 const DAY_TEMPLATE = 'Day {{day}}: {{values}}';
 const VALUE_TEMPLATE = '{{label}}: {{value}}';
 
+// The two utterance keys the description is composed of: the value a series closed a day at, and the
+// day that groups the values. A case asserts the keys and the options they were filled with rather
+// than the sentence a locale file makes of them, so that the copy is free to change and a divergence
+// from it cannot pass.
+const VALUE_KEY = 'js.burndown_chart.chart_value';
+const DAY_KEY = 'js.burndown_chart.chart_day';
+
 const TEMPLATES:Record<string, string> = {
   'js.created_resolved_chart.work_packages': Y_AXIS_TITLE,
   'js.sprint_charts.non_working_day': NON_WORKING_LABEL,
   'js.label_no_data': NO_DATA_TITLE,
-  'js.burndown_chart.chart_day': DAY_TEMPLATE,
-  'js.burndown_chart.chart_value': VALUE_TEMPLATE,
+  [DAY_KEY]: DAY_TEMPLATE,
+  [VALUE_KEY]: VALUE_TEMPLATE,
 };
 
 /** Fills a stub template's `{{placeholder}}`s the way the application's translator fills them. */
@@ -79,6 +86,27 @@ const tMock = vi.fn((key:string, options:Record<string, string|number> = {}) => 
 
   return template === undefined ? key : interpolate(template, options);
 });
+
+/** One call the description made: the key it asked for, the options it filled in, the words it got. */
+interface Utterance {
+  key:string;
+  options:Record<string, string|number>;
+  said:string;
+}
+
+/**
+ * The calls the description composed its utterance from, in the order it made them. The other keys
+ * the chart reads as it mounts say nothing about the description, and are left out.
+ */
+function utteranceCalls():Utterance[] {
+  return tMock.mock.calls
+    .map(([key, options], index) => ({
+      key,
+      options: options ?? {},
+      said: String(tMock.mock.results[index]?.value),
+    }))
+    .filter(({ key }) => key === VALUE_KEY || key === DAY_KEY);
+}
 
 // The theme's properties, which every colour the chart paints is read from. A chart drawn without
 // them falls back to the module's own colours, which is what a case then finds instead of the
@@ -154,12 +182,16 @@ function payload(
   });
 }
 
-/** Mounts the chart on the page context a planning view supplies. */
-function renderChart(chartData:string, context:PageContext = PAGE_CONTEXT) {
+/** Mounts the chart on the page context a planning view supplies, and the inputs the view hands it. */
+function renderChart(
+  chartData:string,
+  context:PageContext = PAGE_CONTEXT,
+  formats:{ dateFormat?:string; timeFormat?:string } = {},
+) {
   return render(createElement(
     PageContextProvider,
     { value: context },
-    createElement(CreatedResolvedChart, { chartData }),
+    createElement(CreatedResolvedChart, { chartData, ...formats }),
   ));
 }
 
@@ -241,6 +273,39 @@ function referenced(canvas:HTMLCanvasElement, attribute:string):HTMLElement {
   }
 
   return element;
+}
+
+/** The group of controls standing beside the canvas, which carries the chart's own name. */
+function controlsOf(container:HTMLElement):HTMLElement {
+  const group = container.querySelector<HTMLElement>('[role="group"]');
+
+  if (group === null) {
+    throw new Error('the chart offered no controls');
+  }
+
+  return group;
+}
+
+/** The buttons of that group, which is where a reader without a pointer reaches the legend. */
+function buttonsOf(group:HTMLElement):HTMLButtonElement[] {
+  return Array.from(group.querySelectorAll<HTMLButtonElement>('button'));
+}
+
+/** The points the tooltip reports, by the series they belong to and their place in it. */
+function activePointsOf(chart:Chart):{ datasetIndex:number, index:number }[] {
+  return (chart.tooltip?.getActiveElements() ?? []).map(({ datasetIndex, index }) => ({ datasetIndex, index }));
+}
+
+/**
+ * Presses a key on the canvas the way a browser delivers it, and reports whether the chart took the
+ * key rather than leaving it to the page.
+ */
+function press(canvas:HTMLCanvasElement, key:string):boolean {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+
+  fireEvent(canvas, event);
+
+  return event.defaultPrevented;
 }
 
 /** chart.js calls a tick's formatter with the scale as its receiver; this chart's reads no `this`. */
@@ -421,17 +486,49 @@ describe('a payload the chart can draw', () => {
     // browser's own zone.
     expect(callback(Date.parse('2026-10-16T18:30:00.000Z'))).toBe('10/17/2026');
   });
+
+  // The instance's own formats, which the Angular chart read through the timezone service: an
+  // instance configured for DD.MM.YYYY read its axis in that spelling, and one configuring nothing
+  // got the locale's 'L' from the same service, which is the text a chart without the input keeps.
+  it('names the axis in the date format the instance configures, and in the locale\'s own when it configures none', () => {
+    const configured = renderChart(payload(bothSeries()), PAGE_CONTEXT, { dateFormat: 'DD.MM.YYYY' });
+    const { callback: configuredTick } = scaleOptionsOf(chartOf(configured.container), 'x').ticks as {
+      callback:TickFormatter;
+    };
+
+    expect(configuredTick(Date.parse('2026-10-17T00:00:00.000Z'))).toBe('17.10.2026');
+
+    const locale = renderChart(payload(bothSeries()));
+    const { callback: localeTick } = scaleOptionsOf(chartOf(locale.container), 'x').ticks as {
+      callback:TickFormatter;
+    };
+
+    expect(localeTick(Date.parse('2026-10-17T00:00:00.000Z'))).toBe('10/17/2026');
+  });
 });
 
-// The picture is never the only reading of it: the canvas is named, and described from inside
-// itself, so that the description travels with the canvas wherever it goes.
+// The picture is never the only reading of it: the canvas is named for the series it counts, and
+// described from inside itself, so that the description travels with the canvas wherever it goes.
 describe('the reading it offers a reader who cannot see the canvas', () => {
-  it('names the canvas as the image of the work packages it counts', () => {
+  it('names the canvas for the two series it counts rather than for the axis they are counted in', () => {
     const { container } = renderWith(bothSeries());
     const canvas = canvasOf(container);
 
     expect(canvas).toHaveAttribute('role', 'img');
-    expect(canvas).toHaveAttribute('aria-label', Y_AXIS_TITLE);
+    // The payload's own labels, which Rails translated, joined into the name of the picture.
+    expect(canvas).toHaveAttribute('aria-label', `${CREATED_LABEL} / ${RESOLVED_LABEL}`);
+    // That name is the series', not the unit: the axis title says what is counted, and stays on the
+    // axis, where a reader looking for the reading of the values finds it.
+    expect(canvas).not.toHaveAttribute('aria-label', Y_AXIS_TITLE);
+    expect(scaleOptionsOf(chartOf(container), 'y').title).toEqual(expect.objectContaining({ text: Y_AXIS_TITLE }));
+  });
+
+  it('names the canvas after the series a payload carries, leaving the non-working days out of its name', () => {
+    const { container } = renderWith([resolved()], WEEKEND);
+
+    // One series, so one label: the stand-in the non-working days join the legend with is not a
+    // series the chart counts, and naming the canvas after it would tell a reader it does.
+    expect(canvasOf(container)).toHaveAttribute('aria-label', RESOLVED_LABEL);
   });
 
   it('describes the canvas from inside it, a day at a time and series by series', () => {
@@ -443,8 +540,105 @@ describe('the reading it offers a reader who cannot see the canvas', () => {
     // description and where it stays out of the way of a browser that can draw.
     expect(canvas).toContainElement(description);
     expect(description.tagName).toBe('SPAN');
-    // The days in order, and within a day the series in the order the legend reads them.
-    expect(description.textContent).toBe('Day 1: Created: 2, Resolved: 1; Day 2: Created: 3, Resolved: 4');
+
+    // What the utterance is composed of rather than how a locale file spells it: the keys asked for
+    // and the options each was filled with, in the order they were asked. A day's `values` is the
+    // words its own `chart_value` calls produced, joined -- read off the stub's answers rather than
+    // spelled out here, so that a harmless change to the shipped copy fails nothing and a divergence
+    // from it still cannot pass.
+    const utterance = utteranceCalls();
+
+    expect(utterance.map(({ key, options }) => [key, options])).toEqual([
+      [VALUE_KEY, { label: CREATED_LABEL, value: '2' }],
+      [VALUE_KEY, { label: RESOLVED_LABEL, value: '1' }],
+      [DAY_KEY, { day: 1, values: `${utterance[0].said}, ${utterance[1].said}` }],
+      [VALUE_KEY, { label: CREATED_LABEL, value: '3' }],
+      [VALUE_KEY, { label: RESOLVED_LABEL, value: '4' }],
+      [DAY_KEY, { day: 2, values: `${utterance[3].said}, ${utterance[4].said}` }],
+    ]);
+
+    // The name the canvas carries is spoken first, so what names the picture and what describes it
+    // agree on which chart this is.
+    expect(canvas).toHaveAttribute('aria-label', `${CREATED_LABEL} / ${RESOLVED_LABEL}`);
+    expect(description.textContent?.startsWith(`${CREATED_LABEL} / ${RESOLVED_LABEL}. `)).toBe(true);
+  });
+});
+
+// The legend of a canvas is a picture, and its tooltip is a picture of a pointer: neither has a
+// keyboard path of its own. The buttons standing beside the canvas and the keys spread onto it are
+// that path, and neither changes the drawing they act on.
+describe('the controls standing beside the canvas', () => {
+  it('offers one button per legend entry, in the legend order, reporting whether its series is drawn', () => {
+    const { container } = renderWith(bothSeries(), WEEKEND);
+    const group = controlsOf(container);
+
+    // The chart's own name names the group too, which is what tells a reader which chart these
+    // controls belong to.
+    expect(group).toHaveAttribute('aria-label', `${CREATED_LABEL} / ${RESOLVED_LABEL}`);
+    expect(buttonsOf(group).map((button) => button.textContent))
+      .toEqual([CREATED_LABEL, RESOLVED_LABEL, NON_WORKING_LABEL]);
+    expect(buttonsOf(group).map((button) => button.getAttribute('aria-pressed'))).toEqual(['true', 'true', 'true']);
+  });
+
+  it('takes a click on the legend the chart draws through the same state as its control', () => {
+    const { container } = renderWith(bothSeries());
+    const chart = chartOf(container);
+    const legend = chart.legend;
+    const [createdButton] = buttonsOf(controlsOf(container));
+    const entry = legend?.legendItems?.find((item) => item.text === CREATED_LABEL);
+
+    // The swatch the chart draws and the control beside it are two surfaces of one fact: the swatch
+    // reports its click to the state the control reads, so neither can hide a series the other still
+    // reports as drawn.
+    expect(entry).toBeDefined();
+
+    act(() => {
+      legend?.options.onClick.call(legend, {} as never, entry as never, legend);
+    });
+
+    expect(createdButton).toHaveAttribute('aria-pressed', 'false');
+    expect(chart.isDatasetVisible(0)).toBe(false);
+    expect(chart.isDatasetVisible(1)).toBe(true);
+  });
+
+  it('hides the series a button stands for, and reports it, until the button is pressed again', () => {
+    const { container } = renderWith(bothSeries());
+    const chart = chartOf(container);
+    const [createdButton] = buttonsOf(controlsOf(container));
+
+    expect(chart.isDatasetVisible(0)).toBe(true);
+
+    fireEvent.click(createdButton);
+
+    // The series is marked rather than taken out of the chart, so the legend the drawing offers still
+    // lists it while the drawing no longer shows it.
+    expect(chart.isDatasetVisible(0)).toBe(false);
+    expect(createdButton).toHaveAttribute('aria-pressed', 'false');
+
+    fireEvent.click(createdButton);
+
+    expect(chart.isDatasetVisible(0)).toBe(true);
+    expect(createdButton).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('leaves the canvas reachable from the keyboard, one arrow key reporting the point it walks to', () => {
+    const { container } = renderWith(bothSeries());
+    const canvas = canvasOf(container);
+    const chart = chartOf(container);
+
+    // The keys are an addition to the drawing rather than a change of it: the canvas stays the image
+    // it was, named and described as before.
+    expect(canvas.tabIndex).toBe(0);
+    expect(canvas).toHaveAttribute('role', 'img');
+    expect(canvas).toHaveAttribute('aria-label', `${CREATED_LABEL} / ${RESOLVED_LABEL}`);
+    expect(referenced(canvas, 'aria-describedby')).toBeInTheDocument();
+    // Nothing is reported until a key is pressed: the walk starts where the key points.
+    expect(activePointsOf(chart)).toEqual([]);
+
+    expect(press(canvas, 'ArrowRight')).toBe(true);
+
+    // Both series are counted at the same instants, so one step reports the first point of each.
+    expect(activePointsOf(chart)).toEqual([{ datasetIndex: 0, index: 0 }, { datasetIndex: 1, index: 0 }]);
   });
 });
 
@@ -489,10 +683,10 @@ describe('the chart instance it draws with', () => {
 
     view.unmount();
 
-    // The instance is released on the way out, by the hook that held it and by the chart component's
-    // own teardown, both of which reach the same chart: what this holds is that it was released
-    // rather than merely detached along with the canvas.
-    expect(destroySpy).toHaveBeenCalled();
+    // The chart component's own teardown is the one release: what this holds is that the instance was
+    // released exactly once -- not merely detached along with the canvas -- by the component that
+    // renders the canvas, no other owner reaching it a second time.
+    expect(destroySpy).toHaveBeenCalledTimes(1);
     // Nothing is left on the canvas for a later mount, or a later page, to find.
     expect(Chart.getChart(canvas)).toBeUndefined();
     expect(view.container.querySelector('canvas')).toBeNull();

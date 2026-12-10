@@ -37,6 +37,8 @@ import type { Mock } from 'vitest';
 const TURBO_STREAM = 'text/vnd.turbo-stream.html';
 const FLASH_CONTAINER_ID = 'primerized-flash-messages';
 const BANNER_TEXT = 'Could not save your changes because of conflicting modifications';
+const CSRF_TOKEN = 'test-csrf-token';
+const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 
 /**
  * A Turbo stream response, as `WorkPackagesController#show_conflict_flash_message` answers, in the
@@ -50,11 +52,31 @@ function streamResponse():Response {
   return new Response(stream, { status: 200, headers: { 'Content-Type': TURBO_STREAM } });
 }
 
+/**
+ * A server that answers nothing of its own and rejects only when the signal the client handed it
+ * aborts: the shape of a request that never comes back.
+ */
+function stallUntilAborted() {
+  return (_url:string, init:RequestInit) => new Promise<Response>((_resolve, reject) => {
+    init.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+  });
+}
+
 describe('conflict flash', () => {
+  let csrfMeta:HTMLMetaElement;
   let fetchMock:Mock;
   let basePathBefore:string;
 
   beforeEach(() => {
+    // The request travels through the api client, which signs it with the token this page holds; a
+    // meta tag left over from another case would sign this one with a value it never rendered.
+    document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
+
+    csrfMeta = document.createElement('meta');
+    csrfMeta.name = 'csrf-token';
+    csrfMeta.content = CSRF_TOKEN;
+    document.head.append(csrfMeta);
+
     document.body.innerHTML = `<div id="${FLASH_CONTAINER_ID}"></div>`;
     basePathBefore = window.appBasePath;
     window.appBasePath = '';
@@ -62,7 +84,16 @@ describe('conflict flash', () => {
     vi.stubGlobal('fetch', fetchMock);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // A case that arms fake timers must not hand them to the next one, nor to the wait below.
+    vi.useRealTimers();
+
+    // A stream a case handed Turbo but did not wait for performs a frame later, after it has left the
+    // case that caused it. It lives under the document element and appends into whichever flash region
+    // exists when it performs, so no case may end before its stream has performed.
+    await vi.waitUntil(() => document.querySelectorAll('turbo-stream').length === 0);
+
+    csrfMeta.remove();
     document.body.innerHTML = '';
     window.appBasePath = basePathBefore;
 
@@ -86,8 +117,10 @@ describe('conflict flash', () => {
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
 
-    expect(url).toBe(`${conflictFlashPath()}?scheme=danger`);
-    expect(init.headers).toEqual({ Accept: TURBO_STREAM });
+    // The address is the endpoint module's, and the request is the client's: the fragment type it
+    // asks for travels with the token the page holds, as every other request of this tree does.
+    expect(url).toBe(conflictFlashPath('danger'));
+    expect(init.headers).toMatchObject({ Accept: TURBO_STREAM, 'X-CSRF-Token': CSRF_TOKEN });
     // Turbo performs the stream it was handed; the banner is in the region once it has.
     await vi.waitFor(() => {
       expect(document.getElementById(FLASH_CONTAINER_ID)!.textContent).toContain(BANNER_TEXT);
@@ -97,9 +130,36 @@ describe('conflict flash', () => {
   it('builds the address from the deployment\'s base path', async () => {
     window.appBasePath = '/openproject';
 
-    await showConflictFlash();
+    await expect(showConflictFlash()).resolves.toBe(true);
 
-    expect(fetchMock).toHaveBeenCalledWith(`/openproject${conflictFlashPath()}?scheme=danger`, expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/openproject/work_packages/show_conflict_flash_message?scheme=danger',
+      expect.anything(),
+    );
+
+    // Turbo performs the stream a frame after it is handed to it; leaving that render in flight would
+    // land the banner in the region of whichever case runs next.
+    await vi.waitFor(() => {
+      expect(document.getElementById(FLASH_CONTAINER_ID)!.textContent).toContain(BANNER_TEXT);
+    });
+  });
+
+  it('reports a request that never answers, once the client stops waiting for it', async () => {
+    vi.useFakeTimers();
+    fetchMock.mockImplementation(stallUntilAborted());
+
+    const shown = showConflictFlash();
+
+    // Step past the client's own deadline without restating what it is: the transport has exactly one
+    // timer armed for it, so advancing until none is left means that deadline has fired.
+    for (let step = 0; step < 600 && vi.getTimerCount() > 0; step += 1) {
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+
+    // The caller's toast fallback is what reports a refused write, so a stalled request has to resolve
+    // rather than stay pending for the lifetime of the page.
+    await expect(shown).resolves.toBe(false);
+    expect(document.getElementById(FLASH_CONTAINER_ID)!.textContent).toBe('');
   });
 
   it('reports a failed request without rendering anything', async () => {

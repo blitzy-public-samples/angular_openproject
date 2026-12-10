@@ -233,39 +233,52 @@ interface Responses {
   schema?:unknown;
   /** The per-filter schema a row reads when the form published none for it. */
   row?:unknown;
-  /** Whether every read should fail instead of being answered. */
+  /** Whether the reads the panel makes should fail instead of being answered. */
   failing?:boolean;
 }
 
+/**
+ * Whether an address is one the panel and its rows legitimately read: the form the query document
+ * links to, asked for the way the replaced implementation asks for it, and the schema one applied
+ * filter publishes as its own `schema` relation. Those two are the whole inventory, so anything
+ * further is a stray request rather than a read a case intended (AAP 0.10.2).
+ */
+function onInventory(url:string, method:string):boolean {
+  return (url.startsWith(FORM_HREF) && method === 'POST') || url.startsWith(INSTANCE_SCHEMA_PREFIX);
+}
+
+/** A HAL document as the API answers one, so the double is a real `Response` the client reads. */
+function halResponse(document:unknown):Response {
+  return new Response(JSON.stringify(document), {
+    status: 200,
+    headers: { 'Content-Type': 'application/hal+json' },
+  });
+}
+
+/** The addresses a case reached outside the inventory, reported by `afterEach` below. */
+const outsideInventory:string[] = [];
+
 /** Answers the API reads the panel and its rows make, and fails them when asked to. */
 function respondWith({ schema = formOf([]), row = instanceSchemaOf(), failing = false }:Responses = {}) {
-  const mock = vi.fn((url:string, init?:RequestInit) => {
+  const mock = vi.fn((url:string, init?:RequestInit):Promise<Response> => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+
+    if (!onInventory(url, method)) {
+      // Rejected rather than answered: a request to an address the panel does not read must never be
+      // mistaken for the read a case asked to fail, so the two carry their own message and the case
+      // that made this one is failed below.
+      outsideInventory.push(`${method} ${url}`);
+
+      return Promise.reject(new Error(`the chrome requested an address outside its endpoints: ${method} ${url}`));
+    }
+
     if (failing) {
+      // The failure a case asks for, on an address the panel does read: the read itself rejects, as a
+      // read that cannot be completed does, instead of answering a status this endpoint never sends.
       return Promise.reject(new Error('the read failed'));
     }
 
-    const method = (init?.method ?? 'GET').toUpperCase();
-    let document:unknown;
-
-    if (url.startsWith(FORM_HREF) && method === 'POST') {
-      document = schema;
-    } else if (url.startsWith(INSTANCE_SCHEMA_PREFIX)) {
-      document = row;
-    }
-
-    if (document === undefined) {
-      return Promise.resolve({
-        ok: false,
-        status: 404,
-        text: () => Promise.resolve(''),
-      } as unknown as Response);
-    }
-
-    return Promise.resolve({
-      ok: true,
-      status: 200,
-      text: () => Promise.resolve(JSON.stringify(document)),
-    } as unknown as Response);
+    return Promise.resolve(halResponse(url.startsWith(FORM_HREF) ? schema : row));
   });
 
   vi.stubGlobal('fetch', mock);
@@ -388,9 +401,13 @@ describe('FilterContainer', () => {
     tMock.mockClear();
     vi.stubGlobal('I18n', { t: tMock, locale: 'en' });
     installCsrfToken();
+    outsideInventory.length = 0;
   });
 
   afterEach(() => {
+    const stray = outsideInventory.join(', ');
+    outsideInventory.length = 0;
+
     // Every case shares one browser page, so the trees it mounted and the meta tag it rendered are
     // removed here rather than left for the next case to count.
     cleanup();
@@ -398,6 +415,13 @@ describe('FilterContainer', () => {
     vi.unstubAllGlobals();
     delete (window as unknown as Record<string, unknown>)[PWNED_FLAG];
     document.querySelectorAll(CSRF_SELECTOR).forEach((node) => node.remove());
+
+    // Thrown rather than asserted, which the lint rules keep inside a case: a request to an address
+    // outside the panel's endpoints fails the case that made it, even where the panel turned the
+    // rejection into the toast it shows for a read it cannot complete.
+    if (stray !== '') {
+      throw new Error(`The panel requested an address outside its endpoints: ${stray}`);
+    }
   });
 
   it('renders the container alone while the panel is closed', async () => {

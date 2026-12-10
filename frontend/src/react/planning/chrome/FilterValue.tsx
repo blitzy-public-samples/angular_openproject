@@ -31,7 +31,7 @@ import {
 import type { ChangeEvent, ReactElement, RefCallback } from 'react';
 import { apiGet } from '../api/client';
 import { buildQueryString, sameOriginHref } from '../api/endpoints';
-import { extractCollection, findLink } from '../api/hal';
+import { asRecord, extractCollection, findLink, readField } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import { useI18n } from '../i18n/useI18n';
 import { useToast } from '../components/Toast';
@@ -895,7 +895,7 @@ function readFilterInstance(filter:HalResourceShape):FilterInstance {
 
   return {
     id,
-    name: readString(asRecord(filter), 'name') ?? id,
+    name: readField(asRecord(filter), 'name') ?? id,
     operator: operatorIdFromHref(operatorLink?.href),
     operatorTitle: operatorLink?.title ?? null,
     values,
@@ -933,7 +933,7 @@ function readValues(filter:HalResourceShape):{ values:string[]; titles:Record<st
 
   linked.forEach((entry) => {
     const link = asRecord(entry);
-    const id = lastSegment(readString(link, 'href'));
+    const id = lastSegment(readField(link, 'href'));
 
     if (id === '') {
       return;
@@ -941,7 +941,7 @@ function readValues(filter:HalResourceShape):{ values:string[]; titles:Record<st
 
     values.push(id);
 
-    const title = readString(link, 'title');
+    const title = readField(link, 'title');
 
     if (title !== undefined) {
       titles[id] = title;
@@ -1017,7 +1017,7 @@ function idsOf(detail:unknown):string[] {
         return typeof entry === 'string' ? entry : '';
       }
 
-      return readString(record, 'id') ?? readString(record, 'href') ?? '';
+      return readField(record, 'id') ?? readField(record, 'href') ?? '';
     })
     .filter((id) => id !== '');
 }
@@ -1074,7 +1074,7 @@ function readFilterSchema(document:unknown, operator:string):FilterSchema {
 
   return {
     operators,
-    valueType: readString(values, 'type') ?? null,
+    valueType: readField(values, 'type') ?? null,
     valueRequired: values !== undefined,
     allowedValues: readAllowedValues(values),
   };
@@ -1130,7 +1130,7 @@ function readAllowedValues(valuesSchema:Record<string, unknown>|undefined):Allow
     };
   }
 
-  const href = readString(asRecord(allowed), 'href');
+  const href = readField(asRecord(allowed), 'href');
 
   return href === undefined ? { kind: 'none' } : { kind: 'link', href };
 }
@@ -1138,9 +1138,9 @@ function readAllowedValues(valuesSchema:Record<string, unknown>|undefined):Allow
 /** Reads one published link as an option: its id from the href, its label from the title. */
 function readSelectOption(entry:unknown):SelectOption|undefined {
   const link = asRecord(entry);
-  const href = readString(link, 'href') ?? '';
+  const href = readField(link, 'href') ?? '';
   const id = decodeSegment(lastSegment(href));
-  const name = readString(link, 'title') ?? readString(link, 'name') ?? '';
+  const name = readField(link, 'title') ?? readField(link, 'name') ?? '';
 
   if (id === '') {
     return undefined;
@@ -1171,9 +1171,9 @@ function readCollectionOptions(document:unknown):SelectOption[] {
     .map((element) => {
       const record = asRecord(element);
       const self = asRecord(asRecord(record?._links)?.self);
-      const href = readString(self, 'href') ?? '';
-      const id = readString(record, 'id') ?? lastSegment(href);
-      const name = readString(record, 'name') ?? '';
+      const href = readField(self, 'href') ?? '';
+      const id = readField(record, 'id') ?? lastSegment(href);
+      const name = readField(record, 'name') ?? '';
 
       if (id === '') {
         return undefined;
@@ -1253,19 +1253,5 @@ function isCancellation(error:unknown):boolean {
   const name = asRecord(error)?.name;
 
   return name === 'AbortError';
-}
-
-/** The object view of a value, for reading a document whose shape is not known yet. */
-function asRecord(value:unknown):Record<string, unknown>|undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
-
-/** A string field of a document, or `undefined` when it carries anything else there. */
-function readString(record:Record<string, unknown>|undefined, key:string):string|undefined {
-  const value = record?.[key];
-
-  return typeof value === 'string' ? value : undefined;
 }
 

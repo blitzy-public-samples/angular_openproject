@@ -130,7 +130,7 @@ describe('team planner layout stylesheet', () => {
   });
 
   it('scopes every rule to the React team planner element', () => {
-    expect(rules.length).toBe(55);
+    expect(rules.length).toBe(63);
     expect(unscopedSelectorsOf(rules)).toEqual([]);
   });
 
@@ -173,6 +173,29 @@ describe('team planner layout stylesheet', () => {
 
     expect(card).toMatch(/display:\s*flex/);
     expect(card).toMatch(/background:\s*var\(--op-wp-single-card-bg-color\)/);
+  });
+
+  it('carries the add-existing pane states its component sheet declared', () => {
+    const loading = declarationsFor(`${HOST_TAG} .op-add-existing-pane--loading`);
+    const dragging = declarationsFor(`${HOST_TAG} .op-add-existing-pane--wp_dragging`);
+    const results = declarationsFor(`${HOST_TAG} .op-add-existing-pane--results`);
+    const thumb = declarationsFor(`${HOST_TAG} .op-add-existing-pane--results::-webkit-scrollbar-thumb`);
+
+    // The box a search in flight shows, and the source card of a drag: the two states the pane's own
+    // sheet drew and that a React mount would otherwise lose.
+    expect(loading).toMatch(/height:\s*85px/);
+    expect(loading).toMatch(/padding:\s*8px 16px/);
+    expect(loading).toMatch(/background:\s*white/);
+    expect(loading).toMatch(/border-radius:\s*5px/);
+    expect(dragging).toMatch(/opacity:\s*0\.2/);
+
+    // `@include styled-scroll-bar`, expanded: the results list scrolls with the styled bar the replaced
+    // pane gave it.
+    expect(results).toMatch(/overflow:\s*auto/);
+    expect(results).toMatch(/scrollbar-width:\s*thin/);
+    expect(thumb).toMatch(/background:\s*#DDDDDD/);
+    expect(declarationsFor(`${HOST_TAG} .op-add-existing-pane--results::-webkit-scrollbar`))
+      .toMatch(/width:\s*10px/);
   });
 
   it('applies those declarations to a mounted element in this browser', () => {

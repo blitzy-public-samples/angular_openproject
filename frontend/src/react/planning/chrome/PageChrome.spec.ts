@@ -43,13 +43,15 @@ import type { I18n } from 'i18n-js';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
-import { PageChrome } from './PageChrome';
+import { PageChrome, sectionKeyOf } from './PageChrome';
 import type { PageChromeProps, ViewPartition } from './PageChrome';
 import { ToastProvider } from '../components/Toast';
 import { PageContextProvider } from '../context/pageContext';
 import type { QueryProps } from '../query/useQueryProps';
+import type { UrlState } from '../query/useUrlState';
 import { QueryProvider } from '../state/QueryProvider';
 import type { HalResourceShape } from '../api/hal';
+import { API_V3_BASE } from '../api/endpoints';
 
 /** The container the page and its partition modifier are rendered on. */
 const CONTAINER_CLASS = 'work-packages-partitioned-query-space--container';
@@ -79,12 +81,28 @@ const SLOT_ID = 'slot';
 /** The notices a save reports, as the keys this spec's translator echoes. */
 const CREATE_NOTICE_KEY = 'js.notice_successful_create';
 const UPDATE_NOTICE_KEY = 'js.notice_successful_update';
+/**
+ * The locale keys the breadcrumb names the side menu's section by. They are the replaced page's own
+ * keys: this work reads them and adds none.
+ */
+const DEFAULT_SECTION_KEY = 'js.label_default_queries';
+const STARRED_SECTION_KEY = 'js.label_starred_queries';
+const GLOBAL_SECTION_KEY = 'js.label_global_queries';
+const CUSTOM_SECTION_KEY = 'js.label_custom_queries';
 /** The label of the project include's Apply action, which is how the spec presses it. */
 const APPLY_KEY = 'js.include_projects.apply';
 
 const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 /** A synthetic token: a spec never carries a real one, and only a string has to be there. */
 const CSRF_TOKEN = 'test-csrf-token';
+
+/**
+ * The document title Rails renders: the parts the layout joins, and the application name it reads from
+ * `meta[name="app_title"]`. The chrome replaces the first part and keeps the rest.
+ */
+const APP_TITLE = 'OpenProject';
+const TITLE_PARTS_SEPARATOR = ' | ';
+const APP_TITLE_META_SELECTOR = 'meta[name="app_title"]';
 
 const QUERY_FORM_URL = '/api/v3/queries/form';
 const QUERY_CREATE_URL = '/api/v3/queries';
@@ -96,7 +114,9 @@ const TEAM_PLANNER_VIEWS_URL = '/api/v3/views/team_planner';
  * A stored query: its name, the filters it applies and the form a save projects onto it.
  *
  * The filters are a top-level array of the document, as `QueryRepresenter#filters` renders them, and the
- * project filter publishes its values as links because it is a filter on records.
+ * project filter publishes its values as links because it is a filter on records. Every applied filter
+ * carries the operator link the filter instance representer publishes for it, which is the shape the
+ * chrome converts to settings when the page's URL carries none of its own.
  */
 const SAVED_QUERY = {
   id: '7',
@@ -110,13 +130,25 @@ const SAVED_QUERY = {
         values: [{ href: '/api/v3/projects/1' }, { href: '/api/v3/projects/2' }],
       },
     },
-    { values: ['t'], _links: { filter: { href: '/api/v3/queries/filters/status' } } },
+    {
+      values: [],
+      _links: {
+        filter: { href: '/api/v3/queries/filters/status' },
+        operator: { href: '/api/v3/queries/operators/o' },
+      },
+    },
   ],
   _links: { update: { href: QUERY_FORM_URL, method: 'post' } },
 } as HalResourceShape;
 
 /** A stored query holding no filter at all, which the panel opens without a row to read a schema for. */
 const BARE_QUERY = { id: '7', name: 'My calendar' } as HalResourceShape;
+
+/** The same stored query, favourited: the side menu files it under the starred section. */
+const STARRED_QUERY = { ...SAVED_QUERY, starred: true } as HalResourceShape;
+
+/** The same stored query, shared: the side menu files it under the global section. */
+const PUBLIC_QUERY = { ...SAVED_QUERY, public: true } as HalResourceShape;
 
 /**
  * A stored query carrying two applied filters, so the panel renders a row per filter: the planner hides
@@ -220,6 +252,28 @@ function stubCalendarFilterSchemas():void {
 
     if (url === QUERY_FORM_URL && method === 'POST') {
       return Promise.resolve(jsonResponse(200, CALENDAR_FILTER_FORM));
+    }
+
+    return Promise.reject(new Error(`the chrome requested an address outside its endpoints: ${method} ${url}`));
+  }));
+}
+
+/**
+ * Answers the two addresses the chrome reads while the project include is used — the query form the
+ * filter panel loads its schemas from, and the project collection the control lists — and rejects every
+ * other address, so a request outside the endpoint inventory fails the case instead of being answered.
+ */
+function stubProjectsAndSchemas(elements:unknown[]):void {
+  vi.stubGlobal('fetch', vi.fn((input:string, init?:RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+
+    if (url === QUERY_FORM_URL && method === 'POST') {
+      return Promise.resolve(jsonResponse(200, CALENDAR_FILTER_FORM));
+    }
+
+    if (url.startsWith(`${API_V3_BASE}/projects`)) {
+      return Promise.resolve(jsonResponse(200, { _type: 'Collection', _embedded: { elements } }));
     }
 
     return Promise.reject(new Error(`the chrome requested an address outside its endpoints: ${method} ${url}`));
@@ -455,6 +509,8 @@ function renameView(container:HTMLElement, name:string):void {
 
 describe('PageChrome', () => {
   const originalUrl = window.location.href;
+  // The chrome writes the document title, so the title the page came with is put back after every case.
+  const originalDocumentTitle = document.title;
 
   beforeEach(() => {
     tMock.mockReset();
@@ -478,7 +534,14 @@ describe('PageChrome', () => {
 
   afterEach(() => {
     cleanup();
+    // The side menu two cases append to the page is swept here rather than in their own bodies, so a case
+    // that fails before it reaches its removal cannot leak the node into the cases that follow.
+    document.getElementById('team_planner_sidemenu')?.remove();
     document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
+    // Both belong to the shared page: the chrome writes the title, and a tag a case wrote would answer for
+    // every case after it and for the next spec file.
+    document.querySelectorAll(APP_TITLE_META_SELECTOR).forEach((meta) => meta.remove());
+    document.title = originalDocumentTitle;
     window.history.replaceState(null, '', originalUrl);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -535,12 +598,52 @@ describe('PageChrome', () => {
     const container = mountChrome({ breadcrumbItems: ['Projects', 'Demo project', 'Calendar'] });
     const crumbs = [...container.querySelectorAll<HTMLElement>('li.op-breadcrumbs--item')];
 
-    expect(crumbs.map((crumb) => crumb.textContent)).toEqual(['Projects', 'Demo project', 'Calendar']);
+    // The current crumb carries the section the page belongs to in front of its title, which the cases
+    // below read; the crumb's own label is the `<b>` the strip wraps it in.
+    expect(crumbs.map((crumb) => crumb.querySelector('b')?.textContent ?? crumb.textContent))
+      .toEqual(['Projects', 'Demo project', 'Calendar']);
     // The last crumb names the page the user is on instead of leading back to it.
     expect(crumbs[crumbs.length - 1].querySelector('a.op-breadcrumbs--current')?.getAttribute('aria-current'))
       .toBe('page');
     expect(container.querySelectorAll('li.op-breadcrumbs--item a.op-breadcrumbs--current')).toHaveLength(1);
   });
+
+  const sectionCases:[string, Pick<UrlState, 'queryId'>, HalResourceShape|undefined, string][] = [
+    // The mapping is the replaced pages' `currentMenuSectionHeader()`
+    // (`frontend/src/app/features/work-packages/routing/partitioned-query-space-page/partitioned-query-space-page.component.ts:177-181`).
+    ['a page whose address names no query', { queryId: undefined }, undefined, DEFAULT_SECTION_KEY],
+    ['a query whose document has not loaded yet', { queryId: '7' }, undefined, DEFAULT_SECTION_KEY],
+    ['a query the user favourited', { queryId: '7' }, STARRED_QUERY, STARRED_SECTION_KEY],
+    ['a query its owner shared', { queryId: '7' }, PUBLIC_QUERY, GLOBAL_SECTION_KEY],
+    ['a query of the user\'s own', { queryId: '7' }, SAVED_QUERY, CUSTOM_SECTION_KEY],
+  ];
+
+  it.each(sectionCases)('files %s under the section the replaced page named', (_description, address, query, expected) => {
+    expect(sectionKeyOf(address, query)).toBe(expected);
+  });
+
+  const sectionRenderCases:[string, string, HalResourceShape|undefined, string][] = [
+    ['a stored calendar the user owns', '/calendars/7', SAVED_QUERY, CUSTOM_SECTION_KEY],
+    ['a stored calendar its owner shared', '/calendars/7', PUBLIC_QUERY, GLOBAL_SECTION_KEY],
+    ['the default calendar of a page whose address names none', '/calendars', undefined, DEFAULT_SECTION_KEY],
+  ];
+
+  it.each(sectionRenderCases)(
+    'names the section of %s in front of the page the user is on',
+    (_description, path, query, key) => {
+      window.history.replaceState(null, '', path);
+
+      const container = mountChrome({ query });
+      const current = container.querySelector('a.op-breadcrumbs--current');
+      const section = current?.querySelector<HTMLElement>('.op-breadcrumbs--section');
+
+      // One section, inside the crumb of the page the user is on, reading as the prefix the Angular
+      // template renders in front of that page's title.
+      expect(container.querySelectorAll('.op-breadcrumbs--section')).toHaveLength(1);
+      expect(section?.textContent).toBe(`${translationOf(key)}: `);
+      expect(current?.querySelector('b')?.textContent).toBe('Calendar');
+    },
+  );
 
   it('adds the caller\'s extra classes to the toolbar item list', () => {
     const root = rootOf(mountChrome({ toolbarItemsClass: 'hide-when-print-x' }));
@@ -640,7 +743,12 @@ describe('PageChrome', () => {
     ['the filters the query applies', { query: SAVED_QUERY }, '2'],
     ['the filters the query applies, less the ones the view never offers', { query: SAVED_QUERY, hiddenFilters: ['project'] }, '1'],
     [
-      'the filters the view applies, less the date window and the search field the chrome owns',
+      // `WorkPackageViewFiltersService#currentlyVisibleFilters` builds its invisible set from the
+      // service's `hidden` list and then deletes `search` from it
+      // (`frontend/src/app/features/work-packages/routing/wp-view-base/view-services/wp-view-filters.service.ts:279-284`),
+      // so the quick filter the search row writes is counted and the date window the views decide
+      // themselves is not.
+      'the applied filters, the search filter counted and the date window left out',
       {
         query: SAVED_QUERY,
         queryProps: {
@@ -651,7 +759,7 @@ describe('PageChrome', () => {
           ],
         },
       },
-      '1',
+      '2',
     ],
     [
       'the filters the settings carry together with the saved query\'s own filter',
@@ -717,8 +825,9 @@ describe('PageChrome', () => {
     ]);
     expect(badgeTextOf(container)).toBe('2');
 
-    // The search field writes a filter of its own, and the badge never counts that one, whichever set
-    // it is counting from.
+    // The search field writes a filter of its own, and the badge counts it too: the replaced button
+    // counted every filter of its service that the view does not hide, and `search` is not one of
+    // those (`wp-view-filters.service.ts:279-284` deletes it from the invisible set).
     fireEvent.change(container.querySelector('#filter-by-text-input')!, { target: { value: 'bug' } });
 
     await waitFor(() => {
@@ -730,7 +839,44 @@ describe('PageChrome', () => {
       ]);
     }, { timeout: 2000 });
 
-    expect(badgeTextOf(container)).toBe('2');
+    // Three: the status filter, the type filter the case added and the search filter the field wrote.
+    // The project filter stays out of the count -- the view hides it -- and the set the panel holds is
+    // the one counted.
+    await waitFor(() => expect(badgeTextOf(container)).toBe('3'));
+  });
+
+  it('describes the settings the view applies, and reads the save affordance from the URL alone', () => {
+    stubCalendarFilterSchemas();
+
+    const appliedQueryProps:QueryProps = {
+      f: [
+        { n: 'status', o: 'o', v: [] },
+        { n: 'type', o: '=', v: ['1'] },
+        { n: 'search', o: '**', v: ['bug'] },
+      ],
+    };
+    const container = mountChrome({
+      query: CALENDAR_QUERY,
+      appliedQueryProps,
+      hiddenFilters: CALENDAR_HIDDEN_FILTERS,
+      titleEditable: true,
+    });
+
+    // Three, from the settings the view applies. The document the path loaded names two filters and the
+    // view hides one of them, so this page without them would count one.
+    expect(badgeTextOf(container)).toBe('3');
+
+    fireEvent.click(container.querySelector<HTMLButtonElement>(`#${FILTER_BUTTON_ID}`)!);
+
+    // The panel describes the document, whose rows are the filters it was written with: the search
+    // term lives in the settings the view applies, and a row for it appears once an edit writes it.
+    expect(container.querySelector('#filter_status')).not.toBeNull();
+
+    // The save affordance is derived from the URL alone, and this address carries no `query_props`: the
+    // page names a query that is stored exactly as it stands, so nothing is offered to save
+    // (AAP §0.14.3).
+    expect(container.querySelector(SAVE_BUTTON_SELECTOR)).toBeNull();
+    expect(titleFieldOf(container).className).not.toContain('-changed');
   });
 
   it('seeds the project include with the projects the query\'s project filter names as links', () => {
@@ -751,6 +897,79 @@ describe('PageChrome', () => {
     const unsaved = mountChrome({ query: UNSAVED_QUERY });
 
     expect(unsaved.querySelector('.editable-toolbar-title--fixed')?.textContent).toBe('Unnamed calendar');
+  });
+
+  describe('the document title', () => {
+    /**
+     * Write the head tag the Rails layout renders, so the chrome has an application name to keep.
+     */
+    function writeAppTitle(name:string):HTMLMetaElement {
+      const meta = document.createElement('meta');
+
+      meta.name = 'app_title';
+      meta.content = name;
+      document.head.append(meta);
+
+      return meta;
+    }
+
+    it('replaces the first part of the title the layout wrote and keeps the parts behind it', () => {
+      writeAppTitle(APP_TITLE);
+      // The title Rails rendered for a calendar page: the query's name, the project, the application.
+      document.title = ['Previous calendar', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+
+      mountChrome({ query: SAVED_QUERY });
+
+      // The replaced page's `setFirstPart`: the view's own name takes the first part, and the project and
+      // application parts the server wrote are left exactly as they stood.
+      expect(document.title).toBe(['My calendar', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+    });
+
+    it('writes the view and the application name when the title carries neither', () => {
+      writeAppTitle(APP_TITLE);
+      document.title = 'Something the layout did not write';
+
+      mountChrome({ query: SAVED_QUERY });
+
+      expect(document.title).toBe(['My calendar', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+    });
+
+    it('writes the view\'s title alone on a page that carries no application name', () => {
+      // A page without the layout's head tag has no name to append, and a separator with nothing behind it
+      // would name an application that is not there.
+      document.title = ['Previous calendar', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+
+      mountChrome({ query: SAVED_QUERY });
+
+      expect(document.title).toBe('My calendar');
+    });
+
+    it('leaves the server\'s title alone until a query document has arrived', () => {
+      writeAppTitle(APP_TITLE);
+      document.title = ['Server rendered', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+
+      const container = mountChrome({ query: undefined });
+
+      // A loading page has no name to put there, and the replaced page left the title the server wrote until
+      // its query answered. The toolbar still shows the caller's string, so nothing is withheld from the page.
+      expect(document.title).toBe(['Server rendered', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+      expect(container.querySelector('.editable-toolbar-title--fixed')?.textContent).toBe('Unnamed calendar');
+
+      cleanup();
+      mountChrome({ query: SAVED_QUERY });
+
+      // ... and once the document is there, the first part is the query's name.
+      expect(document.title).toBe(['My calendar', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+    });
+
+    it('follows the unsaved title of a query the server has not stored', () => {
+      writeAppTitle(APP_TITLE);
+      document.title = ['Server rendered', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+
+      mountChrome({ query: UNSAVED_QUERY });
+
+      expect(document.title).toBe(['Unnamed calendar', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+    });
   });
 
   it('renders the title as an editable field holding the caller\'s string when the view may be renamed', () => {
@@ -844,7 +1063,6 @@ describe('PageChrome', () => {
       `POST ${TEAM_PLANNER_VIEWS_URL}`,
     ]);
 
-    frame.remove();
     window.history.replaceState(null, '', '/');
   });
 
@@ -875,7 +1093,6 @@ describe('PageChrome', () => {
 
     expect(frame.getAttribute('src')).toBe(`${window.location.origin}/projects/demo/team_planners/menu?id=${renamed.id}`);
 
-    frame.remove();
     window.history.replaceState(null, '', '/');
   });
 
@@ -906,11 +1123,64 @@ describe('PageChrome', () => {
     expect(document.body.textContent).toContain(translationOf(UPDATE_NOTICE_KEY));
   });
 
+  it('stores the emptied name a cleared title is submitted with, as the replaced page did', async () => {
+    const onQuerySaved = vi.fn();
+    const cleared = { id: '7', name: '' };
+
+    stubSaveRequests(
+      queryForm({ commit: { href: QUERY_UPDATE_URL, method: 'patch' } }, ''),
+      { url: QUERY_UPDATE_URL, method: 'PATCH', body: cleared },
+    );
+
+    const container = mountChrome({ query: SAVED_QUERY, titleEditable: true, onQuerySaved });
+
+    // The replaced page binds the empty submit to `updateTitleName('')`, which writes the query with the
+    // name it was left with; the field is emptied here the way a user leaves it before pressing Enter.
+    renameView(container, '');
+
+    await waitFor(() => expect(onQuerySaved).toHaveBeenCalledWith(cleared));
+
+    const save = saveRequests();
+
+    // The emptied name travels the rename's own path: the form first, then a write of the stored query.
+    expect(save.map((request) => `${request.method} ${request.url}`)).toEqual([
+      'POST /api/v3/queries/form',
+      `PATCH ${QUERY_UPDATE_URL}`,
+    ]);
+    // It is asked of the form and written as the empty string, rather than being read as no name and
+    // replaced by the placeholder a query without one needs.
+    expect(save[0].body).toMatchObject({ name: '' });
+    expect(save[1].body).toMatchObject({ name: '' });
+    expect(document.body.textContent).toContain(translationOf(UPDATE_NOTICE_KEY));
+  });
+
   it('reports the API\'s own message when a save is refused, and keeps the toolbar usable', async () => {
     const onQuerySaved = vi.fn();
 
+    // Answers the two reads of the query form this case makes and rejects every other address: the mount
+    // reads the form once for the schemas the filter panel offers, and the save's own read of it is the
+    // request the API refuses.
     requests = [];
-    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(jsonResponse(422, { message: 'Name is invalid.' }))));
+    vi.stubGlobal('fetch', vi.fn((input:string, init?:RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body:unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+
+      requests.push({ url, method, body });
+
+      if (url === QUERY_FORM_URL && method === 'POST') {
+        // The mount's read is the one `saveRequests()` looks past.
+        if (saveRequests().length === 0) {
+          return Promise.resolve(jsonResponse(200, {
+            _embedded: { schema: { _embedded: { filtersSchemas: { _embedded: { elements: [] } } } } },
+          }));
+        }
+
+        return Promise.resolve(jsonResponse(422, { message: 'Name is invalid.' }));
+      }
+
+      return Promise.reject(new Error(`the chrome requested an address outside its endpoints: ${method} ${url}`));
+    }));
 
     const container = mountChrome({ query: UNSAVED_QUERY, titleEditable: true, onQuerySaved });
 
@@ -921,6 +1191,11 @@ describe('PageChrome', () => {
     expect(onQuerySaved).not.toHaveBeenCalled();
     await waitFor(() => expect(titleFieldOf(container).disabled).toBe(false));
     expect(container.querySelector(`#${FILTER_BUTTON_ID}`)).not.toBeNull();
+
+    // Every request the case made was a read of the query form, so the refusal stopped the save before a
+    // query was written; an address outside that form would have been rejected instead of answered.
+    expect(requests.map((request) => `${request.method} ${request.url}`))
+      .toEqual([`POST ${QUERY_FORM_URL}`, `POST ${QUERY_FORM_URL}`]);
   });
 
   it('issues no request of its own while it mounts, beyond the form the filter panel reads', async () => {
@@ -954,19 +1229,14 @@ describe('PageChrome', () => {
     const onFiltersChange = vi.fn();
 
     // The control loads its project list while the dropdown is open, and Apply waits for that list.
-    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(jsonResponse(200, {
-      _type: 'Collection',
-      _embedded: {
-        elements: [
-          {
-            id: 1, name: 'Project one', identifier: 'p1', _links: { self: { href: '/api/v3/projects/1' }, ancestors: [] },
-          },
-          {
-            id: 2, name: 'Project two', identifier: 'p2', _links: { self: { href: '/api/v3/projects/2' }, ancestors: [] },
-          },
-        ],
+    stubProjectsAndSchemas([
+      {
+        id: 1, name: 'Project one', identifier: 'p1', _links: { self: { href: '/api/v3/projects/1' }, ancestors: [] },
       },
-    }))));
+      {
+        id: 2, name: 'Project two', identifier: 'p2', _links: { self: { href: '/api/v3/projects/2' }, ancestors: [] },
+      },
+    ]);
 
     const container = mountChrome({ query: SAVED_QUERY, onFiltersChange });
 
@@ -979,9 +1249,50 @@ describe('PageChrome', () => {
     await waitFor(() => expect(apply.disabled).toBe(false));
     fireEvent.click(apply);
 
+    // The selection is applied to the settings the page describes -- here the filters the loaded query
+    // holds, because the URL carries none -- so the status filter the query applies survives the write
+    // and the project filter carries the selection.
     expect(onFiltersChange).toHaveBeenCalledWith({
       is: true,
-      f: [{ n: 'project', o: '=', v: ['1', '2'] }],
+      f: [
+        { n: 'status', o: 'o', v: [] },
+        { n: 'project', o: '=', v: ['1', '2'] },
+      ],
     });
+  });
+
+  it('keeps the filters the query applies when a project selection is reported on a page whose URL carries none', async () => {
+    // The calendar page as it opens on a stored query: the address carries the query's id and no
+    // settings, so the document's own filters are what the badge counts and what an edit builds on.
+    const onFiltersChange = vi.fn();
+
+    stubProjectsAndSchemas([
+      {
+        id: 1, name: 'Project one', identifier: 'p1', _links: { self: { href: '/api/v3/projects/1' }, ancestors: [] },
+      },
+    ]);
+
+    const container = mountChrome({
+      query: CALENDAR_QUERY,
+      hiddenFilters: CALENDAR_HIDDEN_FILTERS,
+      onFiltersChange,
+    });
+
+    expect(badgeTextOf(container)).toBe('1');
+
+    fireEvent.click(container.querySelector<HTMLButtonElement>(PROJECT_INCLUDE_SELECTOR)!);
+
+    const apply = await screen.findByRole<HTMLButtonElement>('button', { name: translationOf(APPLY_KEY) });
+
+    await waitFor(() => expect(apply.disabled).toBe(false));
+    fireEvent.click(apply);
+
+    // The status filter the query applies is still one of the settings the view would write, so the
+    // badge keeps describing the set it counts instead of dropping to nothing.
+    expect(reportedFilters(onFiltersChange)).toEqual([
+      { n: 'status', o: 'o', v: [] },
+      { n: 'project', o: '=', v: ['1'] },
+    ]);
+    expect(badgeTextOf(container)).toBe('1');
   });
 });

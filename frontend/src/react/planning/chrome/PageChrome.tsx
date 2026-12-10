@@ -31,15 +31,17 @@ import type { FrameElement } from '@hotwired/turbo';
 import { apiPost } from '../api/client';
 import { queryPath, viewsPath } from '../api/endpoints';
 import type { HalResourceShape } from '../api/hal';
-import { findLink } from '../api/hal';
+import { asRecord, findLink, isPersistedQuery, readField } from '../api/hal';
 import { useToast } from '../components/Toast';
 import { useI18n } from '../i18n/useI18n';
 import { useSaveButtonVisible } from '../query/useQueryProps';
 import type { QueryProps } from '../query/useQueryProps';
+import { readUrlState } from '../query/useUrlState';
+import type { UrlState } from '../query/useUrlState';
 import { Breadcrumb } from './Breadcrumb';
 import type { BreadcrumbItem } from './Breadcrumb';
 import { FilterButton } from './FilterButton';
-import { FilterContainer } from './FilterContainer';
+import { appliedFilters, BASE_HIDDEN_FILTERS, FilterContainer, filtersOf, SEARCH_FILTER } from './FilterContainer';
 import { ProjectInclude } from './ProjectInclude';
 import type { ProjectIncludeSelection } from './ProjectInclude';
 import { saveQuery } from './SaveQueryModal';
@@ -71,6 +73,12 @@ export interface PageChromeProps {
   query?:HalResourceShape;
   /** The settings the view's URL carries, which a save projects onto the query. */
   queryProps?:QueryProps;
+  /**
+   * The settings the view actually renders and writes, when they differ from the ones the URL carries:
+   * the badge, the filter panel and every edit build on these, while the save affordance stays derived
+   * from the URL's own settings.
+   */
+  appliedQueryProps?:QueryProps;
   /** Filters this view never offers, such as the assignees the Team Planner models as lanes. */
   hiddenFilters?:string[];
   /** Whether the user may change the query. Without it the settings button is not rendered. */
@@ -118,14 +126,36 @@ const CREATE_NOTICE_KEY = 'js.notice_successful_create';
 const UPDATE_NOTICE_KEY = 'js.notice_successful_update';
 const FAILURE_KEY = 'js.hal.error.general';
 
+/**
+ * Where the side menu files the query the page shows, as the breadcrumb names the section in front of
+ * the page's own title. The four sections are the menu's, and every key exists already.
+ */
+const DEFAULT_SECTION_KEY = 'js.label_default_queries';
+const STARRED_SECTION_KEY = 'js.label_starred_queries';
+const GLOBAL_SECTION_KEY = 'js.label_global_queries';
+const CUSTOM_SECTION_KEY = 'js.label_custom_queries';
+
 /** The filter the project include writes, and the operator it carries when the props name none. */
 const PROJECT_FILTER = 'project';
 const PROJECT_OPERATOR = '=';
+
 /**
- * The filters the badge does not count: the date window the view decides itself, and the search field,
- * which the filter panel owns instead of offering it as a row.
+ * The filters the badge leaves out: the ones the view never offers, as the replaced button counted them.
+ *
+ * It is the model of `WorkPackageViewFiltersService#currentlyVisibleFilters`
+ * (`frontend/src/app/features/work-packages/routing/wp-view-base/view-services/wp-view-filters.service.ts:279-284`):
+ * the invisible set starts as the service's `hidden` list — the panel's own base list plus the
+ * filters the view adds — and `search` is deleted from it again, so the quick filter the search row
+ * writes is counted while the date window the views decide themselves and the relation filters they
+ * set on the user's behalf are not.
  */
-const UNCOUNTED_FILTERS = ['search', 'datesInterval'];
+function invisibleFilters(hiddenFilters:string[]):Set<string> {
+  const hidden = new Set([...BASE_HIDDEN_FILTERS, ...hiddenFilters]);
+
+  hidden.delete(SEARCH_FILTER);
+
+  return hidden;
+}
 
 /**
  * The Turbo frame each planning module renders the list of its views into, keyed by the path segment
@@ -153,6 +183,16 @@ const CREATED_VIEW_TYPES:[string, string][] = [
 
 /** The relation a saved document names itself by. */
 const SELF_REL = 'self';
+
+/**
+ * The separator the Rails layout joins the document title's parts with, and the head tag carrying the
+ * application's own name (`app/views/layouts/_common_head.html.erb` writes both).
+ *
+ * The replaced page read them through `OpTitleService`, which replaced the first part of the title Rails
+ * rendered and left the project and application parts where the server put them.
+ */
+const TITLE_PARTS_SEPARATOR = ' | ';
+const APP_TITLE_META_SELECTOR = 'meta[name="app_title"]';
 
 /** The key the save path reports a failure the user has to read a message for with. */
 const SAVE_FAILURE_KEY = 'js.hal.error.general';
@@ -229,20 +269,6 @@ async function fileUnderModuleList(
   await apiPost(viewsPath(viewType), { _links: { query: { href } } });
 }
 
-/** The object view of a value of unknown shape, for reading a document by key. */
-function asRecord(value:unknown):Record<string, unknown>|undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
-
-/** A string field of a document, or `undefined` when it carries anything else there. */
-function readString(record:Record<string, unknown>|undefined, key:string):string|undefined {
-  const value = record?.[key];
-
-  return typeof value === 'string' ? value : undefined;
-}
-
 /** A document read by key, whether or not its shape is known. */
 function fieldOf(resource:unknown):Record<string, unknown> {
   return asRecord(resource) ?? {};
@@ -304,7 +330,7 @@ function filterValues(document:unknown):unknown[] {
 /** The hrefs a filter document holds as values, which is how the project include reads a selection. */
 function filterHrefs(document:unknown):string[] {
   return filterValues(document)
-    .map((value) => (typeof value === 'string' ? value : readString(asRecord(value), 'href') ?? ''))
+    .map((value) => (typeof value === 'string' ? value : readField(asRecord(value), 'href') ?? ''))
     .filter((href) => href !== '');
 }
 
@@ -312,19 +338,46 @@ function filterHrefs(document:unknown):string[] {
 function filterNameOf(document:unknown):string {
   const links = asRecord(fieldOf(document)._links);
 
-  return lastSegment(readString(asRecord(links?.filter), 'href'));
+  return lastSegment(readField(asRecord(links?.filter), 'href'));
 }
 
 /**
- * Whether the API already stores the query the view shows.
+ * The title a planning page shows for the query it holds: the stored query's own name, or the view's
+ * unsaved title until a document names it.
  *
- * The test the replaced page applies: a document without an identifier, or with the placeholder one a
- * query carries before it is created, has nothing to write to and can only be saved under a name.
+ * This is the replaced page's `queryTitle()`, and it is the one resolution of that fact: the toolbar, the
+ * last breadcrumb and the document title all read it, so no two of them can name the view differently.
+ * The caller's string is the fallback rather than the answer because a view the server has not stored yet
+ * has no name to show — `js.calendar.unsaved_title` is what `Pages::Calendar#expect_title` defaults to.
  */
-function isPersistedQuery(query:HalResourceShape|undefined):boolean {
-  const id = documentId(query);
+export function queryTitle(query:HalResourceShape|undefined, fallbackTitle:string):string {
+  return isPersistedQuery(query) ? (textField(query, 'name') ?? fallbackTitle) : fallbackTitle;
+}
 
-  return id !== undefined && id !== 'new';
+/**
+ * The locale key of the section the breadcrumb names in front of the page's own title.
+ *
+ * The mapping is the replaced pages' `PartitionedQuerySpacePageComponent#currentMenuSectionHeader`
+ * (`frontend/src/app/features/work-packages/routing/partitioned-query-space-page/partitioned-query-space-page.component.ts:177-181`),
+ * which the calendar and the planner inherit: a page that shows no stored query shows the default one,
+ * a favourited query is the starred section, a query its owner shared is the global one, and every
+ * other stored query is the owner's own. The address decides whether a query is named at all, so the
+ * settings a page carries in `query_props` alone — the parameters a filter edit writes while the page
+ * stays on the query its path names — leave the section where it was.
+ */
+export function sectionKeyOf(
+  address:Pick<UrlState, 'queryId'>,
+  query:HalResourceShape|undefined,
+):string {
+  if (address.queryId === undefined || !isPersistedQuery(query)) {
+    return DEFAULT_SECTION_KEY;
+  }
+
+  if (booleanField(query, 'starred') === true) {
+    return STARRED_SECTION_KEY;
+  }
+
+  return booleanField(query, 'public') === true ? GLOBAL_SECTION_KEY : CUSTOM_SECTION_KEY;
 }
 
 /** A query document carrying the name a save is to write, which is what makes the write a rename. */
@@ -364,18 +417,34 @@ function selectedProjectHrefs(query:HalResourceShape|undefined):string[] {
 }
 
 /**
- * How many filters the badge counts: the ones the view applies, less the ones it never offers and the
- * two the chrome owns. It is the count the replaced button read from its filter service, which counted
- * the filters the panel held — so a set the panel reports as its own is counted as it stands, and the
- * badge and the panel's rows describe one set of filters rather than two.
+ * The settings the query document describes, for a page whose URL carries none of its own.
+ *
+ * A saved view opens with its filters in the document and no `query_props` beside its id, so the
+ * chrome reads them from there. The conversion is the filter panel's own, so the badge, the panel and
+ * the edit a project selection builds on all name the filters by the same entries the rows show.
+ */
+function settingsFromQuery(query:HalResourceShape|undefined):QueryProps|undefined {
+  if (query === undefined) {
+    return undefined;
+  }
+
+  return { f: filtersOf(appliedFilters(query)) };
+}
+
+/**
+ * How many filters the badge counts: the ones the view applies, less the ones it never offers. It is
+ * the count the replaced button read from its filter service —
+ * `WorkPackageViewFiltersService#currentlyVisibleFilters`
+ * (`frontend/src/app/features/work-packages/routing/wp-view-base/view-services/wp-view-filters.service.ts:279-284`)
+ * — which counted the filters the panel held, so a set the panel reports as its own is counted as it
+ * stands, and the badge and the panel's rows describe one set of filters rather than two.
  */
 function appliedFilterCount(
-  query:HalResourceShape|undefined,
-  queryProps:QueryProps|undefined,
+  props:QueryProps|undefined,
   hiddenFilters:string[],
   heldFilters:string[]|null,
 ):number {
-  const hidden = new Set([...UNCOUNTED_FILTERS, ...hiddenFilters]);
+  const hidden = invisibleFilters(hiddenFilters);
 
   // The panel holds a set of its own while an edit of it cannot be written yet: the filter the user
   // has just added is one of its rows before the query carries it, and the badge counts what the
@@ -384,13 +453,7 @@ function appliedFilterCount(
     return heldFilters.filter((name) => !hidden.has(name)).length;
   }
 
-  if (queryProps?.f !== undefined) {
-    return queryProps.f.filter((filter) => !hidden.has(filter.n)).length;
-  }
-
-  // The settings are absent on a page whose URL carries none; the query document then says which
-  // filters a saved query applies, and it is the document the panel renders its rows from.
-  return queryFilters(query).filter((document) => !hidden.has(filterNameOf(document))).length;
+  return (props?.f ?? []).filter((filter) => !hidden.has(filter.n)).length;
 }
 
 /** The view's settings with the `project` filter carrying the selection the toolbar reported. */
@@ -433,6 +496,7 @@ export function PageChrome({
   breadcrumbItems,
   query,
   queryProps,
+  appliedQueryProps,
   hiddenFilters,
   canUpdateQuery,
   canDeleteQuery,
@@ -462,14 +526,67 @@ export function PageChrome({
   const showSaveButton = useSaveButtonVisible(queryProps);
   const persisted = isPersistedQuery(query);
   // The stored query's own name is the title; the caller's string is the view's unsaved one.
-  const titleText = persisted ? (textField(query, 'name') ?? title) : title;
+  const titleText = queryTitle(query, title);
+  /*
+   * The settings the chrome describes. A view whose rendered settings differ from the ones its URL
+   * carries reports them (`appliedQueryProps`); otherwise the URL's own settings are the ones it
+   * renders, and a page whose URL carries none describes the query it loaded. The badge, the filter
+   * panel, the project include and every edit build on these -- while the save affordance stays derived
+   * from the URL alone, because a page whose address carries no `query_props` names a query that is
+   * stored exactly as it stands.
+   */
+  const appliedProps = appliedQueryProps
+    ?? queryProps
+    ?? settingsFromQuery(query);
   const projectHrefs = useMemo(() => selectedProjectHrefs(query), [query]);
-  const includeSubprojects = booleanField(query, 'includeSubprojects') ?? queryProps?.is;
+  const includeSubprojects = booleanField(query, 'includeSubprojects') ?? appliedProps?.is;
   const filterCount = useMemo(
-    () => appliedFilterCount(query, queryProps, hiddenFilters ?? [], heldFilters),
-    [heldFilters, hiddenFilters, query, queryProps],
+    () => appliedFilterCount(appliedProps, hiddenFilters ?? [], heldFilters),
+    [appliedProps, heldFilters, hiddenFilters],
   );
   const loading = query === undefined;
+  // The section the side menu files the page's query under, which the breadcrumb names in front of the
+  // page's own title as the replaced shell did. It is derived here rather than passed in, so a view
+  // renders it without telling the chrome anything the chrome cannot read for itself.
+  const sectionKey = sectionKeyOf(readUrlState(), query);
+
+  /**
+   * Make the document title name the view, in the one place the layout wrote it.
+   *
+   * This is the replaced page's `OpTitleService#setFirstPart`: the title Rails rendered has the view's name
+   * first, then the project and the application, and only that first part changes as the user saves. A
+   * title carrying neither the application's name nor the separator was not written by that layout, so the
+   * two parts are written instead of somebody else's title being edited. A page with no application-name tag
+   * has no name to append and gets the view's title alone rather than a separator with nothing behind it.
+   *
+   * Nothing happens before the query has answered: a loading page has no name to show, and the replaced page
+   * left the server's title in place until its query arrived. The effect is what keeps the title in step with
+   * a save, which the server-rendered title alone never did (QAF-10).
+   */
+  useEffect(() => {
+    if (query === undefined) {
+      return;
+    }
+
+    const appTitle = document.querySelector<HTMLMetaElement>(APP_TITLE_META_SELECTOR)?.content ?? '';
+
+    if (appTitle === '') {
+      document.title = titleText;
+
+      return;
+    }
+
+    if (document.title.includes(appTitle) && document.title.includes(TITLE_PARTS_SEPARATOR)) {
+      const parts = document.title.split(TITLE_PARTS_SEPARATOR);
+
+      parts[0] = titleText;
+      document.title = parts.join(TITLE_PARTS_SEPARATOR);
+
+      return;
+    }
+
+    document.title = [titleText, appTitle].join(TITLE_PARTS_SEPARATOR);
+  }, [query, titleText]);
 
   const reportHeldFilters = useCallback((names:string[]|null):void => {
     setHeldFilters(names);
@@ -484,8 +601,8 @@ export function PageChrome({
   }, []);
 
   const applyProjectSelection = useCallback((selection:ProjectIncludeSelection):void => {
-    onFiltersChange(withProjectSelection(queryProps, selection));
-  }, [onFiltersChange, queryProps]);
+    onFiltersChange(withProjectSelection(appliedProps, selection));
+  }, [appliedProps, onFiltersChange]);
 
   /**
    * Report a stored query to the view, and re-read the module's side menu for it.
@@ -549,13 +666,25 @@ export function PageChrome({
       });
   }, [persisted, query, queryProps, reportSavedQuery, t, toast]);
 
+  /**
+   * Store the name the title field was emptied of.
+   *
+   * The replaced page binds `(onEmptySubmit)="updateTitleName('')"`
+   * (`primerized-partitioned-query-space-page.component.html`), which writes the query with the name
+   * it was left with: clearing the title is a change the user made, so it travels the save path a
+   * rename uses rather than stopping at the error the field paints. A refusal is reported by that path.
+   */
+  const clearTitle = useCallback(():void => {
+    saveTitle('');
+  }, [saveTitle]);
+
   const toolbarItemsClasses = toolbarItemsClass === undefined
     ? TOOLBAR_ITEMS_CLASSES
     : `${TOOLBAR_ITEMS_CLASSES} ${toolbarItemsClass}`;
 
   return (
     <div className={`${CONTAINER_CLASSES} ${partition ?? DEFAULT_PARTITION}`}>
-      <Breadcrumb items={breadcrumbItems} />
+      <Breadcrumb items={breadcrumbItems} lastItemSection={t(sectionKey)} />
 
       <div className={TOOLBAR_CONTAINER_CLASSES}>
         <div className={TOOLBAR_CLASSES}>
@@ -566,6 +695,7 @@ export function PageChrome({
               showSaveButton={showSaveButton}
               inFlight={saving}
               onSave={saveTitle}
+              onEmptySubmit={clearTitle}
             />
           </h2>
 
@@ -605,6 +735,12 @@ export function PageChrome({
       </div>
 
       <div className={FILTER_AREA_CLASSES}>
+        {/*
+          The panel keeps the URL's own settings rather than the applied ones: its rows come from the
+          query document, and its edits build on the settings that document was written with. A page
+          whose URL carries none therefore starts from the document's filters, which are the filters
+          the view draws for any stored query -- while the badge above counts the set the view renders.
+        */}
         <FilterContainer
           query={query}
           queryProps={queryProps}

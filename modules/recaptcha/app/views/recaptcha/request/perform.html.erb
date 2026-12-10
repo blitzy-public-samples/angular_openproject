@@ -1,66 +1,58 @@
 <% html_title t("recaptcha.label_recaptcha") %>
-<%
-  captcha_type = recaptcha_settings["recaptcha_type"]
-  configured_website_key = (recaptcha_settings["website_key"].presence || ::Recaptcha.configuration.site_key).to_s.strip
-  # A website key is an opaque vendor token. A blank, padded or markup-bearing value is not a key:
-  # handing it to the widget either breaks the challenge or breaks out of its attribute.
-  website_key = configured_website_key if configured_website_key.match?(/\A[A-Za-z0-9_-]+\z/)
-  supported_captcha_types = [
-    OpenProject::Recaptcha::TYPE_V2,
-    OpenProject::Recaptcha::TYPE_V3,
-    OpenProject::Recaptcha::TYPE_HCAPTCHA,
-    OpenProject::Recaptcha::TYPE_TURNSTILE
-  ]
-  challenge_available = website_key.present? && supported_captcha_types.include?(captcha_type)
-
-  unless challenge_available
-    website_key_state = if website_key
-                          "usable"
-                        elsif configured_website_key.present?
-                          "malformed"
-                        else
-                          "missing"
-                        end
-    Rails.logger.error "Recaptcha challenge cannot be rendered: " \
-                       "recaptcha_type=#{captcha_type.inspect}, website_key=#{website_key_state}"
-  end
-%>
+<% captcha_type = recaptcha_settings["recaptcha_type"] %>
+<% website_key = recaptcha_settings["website_key"] %>
+<%# The gem's helpers interpolate the site key into the tag and script markup they build, so the value
+    they receive is escaped: a key is data, and a value carrying markup must render as text, not as
+    elements. The Stimulus value below stays as the setting holds it; Rails escapes that attribute. %>
+<% widget_site_key = website_key && ERB::Util.html_escape(website_key) %>
 <div id="login-form" class="form -bordered">
   <h2 class="mb-3"><%= t "recaptcha.verify_account" %></h2>
-  <% if challenge_available %>
-    <%= styled_form_tag({ action: :verify }, { autocomplete: "off", id: "submit_captcha", data: { controller: "recaptcha--perform", "recaptcha--perform-site-key-value": website_key, "recaptcha--perform-captcha-type-value": captcha_type } }) do %>
-      <% if [OpenProject::Recaptcha::TYPE_V2, OpenProject::Recaptcha::TYPE_HCAPTCHA].include?(captcha_type) %>
-        <% input_name = "g-recaptcha-response" %>
-        <input type="hidden" name="<%= input_name %>">
-        <%= recaptcha_tags(
-              nonce: content_security_policy_nonce,
-              callback: "submitRecaptchaForm",
-              site_key: website_key
-            ) %>
+  <%= styled_form_tag({ action: :verify }, { autocomplete: "off", id: "submit_captcha", data: { controller: "recaptcha--perform", "recaptcha--perform-site-key-value": website_key, "recaptcha--perform-captcha-type-value": captcha_type } }) do %>
+    <% if [OpenProject::Recaptcha::TYPE_V2, OpenProject::Recaptcha::TYPE_HCAPTCHA].include?(captcha_type) %>
+      <% input_name = "g-recaptcha-response" %>
+      <input type="hidden" name="<%= input_name %>">
+      <%= recaptcha_tags(
+            nonce: content_security_policy_nonce,
+            callback: "submitRecaptchaForm",
+            site_key: widget_site_key
+          ) %>
 
-      <% elsif captcha_type == ::OpenProject::Recaptcha::TYPE_V3 %>
-        <%= recaptcha_v3 action: "login",
-                         nonce: content_security_policy_nonce,
-                         callback: "submitRecaptchaForm",
-                         site_key: website_key %>
+    <% elsif captcha_type == ::OpenProject::Recaptcha::TYPE_V3 %>
+      <%= recaptcha_v3 action: "login",
+                       nonce: content_security_policy_nonce,
+                       callback: "submitRecaptchaForm",
+                       site_key: widget_site_key %>
 
-        <p><%= t("recaptcha.button_please_wait") %></p>
-      <% elsif captcha_type == ::OpenProject::Recaptcha::TYPE_TURNSTILE %>
-        <% input_name = "turnstile-response" %>
-        <input type="hidden" name="<%= input_name %>">
-        <%# The challenge page's script-src admits this third-party loader by nonce alone: challenges.cloudflare.com
-            is never a script source. The early-hint Link header a plain include adds carries no nonce, so the
-            browser blocks that preload and reports a CSP violation on every load. Suppress the hint and keep the
-            nonce on the element that does execute. %>
-        <%= nonced_javascript_include_tag(
-              "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback",
-              preload_links_header: false
-            ) %>
-
-        <div id="turnstile-container"></div>
+      <%# reCAPTCHA v3 is the one captcha type whose flow the page starts itself: the gem's own nonced
+          bootstrap runs while this page is parsed and calls `submitRecaptchaForm` by name once the vendor
+          hands back a token, while the controller that also installs that name is fetched on demand and can
+          arrive after the call, leaving the token with nowhere to go. The name therefore has to exist in the
+          page before the vendor answers, which is why this branch alone defines it: no other captcha type
+          starts a flow ahead of the controller. %>
+      <%= nonced_javascript_tag do %>
+        function submitRecaptchaForm(id, val) {
+          document.getElementById(id).value = val;
+          document.getElementById('submit_captcha').submit();
+        }
       <% end %>
+
+      <p><%= t("recaptcha.button_please_wait") %></p>
+    <% elsif captcha_type == ::OpenProject::Recaptcha::TYPE_TURNSTILE %>
+      <% input_name = "turnstile-response" %>
+      <input type="hidden" name="<%= input_name %>">
+      <%# The challenge page's script-src admits this third-party loader by nonce alone: challenges.cloudflare.com
+          is never a script source. The early-hint Link header a plain include adds carries no nonce, so the
+          browser blocks that preload and reports a CSP violation on every load. Suppress the hint and keep the
+          nonce on the element that does execute. The include carries no onload hint either: the loader runs
+          while the page parses, before the controller Stimulus loads on demand has defined a callback, so a name
+          handed to the vendor here would be looked up before it can exist. That controller initialises the
+          widget from the loader's own load event instead. %>
+      <%= nonced_javascript_include_tag(
+            "https://challenges.cloudflare.com/turnstile/v0/api.js",
+            preload_links_header: false
+          ) %>
+
+      <div id="turnstile-container"></div>
     <% end %>
-  <% else %>
-    <p><%= t("recaptcha.error_captcha") %></p>
   <% end %>
 </div>

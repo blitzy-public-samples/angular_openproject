@@ -25,7 +25,7 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { vi, type Mock } from 'vitest';
+import { vi } from 'vitest';
 import { Controller } from '@hotwired/stimulus';
 
 import RecaptchaPerformController from './perform.controller';
@@ -43,7 +43,6 @@ interface TurnstileRenderOptions {
 
 const SITE_KEY = 'test-site-key';
 const TOKEN = 'test-token';
-const SECOND_TOKEN = 'second-token';
 
 /** The identifier the form's `data-controller` names, as the loader receives it. */
 const CONTROLLER_IDENTIFIER = 'recaptcha--perform';
@@ -108,8 +107,25 @@ const V3_HTML_WITHOUT_TYPE = `
   <input type="hidden" name="${V3_FIELD_NAME}" id="${V3_FIELD_ID}">
 </form>`;
 
-/** Turnstile: a named response field and the container the loader renders into. */
+/**
+ * Turnstile: a named response field, the vendor loader the view includes, and the
+ * container the loader renders into. The loader carries a data-block type, so the
+ * browser never fetches it: the element stands here for its `src`, which is the
+ * handle the controller takes its readiness from, and its own `load` event is
+ * dispatched by hand in the cases below.
+ */
 const TURNSTILE_HTML = `
+<form id="submit_captcha"
+      data-controller="recaptcha--perform"
+      data-recaptcha--perform-site-key-value="${SITE_KEY}"
+      data-recaptcha--perform-captcha-type-value="turnstile">
+  <input type="hidden" name="turnstile-response">
+  <script type="application/json" src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>
+  <div id="turnstile-container"></div>
+</form>`;
+
+/** A Turnstile form whose vendor loader never reached the page at all. */
+const TURNSTILE_WITHOUT_LOADER_HTML = `
 <form id="submit_captcha"
       data-controller="recaptcha--perform"
       data-recaptcha--perform-site-key-value="${SITE_KEY}"
@@ -176,15 +192,15 @@ describe('PerformController', () => {
     return element;
   };
 
-  /**
-   * reCAPTCHA v3's own bootstrap, which the gem emits into a nonced script: it
-   * defines `executeRecaptchaForLogin`, invokes it while the page is still parsing
-   * and hands the token it receives to the callback by name.
-   */
-  const stubExecuteRecaptchaForLogin = (token:string):Mock => {
-    const execute = vi.fn<() => void>(() => { window.submitRecaptchaForm!(V3_FIELD_ID, token); });
-    window.executeRecaptchaForLogin = execute;
-    return execute;
+  /** The vendor's loader element, which announces its own arrival. */
+  const turnstileLoader = ():HTMLScriptElement => {
+    const element = ctx.container.querySelector<HTMLScriptElement>(
+      'script[src*="challenges.cloudflare.com/turnstile/v0/api.js"]',
+    );
+    if (!element) {
+      throw new Error('The mounted fixture holds no Turnstile loader element');
+    }
+    return element;
   };
 
   beforeEach(async () => {
@@ -195,14 +211,14 @@ describe('PerformController', () => {
     ctx.dispose();
     // A case that failed before its own cleanup must not leave a callback behind
     // for the next case or the next file to call: these globals are this
-    // controller's alone and disappear with it on a real page too. The gem's own
-    // `executeRecaptchaForLogin` is deleted as well, so a stub installed by one
-    // case cannot be re-armed by another.
+    // controller's alone and disappear with it on a real page too.
     delete window.submitRecaptchaForm;
     delete window.submitTurnstileForm;
     delete window.onloadTurnstileCallback;
-    delete window.executeRecaptchaForLogin;
     delete window.turnstile;
+    // The stub of the gem's own bootstrap goes the same way, so a spy one case
+    // installs cannot be observed by another.
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -251,16 +267,6 @@ describe('PerformController', () => {
   });
 
   describe('reCAPTCHA v3', () => {
-    let executeRecaptcha:Mock;
-
-    beforeEach(() => {
-      // The gem's nonced bootstrap runs while the page parses, so this global is
-      // there before the controller connects. Stubbing it keeps the cases that are
-      // not about the re-arm free of an unrelated error.
-      executeRecaptcha = vi.fn<() => void>();
-      window.executeRecaptchaForLogin = executeRecaptcha;
-    });
-
     it('fills the element named by its id argument and submits the form once', async () => {
       const submitSpy = spyOnFormSubmit();
       await ctx.mount(V3_HTML);
@@ -290,60 +296,47 @@ describe('PerformController', () => {
       // so both terms end in the same error and no vendor page tells them apart.
     });
 
-    it('re-runs the gem\'s flow when its token settled before the controller connected', async () => {
+    it('leaves the gem\'s flow alone when it connects', async () => {
       const submitSpy = spyOnFormSubmit();
-      const execute = stubExecuteRecaptchaForLogin(TOKEN);
+      // The gem's nonced bootstrap defines this global and has already invoked it
+      // while the page parsed, so the flow is running by the time the lazily loaded
+      // controller connects. Starting it again would run a second execution beside
+      // the gem's own, which the page never did.
+      const execute = vi.fn<() => void>();
+      vi.stubGlobal('executeRecaptchaForLogin', execute);
 
       await ctx.mount(V3_HTML);
 
-      expect(execute).toHaveBeenCalledOnce();
-      expect(responseField(`#${V3_FIELD_ID}`).value).toBe(TOKEN);
-      expect(submitSpy).toHaveBeenCalledOnce();
-    });
-
-    it('submits only once when a second token arrives after the re-armed flow', async () => {
-      const submitSpy = spyOnFormSubmit();
-      stubExecuteRecaptchaForLogin(TOKEN);
-
-      await ctx.mount(V3_HTML);
-      expect(submitSpy).toHaveBeenCalledOnce();
-
-      // The late first token of the vendor's own parse-time call.
-      window.submitRecaptchaForm!(V3_FIELD_ID, SECOND_TOKEN);
-
-      expect(submitSpy).toHaveBeenCalledOnce();
-    });
-
-    it('leaves the gem\'s flow alone when the token had already arrived', async () => {
-      const submitSpy = spyOnFormSubmit();
-      await ctx.mount(V3_HTML_WITH_TOKEN);
-
-      expect(executeRecaptcha).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      expect(responseField(`#${V3_FIELD_ID}`).value).toBe('');
       expect(submitSpy).not.toHaveBeenCalled();
     });
 
-    it('logs one error and submits nothing when the gem\'s flow cannot be restarted', async () => {
+    it('leaves the token the gem already delivered untouched and submits nothing', async () => {
       const submitSpy = spyOnFormSubmit();
-      const consoleError = spyOnConsoleError();
-      delete window.executeRecaptchaForLogin;
+      await ctx.mount(V3_HTML_WITH_TOKEN);
 
-      await ctx.mount(V3_HTML);
-
-      expect(consoleError).toHaveBeenCalledOnce();
+      expect(responseField(`#${V3_FIELD_ID}`).value).toBe(TOKEN);
       expect(submitSpy).not.toHaveBeenCalled();
     });
   });
 
   describe('Turnstile', () => {
-    it('renders the widget once when the loader calls onload after connecting, then submits its token', async () => {
+    it('renders the widget once the loader announces itself, then submits its token', async () => {
       const submitSpy = spyOnFormSubmit();
+      const consoleError = spyOnConsoleError();
       await ctx.mount(TURNSTILE_HTML);
       expect(window.turnstile).toBeUndefined();
+
+      // Nothing is rendered and nothing is reported while the loader is in flight:
+      // the page is waiting on an event, not on a global the vendor looks up.
+      expect(turnstileContainer().childElementCount).toBe(0);
+      expect(consoleError).not.toHaveBeenCalled();
 
       const render = turnstileRender();
       window.turnstile = { render };
 
-      window.onloadTurnstileCallback!();
+      turnstileLoader().dispatchEvent(new Event('load'));
 
       expect(render).toHaveBeenCalledOnce();
       const [container, options] = render.mock.calls[0];
@@ -363,13 +356,37 @@ describe('PerformController', () => {
 
       await ctx.mount(TURNSTILE_HTML);
 
-      // The loader fires onload only once, so a cached script leaves connecting as
-      // the widget's only remaining chance to be rendered.
+      // The loader had already finished, so its load event is past and will not
+      // fire again: connecting is the widget's only remaining chance.
       expect(render).toHaveBeenCalledOnce();
 
+      // Every signal the page still offers arrives after that rendering, and none
+      // of them stands a second widget beside the first.
+      turnstileLoader().dispatchEvent(new Event('load'));
       window.onloadTurnstileCallback!();
 
       expect(render).toHaveBeenCalledOnce();
+    });
+
+    it('reports a site key the vendor refuses instead of throwing out of connect', async () => {
+      const consoleError = spyOnConsoleError();
+      // What the vendor does with a key it cannot use: render() throws synchronously,
+      // seen in the running app as `TurnstileError: … Invalid input for parameter
+      // "sitekey", got ""`. Left uncaught it reaches Stimulus, which reports it as a
+      // connection error and hands it to dispose() to raise again.
+      window.turnstile = {
+        render: () => {
+          throw new Error('Invalid input for parameter "sitekey", got ""');
+        },
+      };
+
+      await ctx.mount(TURNSTILE_HTML);
+
+      // The controller's own message, not Stimulus reporting "Error connecting
+      // controller": the refusal is contained and names no key.
+      expect(consoleError).toHaveBeenCalledOnce();
+      expect(String(consoleError.mock.calls[0][0])).toMatch(/^recaptcha--perform: /);
+      expect(String(consoleError.mock.calls[0][0])).not.toContain(SITE_KEY);
     });
 
     it('renders one widget when the same form disconnects and reconnects', async () => {
@@ -455,6 +472,21 @@ describe('PerformController', () => {
       expect(() => window.onloadTurnstileCallback!()).not.toThrow();
 
       expect(consoleError).toHaveBeenCalledOnce();
+      expect(submitSpy).not.toHaveBeenCalled();
+    });
+
+    it('logs one error when the page carries no Turnstile loader element at all', async () => {
+      const submitSpy = spyOnFormSubmit();
+      const consoleError = spyOnConsoleError();
+
+      await ctx.mount(TURNSTILE_WITHOUT_LOADER_HTML);
+
+      // There is nothing to wait on and no vendor API to render with, so the missing
+      // loader is reported once rather than leaving the page waiting for an event
+      // that cannot come.
+      expect(consoleError).toHaveBeenCalledOnce();
+      expect(String(consoleError.mock.calls[0][0])).toMatch(/^recaptcha--perform: /);
+      expect(turnstileContainer().childElementCount).toBe(0);
       expect(submitSpy).not.toHaveBeenCalled();
     });
   });

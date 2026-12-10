@@ -131,17 +131,20 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
         )
       end
 
-      it "renders only the recaptcha gem's inline bootstrap script" do
-        expect(response.body).not_to include("function submitRecaptchaForm")
+      it "renders the recaptcha gem's bootstrap script and the page's own callback definition" do
         expect(response.body).not_to include("function submitTurnstileForm")
         expect(response.body).not_to include("window.onloadTurnstileCallback")
-        # The recaptcha gem renders its own nonced inline bootstrap script for v3
-        # (grecaptcha.execute().then(...) -> submitRecaptchaForm(id, token)); it must survive the change,
-        # which is why recaptcha_v3 keeps its nonce. A blanket "no src-less script" assertion would fail
-        # for that legitimate reason and invite removing the nonce.
-        expect(inline_scripts.size).to eq(1)
-        expect(inline_scripts.first[:nonce]).to eq(request_nonce)
-        expect(inline_scripts.map(&:text)).to all(include("executeRecaptchaForLogin"))
+        # A v3 page carries two src-less scripts, and both are admitted by this response's nonce. The gem
+        # renders one of them itself (grecaptcha.execute().then(...) -> submitRecaptchaForm(id, token)) and
+        # starts it while the page is parsed, which is why recaptcha_v3 keeps its nonce. The page renders the
+        # other, which defines submitRecaptchaForm: the gem calls that name as soon as the vendor hands back a
+        # token, and the controller that installs the same name is fetched on demand, so the name has to be in
+        # the page for a token that arrives before the controller connects.
+        expect(inline_scripts.size).to eq(2)
+        expect(inline_scripts.to_a.pluck(:nonce)).to all(eq(request_nonce))
+        texts = inline_scripts.map(&:text)
+        expect(texts.count { |text| text.include?("executeRecaptchaForLogin") }).to eq(1)
+        expect(texts.count { |text| text.include?("function submitRecaptchaForm") }).to eq(1)
       end
     end
 
@@ -192,7 +195,11 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
         loader = page_html.find(
           "script[src*='challenges.cloudflare.com/turnstile/v0/api.js']", visible: :all
         )
-        expect(loader[:src]).to include("onload=onloadTurnstileCallback")
+        expect(loader[:src]).to include("challenges.cloudflare.com/turnstile/v0/api.js")
+        # No onload hint: the loader runs while the page parses, before the controller Stimulus loads on
+        # demand exists, so a callback name promised here could only be looked up before it is defined. The
+        # controller initialises the widget from the loader's own load event instead.
+        expect(loader[:src]).not_to include("onload")
         expect(loader[:nonce]).to be_present
       end
 
@@ -225,53 +232,38 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
       end
     end
 
-    # A website key that is missing, blank, unusable or paired with an unknown captcha type
-    # leaves the authentication stage active, so the page must fail legibly instead of raising
-    # or serving a challenge no visitor could solve.
-    shared_examples "a captcha configuration that cannot be solved" do
-      it "renders the verification failure instead of the challenge" do
+    # The form is rendered from the settings as they are held, whatever the captcha type and whatever
+    # the website key. An unusable configuration therefore renders the same hooks as a usable one and
+    # leaves the refusal to the vendor helper or the widget, which is what the pre-change view did.
+    context "when the settings hold no website key" do
+      let(:configuration_site_key) { "GEM-CONFIGURED-SITE-KEY" }
+      let(:settings) do
+        {
+          plugin_openproject_recaptcha: {
+            "recaptcha_type" => captcha_type,
+            "secret_key" => "B"
+          }
+        }
+      end
+
+      # The view hands the setting over untouched, so the key the widget renders is the one the gem
+      # resolves for itself, and none is copied into the controller value.
+      it "renders the challenge form on the key the gem resolves" do
         expect(response).to be_successful
         expect(response).to render_template "recaptcha/request/perform"
-        expect(page_html).to have_no_css("form#submit_captcha")
-        expect(page_html).to have_no_css("[data-sitekey]", visible: :all)
-        expect(page_html).to have_no_css("[data-recaptcha--perform-site-key-value]", visible: :all)
-        expect(page_html).to have_css("#login-form p", text: I18n.t("recaptcha.error_captcha"))
-      end
-    end
-
-    context "when the website key is configured outside the settings" do
-      let(:configuration_site_key) { "ENV-FALLBACK-SITE-KEY" }
-      let(:settings) do
-        {
-          plugin_openproject_recaptcha: {
-            "recaptcha_type" => captcha_type,
-            "secret_key" => "B"
-          }
-        }
-      end
-
-      it "renders the widget and the controller contract on the same resolved key" do
-        expect(response).to be_successful
         expect(page_html).to have_css(
-          "form#submit_captcha[data-recaptcha--perform-site-key-value='ENV-FALLBACK-SITE-KEY']"
+          "form#submit_captcha[data-controller='recaptcha--perform']" \
+          "[data-recaptcha--perform-captcha-type-value='v2']"
+        )
+        expect(page_html).to have_no_css("[data-recaptcha--perform-site-key-value]")
+        expect(page_html).to have_css(
+          "form#submit_captcha input[type='hidden'][name='g-recaptcha-response']", visible: :all
         )
         expect(page_html).to have_css(
-          "form#submit_captcha .g-recaptcha[data-sitekey='ENV-FALLBACK-SITE-KEY']"
+          "form#submit_captcha .g-recaptcha[data-sitekey='GEM-CONFIGURED-SITE-KEY']"
         )
+        expect(page_html).to have_no_css("#login-form p", text: I18n.t("recaptcha.error_captcha"))
       end
-    end
-
-    context "when no website key is configured" do
-      let(:settings) do
-        {
-          plugin_openproject_recaptcha: {
-            "recaptcha_type" => captcha_type,
-            "secret_key" => "B"
-          }
-        }
-      end
-
-      it_behaves_like "a captcha configuration that cannot be solved"
     end
 
     context "when the website key is blank" do
@@ -285,36 +277,65 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
         }
       end
 
-      it_behaves_like "a captcha configuration that cannot be solved"
+      it "renders the challenge form on the blank key it is given" do
+        expect(response).to be_successful
+        expect(response).to render_template "recaptcha/request/perform"
+        expect(page_html).to have_css(
+          "form#submit_captcha[data-controller='recaptcha--perform']" \
+          "[data-recaptcha--perform-site-key-value='']" \
+          "[data-recaptcha--perform-captcha-type-value='v2']"
+        )
+        expect(page_html).to have_css(
+          "form#submit_captcha input[type='hidden'][name='g-recaptcha-response']", visible: :all
+        )
+        expect(page_html).to have_css("form#submit_captcha .g-recaptcha[data-sitekey='']")
+        expect(page_html).to have_no_css("#login-form p", text: I18n.t("recaptcha.error_captcha"))
+      end
     end
 
     context "when the captcha type is not recognised" do
       let(:captcha_type) { "v4" }
 
-      it_behaves_like "a captcha configuration that cannot be solved"
-
-      it "renders no widget container and no vendor script" do
+      # No branch of the view matches, so the form renders with its controller hooks alone: the
+      # widget, its hidden input and the vendor script are all absent.
+      it "renders the challenge form without a widget or a vendor script" do
+        expect(response).to be_successful
+        expect(response).to render_template "recaptcha/request/perform"
+        expect(page_html).to have_css(
+          "form#submit_captcha[data-controller='recaptcha--perform']" \
+          "[data-recaptcha--perform-site-key-value='A']" \
+          "[data-recaptcha--perform-captcha-type-value='v4']"
+        )
+        expect(page_html).to have_no_css("form#submit_captcha input[type='hidden']", visible: :all)
         expect(page_html).to have_no_css("#turnstile-container")
         expect(page_html).to have_no_css("#login-form script[src]", visible: :all)
+        expect(page_html).to have_no_css("#login-form p", text: I18n.t("recaptcha.error_captcha"))
       end
     end
 
     context "when the website key contains markup" do
+      let(:markup_key) { "\"><script>alert(1)</script><img src=x onerror=alert(1)>" }
       let(:settings) do
         {
           plugin_openproject_recaptcha: {
             "recaptcha_type" => captcha_type,
-            "website_key" => "\"><script>alert(1)</script><img src=x onerror=alert(1)>",
+            "website_key" => markup_key,
             "secret_key" => "B"
           }
         }
       end
 
-      it_behaves_like "a captcha configuration that cannot be solved"
-
-      it "renders the key as no markup at all" do
+      # The widget helper interpolates the key into the tag it builds, so the view escapes the value it
+      # hands over: the key reaches the page as an attribute value and never as markup.
+      it "renders the key as text rather than as markup" do
+        expect(response).to be_successful
+        expect(page_html).to have_css("form#submit_captcha[data-controller='recaptcha--perform']")
         expect(response.body).not_to include("<script>alert(1)</script>")
-        expect(response.body).not_to include("onerror=alert(1)")
+        expect(response.body).not_to include("<img src=x onerror")
+        expect(page_html).to have_no_css("#login-form img", visible: :all)
+        expect(page_html).to have_no_css("#login-form script:not([src])", visible: :all)
+        expect(page_html.find("form#submit_captcha")[:"data-recaptcha--perform-site-key-value"]).to eq(markup_key)
+        expect(page_html.find("form#submit_captcha .g-recaptcha")[:"data-sitekey"]).to eq(markup_key)
       end
     end
   end

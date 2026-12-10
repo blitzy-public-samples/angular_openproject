@@ -25,7 +25,43 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
+import type { SVGProps } from 'react';
 import { useI18n } from '../i18n/useI18n';
+
+/**
+ * The `d` of the triangle-down octicon, which marks the button as opening a dropdown.
+ *
+ * Inlined rather than imported, for the reason `Breadcrumb.tsx` gives for its arrow: the
+ * octicon data is published by the Angular octicons package, which no module of the React
+ * tree may reach.
+ */
+const TRIANGLE_DOWN_ICON_PATH = 'm4.427 7.427 3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 7H4.604a.25.25 0 0 0-.177.427';
+
+/**
+ * The attributes the replaced button's `<svg triangle-down-icon size="small"/>` renders with.
+ *
+ * The `octicon` class and the `triangle-down-icon` attribute are both kept because the
+ * toolbar's mobile stylesheet hides the glyph by that pair of selectors, and the inline size is
+ * the 16px square the Angular icon component draws at `size="small"`. That attribute itself is
+ * not emitted: React treats `size` as a numeric attribute and drops a non-numeric value, and the
+ * sizing it conveyed is the inline one carried here.
+ */
+const DROPDOWN_GLYPH_PROPS:SVGProps<SVGSVGElement> & { 'triangle-down-icon':string } = {
+  className: 'octicon',
+  viewBox: '0 0 16 16',
+  fill: 'currentColor',
+  'aria-hidden': 'true',
+  focusable: 'false',
+  'triangle-down-icon': '',
+  style: {
+    display: 'inline-block',
+    height: '16px',
+    overflow: 'visible',
+    userSelect: 'none',
+    verticalAlign: 'text-bottom',
+    width: '16px',
+  },
+};
 
 export interface FilterButtonProps {
   /** How many filters the query holds, shown in the button's badge. */
@@ -84,6 +120,11 @@ export function FilterButton({ count, active, onClick, disabled }:FilterButtonPr
         {t('js.toolbar.filter')}
         <span className="badge">{badgeCount}</span>
       </span>
+      {/* The third child the replaced button renders: the dropdown affordance the button sass
+          aligns beside the text and the mobile stylesheet hides. */}
+      <svg {...DROPDOWN_GLYPH_PROPS}>
+        <path d={TRIANGLE_DOWN_ICON_PATH} />
+      </svg>
     </button>
   );
 }

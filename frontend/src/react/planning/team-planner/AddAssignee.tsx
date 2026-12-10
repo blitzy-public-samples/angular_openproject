@@ -344,6 +344,14 @@ export interface AssigneeAutocompleterProps {
   alreadySelectedIds:string[];
   /** Reports the principal the user picked. */
   onSelect:(principal:PlannerPrincipal) => void;
+  /**
+   * Reports a candidate read the API refused.
+   *
+   * The field is a React tree of its own, mounted over the lane header FullCalendar draws, so it has
+   * no toast host of its own to report through: the page that mounts it owns the channel, and the
+   * message reaches the user from there.
+   */
+  onReadFailure?:(error:unknown) => void;
 }
 
 /**
@@ -537,7 +545,7 @@ function useCustomElementEvent<T extends HTMLElement>(
  * typed into it.
  */
 export function AssigneeAutocompleter({
-  projectId, alreadySelectedIds, onSelect,
+  projectId, alreadySelectedIds, onSelect, onReadFailure,
 }:AssigneeAutocompleterProps):ReactElement|null {
   const { project } = usePageContext();
   const scope = projectId ?? project?.id ?? '';
@@ -548,9 +556,11 @@ export function AssigneeAutocompleter({
   /*
    * The candidate list is read per field, the way a filter row reads the values it offers: the read
    * belongs to the row rather than to the view's server state, and its own `AbortController` cancels
-   * it when the row closes. A failed read leaves the field in place with nothing to offer and reports
-   * itself once, which is how the element reports a search the API refused; the row the user opened
-   * must not disappear under them.
+   * it when the row closes. A failed read leaves the field in place with nothing to offer — the row
+   * the user opened must not disappear under them — and it reports itself twice over: the page that
+   * mounted the field is asked to report the failure, which is what puts the API's message in front of
+   * the user, and the console keeps the failure object for diagnosis. An empty list on its own would
+   * read as nobody being assignable.
    */
   useEffect(() => {
     const controller = new AbortController();
@@ -572,13 +582,14 @@ export function AssigneeAutocompleter({
       (error:unknown) => {
         if (!controller.signal.aborted) {
           console.error('The assignees could not be loaded.', error);
+          onReadFailure?.(error);
           setCandidates([]);
         }
       },
     );
 
     return () => controller.abort();
-  }, [candidatesRequest]);
+  }, [candidatesRequest, onReadFailure]);
 
   const { ref } = useCustomElementEvent<HTMLElement>(CHANGE_EVENT, (detail) => {
     const principal = principalFromDetail(detail);
@@ -615,7 +626,14 @@ export interface AssigneeRemoveButtonProps {
   principal:PlannerPrincipal;
   /** Removes the principal from the assignee filter, given its address. */
   onRemove:(href:string) => void;
-  /** Renders the control unusable, e.g. while the query behind it may not be written. */
+  /**
+   * Renders the control unusable, e.g. while the query behind it may not be written.
+   *
+   * The planner does not set it, and that is deliberate: the replaced page's remove button carried
+   * no disabled state either, and the write a press under a query that may not be written is
+   * refused is reported through the toast instead of being prevented at the control. The prop stays
+   * as the primitive's own API.
+   */
   disabled?:boolean;
 }
 
@@ -671,6 +689,16 @@ export interface UseAssigneeFilterSaveOptions {
    * reads the query again.
    */
   onChange?:(props:QueryProps) => void;
+  /**
+   * Reports the document a stored write answered with, once the API has accepted it.
+   *
+   * The caller owns the URL the settings live in, and a write that went through leaves the settings
+   * stored on the query: reporting the answer is what lets the caller stop describing them as an
+   * unsaved change. It is never called for a query that was never saved -- that write stores nothing
+   * and the settings stay in the URL -- and never for one the API refused, which `onChange` already
+   * rolled back and the toast reported.
+   */
+  onSaved?:(saved:HalResourceShape) => void;
   /** The save to perform. `saveQuery` unless a spec hands in its own. */
   saveImpl?:typeof saveQuery;
 }
@@ -707,7 +735,7 @@ function persistedQueryId(query:HalResourceShape|undefined):string|undefined {
  * replaced view reported after its reload. Nothing else is recorded on this side — the query the API
  * writes is its own record.
  *
- * Two cases write nothing:
+ * Three cases write nothing:
  *
  * - The settings are already what was asked for, e.g. a principal that is already an assignee. The
  *   helpers hand back the very object they were given, which is what is compared here.
@@ -716,10 +744,13 @@ function persistedQueryId(query:HalResourceShape|undefined):string|undefined {
  *   database as a side effect of adding an assignee; the unpersisted planner keeps its settings in
  *   the URL, which is where `onChange` puts them. The success is reported because the filter did
  *   change, which is the whole of what the user sees.
+ * - A saved query the caller may not write. Nothing is written and the props are untouched, so the
+ *   view keeps what it showed, and the withheld change is reported through the toast a refused save
+ *   reports through, rather than passing for a change that happened.
  */
 export function useAssigneeFilterSave(options:UseAssigneeFilterSaveOptions):UseAssigneeFilterSaveResult {
   const {
-    query, queryProps, canUpdateQuery, onChange, saveImpl = saveQuery,
+    query, queryProps, canUpdateQuery, onChange, onSaved, saveImpl = saveQuery,
   } = options;
   const { t } = useI18n();
   const toast = useToast();
@@ -740,8 +771,14 @@ export function useAssigneeFilterSave(options:UseAssigneeFilterSaveOptions):UseA
     setInFlight((count) => count + 1);
 
     try {
-      await saveImpl({ query, queryProps: next, saveAs: false, publicQuery: false });
+      // No visibility is stated: a write to a saved query keeps the one the query already stores, and
+      // a visibility supplied here would be a decision this caller never made — it made a filter
+      // change, not a visibility change, and a shared planner must not become private by way of it.
+      const saved = await saveImpl({ query, queryProps: next, saveAs: false });
       toast.showSuccess(t(SUCCESS_KEY));
+      // The settings the change wrote are stored on the query now, so the caller is told what the API
+      // answered with and can stop describing them as a change of the URL's own.
+      onSaved?.(saved);
     } catch (failure) {
       latestProps.current = previous;
       onChange?.(previous);
@@ -750,7 +787,7 @@ export function useAssigneeFilterSave(options:UseAssigneeFilterSaveOptions):UseA
     } finally {
       setInFlight((count) => count - 1);
     }
-  }, [saveImpl, query, onChange, toast, t]);
+  }, [saveImpl, query, onChange, onSaved, toast, t]);
 
   const apply = useCallback((change:(props:QueryProps) => QueryProps):Promise<void> => {
     const previous = latestProps.current;
@@ -762,15 +799,23 @@ export function useAssigneeFilterSave(options:UseAssigneeFilterSaveOptions):UseA
 
     const stored = persistedQueryId(query) !== undefined;
 
-    // A stored query the caller may not write is left exactly as it is: the decision is the caller's,
-    // read from the query's own links, and nothing here re-derives it. A planner that was never saved
-    // stores nothing -- its settings live in the URL and in the query the view reads from it -- so
-    // applying the change writes no query and needs no permission to write one. It is reported the
-    // way a written change is, which is what the replaced page did on the same page.
+    // A stored query the caller may not write is left exactly as it is, and the withheld change is
+    // reported rather than dropped: nothing is written, the props are not touched, so the filter and
+    // the lane keep the assignee they held, and the user is told why in the banner a refused save
+    // shows. Whether the query may be written is the caller's decision, read from the query's own
+    // links, and nothing here re-derives it. The control that asked stays live, as the replaced
+    // page's remove button was -- it bound no disabled state -- so the press is answered instead of
+    // prevented.
     if (stored && !canUpdateQuery) {
+      toast.showError(t(FAILURE_KEY));
+
       return Promise.resolve();
     }
 
+    // A planner that was never saved stores nothing -- its settings live in the URL and in the query
+    // the view reads from it -- so applying the change writes no query and needs no permission to
+    // write one. It is reported the way a written change is, which is what the replaced page did on
+    // the same page.
     latestProps.current = next;
     onChange?.(next);
 

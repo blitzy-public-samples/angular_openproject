@@ -26,7 +26,7 @@
 //++
 
 import {
-  act, fireEvent, render, waitFor,
+  act, cleanup, fireEvent, render, waitFor,
 } from '@testing-library/react';
 import {
   Fragment, createElement,
@@ -305,6 +305,9 @@ describe('AddExistingPane', () => {
   });
 
   afterEach(() => {
+    // The tree goes with the case that made it, rather than with whatever the runner cleans up for it.
+    cleanup();
+
     // Nothing this pane needs may be fetched from anywhere the endpoint module does not produce.
     const stray = fetchMock.mock.calls
       .map((call) => pathOf(call[0]))
@@ -664,6 +667,33 @@ describe('AddExistingPane', () => {
       pane.unmount();
 
       expect(destroy).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the registration when the page reports the work packages it now draws', async () => {
+      const destroy = vi.spyOn(Draggable.prototype, 'destroy');
+      respond = () => collectionOf([
+        workPackageDocument(Number(INCLUDED_ID), 'Task 2'),
+        workPackageDocument(Number(OTHER_ID), 'Task 3'),
+      ]);
+
+      const pane = renderPane();
+      pane.search(SEARCH_TERM);
+
+      await waitFor(() => {
+        expect(pane.container.querySelector(`.op-wp-single-card-${OTHER_ID}`)).not.toBeNull();
+      }, { timeout: SETTLE_TIMEOUT });
+
+      // The planner reports the ids its timeline draws as its query is answered, and this pane leaves
+      // out the cards they name: a registration replaced for that change would end a gesture already
+      // under the pointer, and the drop would reach no lane.
+      pane.rerender({ excludedWorkPackageIds: [OTHER_ID] });
+
+      await waitFor(() => {
+        expect(pane.container.querySelector(`.op-wp-single-card-${OTHER_ID}`)).toBeNull();
+      }, { timeout: SETTLE_TIMEOUT });
+
+      expect(pane.container.querySelector(`.op-wp-single-card-${INCLUDED_ID}`)).not.toBeNull();
+      expect(destroy).not.toHaveBeenCalled();
     });
   });
 

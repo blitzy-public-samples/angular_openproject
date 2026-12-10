@@ -686,9 +686,25 @@ const WORKSPACE_TYPES = new Map<string, { titleKey:string; paths:string[] }>([
   ['Program', { titleKey: 'js.include_workspaces.types.program', paths: [VERSIONS_ICON_PATH] }],
 ]);
 
-/** Four skeleton lines while the collection loads, as the Angular loader draws. */
-const LOADING_ROWS = [0, 1, 2, 3];
-const SKELETON_LINE_STYLE:CSSProperties = { width: '100%', height: '16px' };
+/**
+ * The bars of the loading placeholder, at the offsets `loading-project-list.component.html`
+ * draws them in: nine rows in a 200x140 box, indented by 10 and 20 units so the bars read as
+ * a project tree. It is the placeholder the replaced `op-loading-project-list` rendered.
+ */
+const LOADING_BARS:{ x:number; y:number }[] = [
+  { x: 0, y: 0 },
+  { x: 10, y: 16 },
+  { x: 10, y: 32 },
+  { x: 20, y: 48 },
+  { x: 20, y: 64 },
+  { x: 0, y: 80 },
+  { x: 10, y: 96 },
+  { x: 10, y: 112 },
+  { x: 0, y: 128 },
+];
+
+/** The colour the replaced loader paints its bars with: the foreground colour it was given. */
+const LOADING_BAR_FILL = 'var(--bgColor-neutral-muted)';
 
 interface ProjectListProps {
   nodes:ProjectNode[];
@@ -1232,11 +1248,19 @@ export function ProjectInclude({
                       data-test-selector="op-project-include--loading"
                       aria-busy="true"
                     >
-                      {LOADING_ROWS.map((row) => (
-                        <div className="mb-3" key={row}>
-                          <div className="SkeletonBox" style={SKELETON_LINE_STYLE} aria-hidden="true" />
-                        </div>
-                      ))}
+                      <svg viewBox="0 0 200 140" aria-hidden="true">
+                        {LOADING_BARS.map((bar) => (
+                          <rect
+                            key={`${bar.x}-${bar.y}`}
+                            x={bar.x}
+                            y={bar.y}
+                            width="100%"
+                            height="12"
+                            rx="1"
+                            fill={LOADING_BAR_FILL}
+                          />
+                        ))}
+                      </svg>
                     </div>
                   )
                   : null}

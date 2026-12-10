@@ -98,24 +98,36 @@ describe('planning locale context', () => {
     expect(readLocale().firstDayOfWeek).toBe(0);
   });
 
-  it('falls back to Monday and to week 1 for blank attributes', () => {
+  it('leaves a blank week start to the language default instead of choosing Monday', () => {
     appendInitializer({ 'data-firstdayofweek': '', 'data-firstweekofyear': '' });
 
     const info = readLocale();
 
-    expect(info.firstDayOfWeek).toBe(1);
+    // Rails answers a blank for an unset `Setting.start_of_week` to mean "use the language default",
+    // which the replaced calendar took from the locale and FullCalendar now takes from its own locale
+    // pack. `undefined` is what leaves that decision there.
+    expect(info.firstDayOfWeek).toBeUndefined();
     expect(info.firstWeekOfYear).toBe(1);
   });
 
-  it('falls back for out-of-range and non-numeric attributes without throwing', () => {
+  it.each<[string, number]>([['0', 0], ['1', 1], ['6', 6]])(
+    'reads a supplied week start of %s as %i',
+    (attribute, expected) => {
+      appendInitializer({ 'data-firstdayofweek': attribute });
+
+      expect(readLocale().firstDayOfWeek).toBe(expected);
+    },
+  );
+
+  it('leaves an out-of-range or non-numeric week start to the language default', () => {
     replaceInitializer({ 'data-firstdayofweek': '7', 'data-firstweekofyear': '0' });
     const outOfRange = readLocale();
-    expect(outOfRange.firstDayOfWeek).toBe(1);
+    expect(outOfRange.firstDayOfWeek).toBeUndefined();
     expect(outOfRange.firstWeekOfYear).toBe(1);
 
     replaceInitializer({ 'data-firstdayofweek': '53', 'data-firstweekofyear': 'abc' });
     const notANumber = readLocale();
-    expect(notANumber.firstDayOfWeek).toBe(1);
+    expect(notANumber.firstDayOfWeek).toBeUndefined();
     expect(notANumber.firstWeekOfYear).toBe(1);
   });
 
@@ -123,7 +135,7 @@ describe('planning locale context', () => {
     const info = readLocale();
 
     expect(info.locale).toBe(window.I18n.locale);
-    expect(info.firstDayOfWeek).toBe(1);
+    expect(info.firstDayOfWeek).toBeUndefined();
     expect(info.firstWeekOfYear).toBe(1);
   });
 

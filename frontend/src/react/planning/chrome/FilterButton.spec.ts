@@ -124,6 +124,25 @@ describe('FilterButton', () => {
     expect(icon?.getAttribute('aria-hidden')).toBe('true');
   });
 
+  it('renders the triangle-down dropdown glyph after its text, as a 16px square hidden from the accessibility tree', () => {
+    const { button } = mountFilterButton();
+    const glyph = button.querySelector<SVGSVGElement>('svg.octicon[triangle-down-icon]');
+    const text = button.querySelector<HTMLElement>('.button--text');
+
+    expect(glyph).not.toBeNull();
+    // The replaced button renders the glyph as its last child, directly after the text, and
+    // the glyph carries nothing but the one path the icon component draws.
+    expect(button.lastElementChild).toBe(glyph);
+    expect(text?.nextElementSibling).toBe(glyph);
+    // `size="small"` of the Angular icon component: a 16px square 16-unit viewBox.
+    expect(glyph?.getAttribute('viewBox')).toBe('0 0 16 16');
+    expect(glyph?.style.width).toBe('16px');
+    expect(glyph?.style.height).toBe('16px');
+    expect(glyph?.getAttribute('aria-hidden')).toBe('true');
+    expect(glyph?.textContent).toBe('');
+    expect(glyph?.querySelectorAll('path')).toHaveLength(1);
+  });
+
   it.each([0, 1, 2])('renders the count %i in a badge inside the button text, zero included', (count) => {
     const { button } = mountFilterButton({ count });
     const text = button.querySelector<HTMLElement>('.button--text');

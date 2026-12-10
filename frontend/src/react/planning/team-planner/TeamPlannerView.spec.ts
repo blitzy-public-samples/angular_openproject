@@ -60,7 +60,7 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import {
-  defaultQueryPath, encodeFilters, queryFormPath, queryPath,
+  defaultQueryPath, queryFormPath, queryPath,
 } from '../api/endpoints';
 import { ToastProvider } from '../components/Toast';
 import { PageContextProvider } from '../context/pageContext';
@@ -105,6 +105,11 @@ const ASSIGNEE_IDS = ['7', '8'];
 const ASSIGNEE_NAMES = ['Bernd', 'Devs'];
 const ASSIGNEE_HREFS = ASSIGNEE_IDS.map((id) => `/api/v3/users/${id}`);
 
+// The principal an assignee change adds, and the one its removal takes away again.
+const NEW_ASSIGNEE_ID = '24';
+const NEW_ASSIGNEE_NAME = 'Tessa';
+const NEW_ASSIGNEE_HREF = `/api/v3/users/${NEW_ASSIGNEE_ID}`;
+
 /*
  * The width the planner's own mobile branch is decided by, as `DeviceService#isMobile` counted it: the
  * side controls are dropped below 544px. The runner's page is 414px wide, so each desktop case states
@@ -123,6 +128,7 @@ const SETTINGS_TRIGGER_SELECTOR = '#work-packages-settings-button';
 const FILTER_TOGGLE_SELECTOR = '#work-packages-filter-toggle-button';
 const SEARCH_INPUT_SELECTOR = '#filter-by-text-input';
 const ADD_EXISTING_TOGGLE = '[data-test-selector="op-team-planner--add-existing-toggle"]';
+const ADD_EXISTING_TOGGLE_CLASS = '.op-team-planner--add-existing-toggle';
 const ADD_EXISTING_PANE = '[data-test-selector="add-existing-pane"]';
 const VIEW_SELECT_TRIGGER = '[data-test-selector="op-team-planner--view-select-dropdown"]';
 const PLANNER_GRID = '.op-team-planner';
@@ -143,6 +149,9 @@ const BREADCRUMB_ITEM_SELECTOR = '.op-breadcrumbs--items > li';
 const BREADCRUMB_CURRENT_SELECTOR = '.op-breadcrumbs--current';
 const FILTER_FORM_CONTENT_SELECTOR = '#query_form_content';
 const APPLIED_FILTER_ROW_SELECTOR = 'li.op-query-filter';
+// The panel's container, marked once the query it describes has answered: the modifier the view drops
+// while a read is in flight, so a case can wait for the read a change caused to have settled.
+const FILTER_CONTAINER_LOADED_SELECTOR = '.work-packages--filters-optional-container.-loaded';
 // The select the add-filter row renders is a hosted Angular element, whose `data-id` carries the JSON
 // encoding the template gives every option, so the row itself is the way to name it.
 const ADD_FILTER_SELECTOR = 'li.advanced-filters--add-filter opce-autocompleter';
@@ -173,9 +182,26 @@ const HOSTILE_TEXT = `<img src=x onerror=window.${PWNED_FLAG}=true><b>bold</b>`;
 // views report what the API said and never compose a sentence of their own.
 const API_ERROR_MESSAGE = 'The request could not be answered.';
 
+// The key a refused read falls back on when the API states no message of its own, read as a key
+// because the translator answers with it.
+const FAILURE_KEY = 'js.hal.error.general';
+
+/*
+ * The settings the page is opened with, pinned as the payload the address carries rather than built
+ * with the serializer: a refused change has to put this very value back, and a value the case derived
+ * from the code under test could agree with a defective restore.
+ */
+const PREVIOUS_PROPS_JSON = '{"f":[{"n":"subject","o":"**","v":["Body"]}]}';
+
 // The term typed into the filter panel's search field, which is the one edit this page offers without
 // a filter schema.
 const SEARCH_TERM = 'Fix';
+// The filter that field writes, as the query payload names it.
+const SEARCH_FILTER_NAME = 'search';
+// The control that drops a filter row from the panel, which is the edit the removal case makes.
+const FILTER_REMOVE_SELECTOR = '.advanced-filters--remove-filter button';
+// The message a refusal the API states reaches the toast with, reported beside that filter's name.
+const REFUSAL_MESSAGE = 'The filter could not be applied.';
 
 // A planner has to be built, laid out and filled from four answers, in a browser, on a host that runs
 // many suites at once. Generous on purpose: it bounds a hang, it does not police a slow answer.
@@ -289,6 +315,45 @@ function filterDocument(id:string):unknown {
 }
 
 /**
+ * The `status` filter a planner stores: every status, published as a plain `values` list because the
+ * filter is on a primitive rather than on records.
+ */
+function statusQueryFilter():unknown {
+  return {
+    _type: 'StatusQueryFilter',
+    name: 'Status',
+    values: [],
+    _links: {
+      filter: { href: '/api/v3/queries/filters/status', title: 'Status' },
+      operator: { href: '/api/v3/queries/operators/%2A', title: 'all' },
+    },
+  };
+}
+
+/**
+ * The query a saved planner shows when a case is about a write: the visibility the query stores and
+ * the two filters it applies, in the shape the API renders them.
+ *
+ * A page whose URL carries no `query_props` renders this document, so it is also the only statement
+ * of the filter set a change made there has to amend.
+ */
+function assigneeWriteQueryDocument():unknown {
+  return {
+    _type: 'Query',
+    id: QUERY_ID,
+    name: QUERY_NAME,
+    public: true,
+    _links: {
+      self: { href: `/api/v3/queries/${QUERY_ID}` },
+      updateImmediately: { href: `/api/v3/queries/${QUERY_ID}`, method: 'patch' },
+      project: { href: PROJECT_API_HREF, title: PROJECT_NAME },
+      update: { href: `${queryPath(QUERY_ID)}/form`, method: 'post' },
+    },
+    filters: [statusQueryFilter(), assigneeQueryFilter()],
+  };
+}
+
+/**
  * One filter a query form publishes, in the shape the form carries it.
  *
  * Neither the element nor a `name` property names the filter it describes: the filter is the single
@@ -318,11 +383,15 @@ function filterSchema(id:string):unknown {
 const PUBLISHED_FILTER_IDS:string[] = [...TEAM_PLANNER_HIDDEN_FILTERS, PLAIN_FILTER_ID];
 
 /**
- * The answer `POST /api/v3/queries/form` gives: the document whose embedded schema carries the filter
- * schemas the panel reads the filters it may add from.
+ * The answer `POST /api/v3/queries/:id/form` gives.
+ *
+ * The embedded schema is what the panel reads the filters it may add from; the payload and the
+ * `commit` action are what a save reads, the payload being the settings the API projected from the
+ * ones the request carried.
  */
 function filterFormDocument():unknown {
   return {
+    _type: 'Query',
     _embedded: {
       schema: {
         _embedded: {
@@ -331,7 +400,9 @@ function filterFormDocument():unknown {
           },
         },
       },
+      payload: { name: QUERY_NAME },
     },
+    _links: { commit: { href: queryPath(QUERY_ID), method: 'patch' } },
   };
 }
 
@@ -423,9 +494,41 @@ const PAGE_CONTEXT:PageContext = {
  */
 const unexpectedRequests:string[] = [];
 
+/** One request the view issued, with the method and the body it carried. */
+interface ApiRequest {
+  url:string;
+  method:string;
+  body:unknown;
+}
+
 interface ApiStub {
   /** Every request the view issued, in order, duplicates included. */
   urls():string[];
+  /** The same requests, with the method and the body each of them carried. */
+  requests():ApiRequest[];
+  /**
+   * Answer the next query read the page issues with a body it cannot read.
+   *
+   * The case of a change the server rejects: every read before it was answered, and the one the change
+   * caused is not, after which the page reads the settings it puts back as usual.
+   */
+  refuseNextQueryRead():void;
+  /**
+   * Answer the next query read with a refusal the API put a message on.
+   *
+   * The other shape a rejected change takes: the server states why, so the toast has a message of its
+   * own and the view still has to say which filter the change was about.
+   */
+  refuseNextQueryReadWithMessage(message:string):void;
+}
+
+/** The body a request carried, decoded, or `undefined` when it carried none. */
+function requestBodyOf(body:unknown):unknown {
+  if (typeof body !== 'string') {
+    return body;
+  }
+
+  return JSON.parse(body) as unknown;
 }
 
 /**
@@ -441,11 +544,22 @@ function stubApi(options?:{
   principals?:unknown;
   principalsStatus?:number;
   filterForm?:unknown;
+  /**
+   * The query document held back until the case settles it.
+   *
+   * The query is the answer the page draws its timeline from, so holding it is the only way to read the
+   * page between its first paint and the document arriving. Every other family answers as it stands.
+   */
+  queryHeldUntil?:Promise<void>;
 }):ApiStub {
   const queryBody = options?.query ?? savedQueryDocument();
   const queryStatus = options?.queryStatus ?? 200;
   const principalsBody = options?.principals ?? principalsDocument();
   const principalsStatus = options?.principalsStatus ?? 200;
+  // How many query reads a case has asked to see refused; every other read is answered as stubbed.
+  let queryReadsToRefuse = 0;
+  // The message a refused read answers with, when the case wants the API to have said something.
+  let queryRefusalMessage:string|undefined;
 
   const fetchMock = vi.fn((input:unknown, init?:RequestInit):Promise<Response> => {
     const url = urlOf(input);
@@ -462,6 +576,12 @@ function stubApi(options?:{
 
     if (path === '/api/v3/principals') {
       return Promise.resolve(jsonResponse(principalsStatus, principalsBody));
+    }
+
+    // The status list the cards read their closed treatment from. Nothing here is closed, so every card
+    // keeps the treatment of an open work package.
+    if (path === '/api/v3/statuses') {
+      return Promise.resolve(jsonResponse(200, collection([])));
     }
 
     // The lanes' assignability, asked as the timeline fills. No case here drags a card, so the answer
@@ -484,7 +604,26 @@ function stubApi(options?:{
     }
 
     if (path.startsWith('/api/v3/queries/')) {
-      return Promise.resolve(jsonResponse(queryStatus, queryBody));
+      // A case that asked for a refusal gets it on the next read, once, and it is the malformed answer
+      // the failed-load state exists for: the read the change caused is the one the page cannot read,
+      // and the settings it puts back are read again as usual.
+      if (method === 'GET' && queryReadsToRefuse > 0) {
+        queryReadsToRefuse -= 1;
+
+        if (queryRefusalMessage !== undefined) {
+          return Promise.resolve(jsonResponse(500, {
+            _type: 'Error',
+            message: queryRefusalMessage,
+          }));
+        }
+
+        return Promise.resolve(new Response('{not json', {
+          status: 200,
+          headers: { 'Content-Type': HAL_ACCEPT },
+        }));
+      }
+
+      return (options?.queryHeldUntil ?? Promise.resolve()).then(() => jsonResponse(queryStatus, queryBody));
     }
 
     if (path === `/api/v3/projects/${PROJECT_ID}/work_packages` || path === '/api/v3/work_packages') {
@@ -498,8 +637,22 @@ function stubApi(options?:{
 
   vi.stubGlobal('fetch', fetchMock);
 
+  const calls = ():[unknown, RequestInit|undefined][] => fetchMock.mock.calls as [unknown, RequestInit|undefined][];
+
   return {
-    urls: () => (fetchMock.mock.calls as unknown[][]).map(([input]) => urlOf(input)),
+    urls: () => calls().map(([input]) => urlOf(input)),
+    requests: () => calls().map(([input, init]) => ({
+      url: urlOf(input),
+      method: (init?.method ?? 'GET').toUpperCase(),
+      body: requestBodyOf(init?.body),
+    })),
+    refuseNextQueryRead: () => {
+      queryReadsToRefuse += 1;
+    },
+    refuseNextQueryReadWithMessage: (message:string) => {
+      queryReadsToRefuse += 1;
+      queryRefusalMessage = message;
+    },
   };
 }
 
@@ -567,6 +720,16 @@ function requireElement<T extends Element>(element:T|null, description:string):T
   return element;
 }
 
+/** A promise the case settles itself, which is how one answer is held back until the page is read. */
+function deferred():{ promise:Promise<void>; resolve:() => void } {
+  let settle:() => void = () => undefined;
+  const promise = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+
+  return { promise, resolve: settle };
+}
+
 /**
  * Waits until a condition holds, without asserting.
  *
@@ -581,9 +744,10 @@ async function waitUntil(condition:() => boolean, description:string):Promise<vo
   }, { timeout:WAIT_TIMEOUT_MS });
 }
 
-/** The text of every element matching a selector, as one string. */
-function textOfAll(root:ParentNode, selector:string):string {
-  return [...root.querySelectorAll(selector)].map((element) => element.textContent ?? '').join(' | ');
+/** The principals the lane headers were handed, read back from the input they serialise. */
+function laneHeaderPrincipals(root:ParentNode):string[] {
+  return [...root.querySelectorAll('.fc-resource [data-principal]')]
+    .map((element) => (JSON.parse(element.getAttribute('data-principal') ?? '{}') as { name?:string }).name ?? '');
 }
 
 /** The message the page reported through the toast of one type. */
@@ -617,6 +781,40 @@ function addFilterIdsOf(container:HTMLElement):string[] {
 function menuLabelsOf(container:HTMLElement):string[] {
   return [...container.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR)]
     .map((item) => (item.textContent ?? '').trim());
+}
+
+/**
+ * The first recorded request `select` accepts, or a failure naming what the case was waiting for: a
+ * write that never happened then fails on the lookup instead of on an unrelated assertion downstream.
+ */
+function firstRequest(api:ApiStub, select:(request:ApiRequest) => boolean, description:string):ApiRequest {
+  const request = api.requests().find(select);
+
+  if (request === undefined) {
+    throw new Error(`The page issued no ${description}.`);
+  }
+
+  return request;
+}
+
+/** The filter document one request carried, as the `filters` parameter of the settings it stated. */
+function filtersOf(request:ApiRequest):unknown {
+  const filters = new URL(request.url, window.location.origin).searchParams.get('filters');
+
+  return JSON.parse(filters ?? 'null') as unknown;
+}
+
+/**
+ * Whether a request stated the settings of the view, which is what the form request of a write carries
+ * and what the panel's own form read does not: the panel reads the schemas, so it states none.
+ */
+function statesTheSettings(request:ApiRequest):boolean {
+  return new URL(request.url, window.location.origin).searchParams.has('filters');
+}
+
+/** The selector a lane's remove control is addressed by: the id of the principal it removes. */
+function removeAssigneeSelector(id:string):string {
+  return `[data-qa-remove-assignee="${id}"]`;
 }
 
 /**
@@ -731,7 +929,7 @@ describe('TeamPlannerView', () => {
       // The assignees the query's filter names, resolved to principals and drawn as one lane each. The
       // lane's row and its header are rendered by two different passes, so both are waited for.
       await waitUntil(
-        () => ASSIGNEE_NAMES.every((name) => textOfAll(container, '.fc-resource').includes(name)),
+        () => ASSIGNEE_NAMES.every((name) => laneHeaderPrincipals(container).includes(name)),
         'both lane headers',
       );
 
@@ -748,9 +946,10 @@ describe('TeamPlannerView', () => {
 
       const filters = new URL(principalRequests[0], window.location.origin).searchParams.get('filters');
 
-      expect(JSON.parse(filters ?? 'null')).toEqual(
-        JSON.parse(encodeFilters([['id', '=', ASSIGNEE_IDS]])) as unknown,
-      );
+      // The document is pinned as the literal the encoder must produce rather than re-encoded with the
+      // same helper the view uses, so a defect in `encodeFilters` fails this case instead of cancelling
+      // itself out.
+      expect(JSON.parse(filters ?? 'null')).toEqual([{ id: { operator: '=', values: ['7', '8'] } }]);
     });
   });
 
@@ -861,6 +1060,41 @@ describe('TeamPlannerView', () => {
     });
   });
 
+  describe('the side controls beside the timeline', () => {
+    it('withholds them until the document the timeline draws has arrived', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      const heldQuery = deferred();
+      stubApi({ queryHeldUntil:heldQuery.promise });
+
+      const { container } = mountView();
+
+      // The query is still in flight, so there is no timeline for the group to sit beside. The planner
+      // itself is already painted, which is what makes the absence the gate's rather than the page's:
+      // the toggle, the selector its page object drives and the view select are all withheld.
+      expect(container.querySelector(PLANNER_CALENDAR_PANE)).not.toBeNull();
+      expect(container.querySelector(ADD_EXISTING_TOGGLE_CLASS)).toBeNull();
+      expect(container.querySelector(ADD_EXISTING_TOGGLE)).toBeNull();
+      expect(container.querySelector(VIEW_SELECT_TRIGGER)).toBeNull();
+
+      await act(async () => {
+        heldQuery.resolve();
+        await heldQuery.promise;
+      });
+
+      // The document has arrived, so the timeline is there and the side controls come with it.
+      await waitUntil(
+        () => container.querySelector(ADD_EXISTING_TOGGLE) !== null,
+        'the add-existing toggle beside the loaded timeline',
+      );
+
+      const toggle = requireElement(container.querySelector<HTMLElement>(ADD_EXISTING_TOGGLE), 'add-existing toggle');
+
+      expect(toggle.getAttribute('title')).toBe(ADD_EXISTING_TITLE_KEY);
+      expect(container.querySelector(VIEW_SELECT_TRIGGER)).not.toBeNull();
+    });
+  });
+
   describe('a refused principal lookup', () => {
     it('reports the API message and keeps the planner usable', async () => {
       window.history.replaceState({}, '', SAVED_PLANNER_PATH);
@@ -923,6 +1157,258 @@ describe('TeamPlannerView', () => {
       expect(paramsAfter.get('cdate')).toBe(paramsBefore.get('cdate'));
       expect(paramsAfter.get('cview')).toBe(paramsBefore.get('cview'));
     });
+
+    it('puts the settings it replaced back when the read the change caused is refused', async () => {
+      // The page opens on a filter set of its own, which is the set a refused change has to leave behind.
+      window.history.replaceState(
+        {},
+        '',
+        `${SAVED_PLANNER_PATH}?query_props=${encodeURIComponent(PREVIOUS_PROPS_JSON)}`,
+      );
+
+      const api = stubApi();
+      const { container } = mountView();
+
+      await waitUntil(
+        () => container.querySelector(FILTER_CONTAINER_LOADED_SELECTOR) !== null,
+        'the query the address names to load',
+      );
+
+      openFilterPanel(container);
+
+      const search = await waitFor(
+        () => requireElement(container.querySelector<HTMLInputElement>(SEARCH_INPUT_SELECTOR), 'search field'),
+        { timeout:WAIT_TIMEOUT_MS },
+      );
+
+      // The read the search writes is the one the server refuses, and the reads after it are answered:
+      // the refusal belongs to the change, not to the page.
+      api.refuseNextQueryRead();
+
+      fireEvent.change(search, { target: { value: SEARCH_TERM } });
+
+      // The change really was written first: the query was read with the filter it added.
+      await waitUntil(
+        () => api.requests().some((request) => JSON.stringify(filtersOf(request)).includes(SEARCH_TERM)),
+        'the changed settings to reach the query',
+      );
+
+      // Restored: the address carries the settings it carried before the change, as they were written.
+      await waitUntil(
+        () => new URLSearchParams(window.location.search).get('query_props') === PREVIOUS_PROPS_JSON,
+        'the previous settings to be restored',
+      );
+
+      // The toast reports the failure the API answered with and names the filter the change rewrote,
+      // which is what the user has to act on now that the set it was applied to is back as it was.
+      await waitUntil(() => toastText(container, 'error').includes(FAILURE_KEY), 'the refusal to be reported');
+
+      expect(toastText(container, 'error')).toContain(SEARCH_FILTER_NAME);
+    });
+
+    it('names the filter it could not apply beside the message the API refused with', async () => {
+      window.history.replaceState(
+        {},
+        '',
+        `${SAVED_PLANNER_PATH}?query_props=${encodeURIComponent(PREVIOUS_PROPS_JSON)}`,
+      );
+
+      const api = stubApi();
+      const { container } = mountView();
+
+      await waitUntil(
+        () => container.querySelector(FILTER_CONTAINER_LOADED_SELECTOR) !== null,
+        'the query the address names to load',
+      );
+
+      openFilterPanel(container);
+
+      const search = await waitFor(
+        () => requireElement(container.querySelector<HTMLInputElement>(SEARCH_INPUT_SELECTOR), 'search field'),
+        { timeout:WAIT_TIMEOUT_MS },
+      );
+
+      // This refusal carries a message of its own, which is the shape every HTTP answer the API refuses
+      // takes: the toast prefers it, and the filter the change was about still has to be named.
+      api.refuseNextQueryReadWithMessage(REFUSAL_MESSAGE);
+
+      fireEvent.change(search, { target: { value: SEARCH_TERM } });
+
+      await waitUntil(
+        () => toastText(container, 'error').includes(SEARCH_FILTER_NAME),
+        'the refused filter to be named',
+      );
+
+      expect(toastText(container, 'error')).toContain(REFUSAL_MESSAGE);
+      expect(toastText(container, 'error')).toContain(SEARCH_FILTER_NAME);
+    });
+
+    it('names a filter the change dropped when the read it caused is refused', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      // The stored query applies the plain filter the panel renders a row for, which is the row this
+      // case removes.
+      const api = stubApi({ query: filteredQueryDocument([PLAIN_FILTER_ID]) });
+      const { container } = mountView();
+
+      await waitUntil(
+        () => container.querySelector(FILTER_CONTAINER_LOADED_SELECTOR) !== null,
+        'the query the address names to load',
+      );
+
+      const panel = openFilterPanel(container);
+
+      const remove = await waitFor(
+        () => requireElement(panel.querySelector<HTMLButtonElement>(FILTER_REMOVE_SELECTOR), 'filter remove button'),
+        { timeout:WAIT_TIMEOUT_MS },
+      );
+
+      // The read the removal writes is the one the server refuses, the way it refuses any change.
+      api.refuseNextQueryRead();
+
+      fireEvent.click(remove);
+
+      // The set the change replaced is put back, and the filter it dropped is named: the row it
+      // belonged to is back with the restore, so its name is what tells the user what was refused.
+      await waitUntil(
+        () => toastText(container, 'error').includes(PLAIN_FILTER_ID),
+        'the dropped filter to be named',
+      );
+
+      expect(new URLSearchParams(window.location.search).get('query_props')).toBeNull();
+    });
+
+    it('keeps the settings the change wrote when the read answers, restoring nothing', async () => {
+      window.history.replaceState(
+        {},
+        '',
+        `${SAVED_PLANNER_PATH}?query_props=${encodeURIComponent(PREVIOUS_PROPS_JSON)}`,
+      );
+
+      const api = stubApi();
+      const { container } = mountView();
+
+      await waitUntil(
+        () => container.querySelector(FILTER_CONTAINER_LOADED_SELECTOR) !== null,
+        'the query the address names to load',
+      );
+
+      openFilterPanel(container);
+
+      const search = await waitFor(
+        () => requireElement(container.querySelector<HTMLInputElement>(SEARCH_INPUT_SELECTOR), 'search field'),
+        { timeout:WAIT_TIMEOUT_MS },
+      );
+
+      fireEvent.change(search, { target: { value: SEARCH_TERM } });
+
+      await waitUntil(
+        () => api.requests().some((request) => JSON.stringify(filtersOf(request)).includes(SEARCH_TERM)),
+        'the changed settings to reach the query',
+      );
+
+      // Nothing the page asked for is still in flight, so the read the change caused has answered: the
+      // moment a refused one would have been restored at.
+      await waitUntil(
+        () => queryClient.getQueryCache().findAll().every((query) => query.state.fetchStatus !== 'fetching'),
+        'the read the change caused to answer',
+      );
+
+      // The set the change wrote is the set the address still names, with the filter it added beside the
+      // one the page was opened with, and nothing was reported.
+      expect(new URLSearchParams(window.location.search).get('query_props')).not.toBe(PREVIOUS_PROPS_JSON);
+      expect(parseQueryProps(new URLSearchParams(window.location.search).get('query_props'))?.f).toEqual([
+        { n:PLAIN_FILTER_ID, o:'**', v:['Body'] },
+        { n:SEARCH_FILTER_NAME, o:'**', v:[SEARCH_TERM] },
+      ]);
+      expect(toastText(container, 'error')).toBe('');
+    });
+  });
+
+  describe('an assignee change on a saved planner', () => {
+    it('adds the new principal to the filter set the query stores and keeps its visibility', async () => {
+      // A saved planner's address carries no `query_props`: the query document is the only statement of
+      // the filters the view shows, so it is the set the change has to be added to.
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      const api = stubApi({ query: assigneeWriteQueryDocument() });
+      const { container } = mountView();
+
+      await waitUntil(
+        () => ASSIGNEE_NAMES.every((name) => laneHeaderPrincipals(container).includes(name)),
+        'both lane headers',
+      );
+
+      fireEvent.click(requireElement(container.querySelector(FOOTER_ADD_ASSIGNEE), 'footer add-assignee control'));
+
+      const completer = await waitFor(
+        () => requireElement(container.querySelector<HTMLElement>('opce-autocompleter'), 'assignee search'),
+        { timeout:WAIT_TIMEOUT_MS },
+      );
+
+      completer.dispatchEvent(new CustomEvent('change', {
+        detail: { id:NEW_ASSIGNEE_ID, name:NEW_ASSIGNEE_NAME, href:NEW_ASSIGNEE_HREF },
+      }));
+
+      await waitUntil(
+        () => api.requests().some((request) => request.method === 'PATCH'),
+        'the write to reach the query',
+      );
+
+      // The settings the write states are the stored filters with the principal added to the assignee
+      // filter's own values: the lanes the query already had stay, and the new principal joins them.
+      const formRequest = firstRequest(
+        api,
+        (request) => request.method === 'POST' && statesTheSettings(request),
+        'form request carrying the settings of the change',
+      );
+
+      expect(filtersOf(formRequest)).toEqual([
+        { status: { operator: '*', values: [] } },
+        { assignee: { operator: '=', values: [...ASSIGNEE_IDS, NEW_ASSIGNEE_ID] } },
+      ]);
+
+      // The write carries the visibility the document stores and states none of its own: the query is
+      // public, so the body says so, and an assignee change can never turn a shared planner private.
+      const write = firstRequest(api, (request) => request.method === 'PATCH', 'write to the query');
+
+      expect(pathnameOf(write.url)).toBe(queryPath(QUERY_ID));
+      expect((write.body as { public?:unknown }).public).toBe(true);
+    });
+
+    it('takes only the removed principal off the filter and leaves the others in place', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      const api = stubApi({ query: assigneeWriteQueryDocument() });
+      const { container } = mountView();
+
+      const removeControl = removeAssigneeSelector(ASSIGNEE_IDS[0]);
+
+      await waitUntil(
+        () => container.querySelector(removeControl) !== null,
+        'the remove control of the first lane',
+      );
+
+      fireEvent.click(requireElement(container.querySelector<HTMLElement>(removeControl), 'remove control'));
+
+      await waitUntil(
+        () => api.requests().some((request) => request.method === 'PATCH'),
+        'the write to reach the query',
+      );
+
+      // The removed principal is dropped from the filter's values and the filter itself stays, holding
+      // the other assignee beside the filter the change never touched.
+      const formRequest = firstRequest(
+        api,
+        (request) => request.method === 'POST' && statesTheSettings(request),
+        'form request carrying the settings of the change',
+      );
+
+      expect(filtersOf(formRequest)).toEqual([
+        { status: { operator: '*', values: [] } },
+        { assignee: { operator: '=', values: [ASSIGNEE_IDS[1]] } },
+      ]);
+    });
   });
 
   describe('the page shell', () => {
@@ -954,7 +1440,9 @@ describe('TeamPlannerView', () => {
 
       const crumbs = [...container.querySelectorAll<HTMLElement>(BREADCRUMB_ITEM_SELECTOR)];
 
-      expect(crumbs.map((crumb) => crumb.textContent)).toEqual([
+      // The crumb of the page the user is on puts the section the side menu files the query under in
+      // front of its name, so each crumb's own label is its bold child where it has one.
+      expect(crumbs.map((crumb) => crumb.querySelector('b')?.textContent ?? crumb.textContent)).toEqual([
         PROJECT_NAME,
         TEAM_PLANNERS_LABEL_KEY,
         QUERY_NAME,
@@ -1113,6 +1601,26 @@ describe('TeamPlannerView', () => {
       expect(container.querySelector<HTMLInputElement>(TITLE_INPUT_SELECTOR)?.value).toBe(UNSAVED_TITLE_KEY);
     });
 
+    it('logs one diagnostic for the response it could not read, beside the toast', async () => {
+      window.history.replaceState({}, '', SAVED_PLANNER_PATH);
+
+      stubApi({ queryStatus: 500, query: { _type: 'Error', message: API_ERROR_MESSAGE } });
+
+      const consoleErrorSpy = vi.spyOn(console, 'error');
+      const { container } = mountView();
+
+      await waitUntil(() => toastText(container, 'error').includes(API_ERROR_MESSAGE), 'the reported failure');
+
+      // The failed-load state owes one console diagnostic beside the toast. The calls are told apart by
+      // the failure they carry, so whatever the framework itself logs cannot colour the count, and the
+      // reporting hook's own deduplication is what keeps a re-render from adding a second one.
+      const diagnostics = (consoleErrorSpy.mock.calls as unknown[][])
+        .filter((call) => String((call[1] as { message?:unknown }|undefined)?.message) === API_ERROR_MESSAGE);
+
+      expect(diagnostics).toHaveLength(1);
+      expect(typeof diagnostics[0][0]).toBe('string');
+    });
+
     it('treats a malformed query_props as absent rather than failing the page', async () => {
       window.history.replaceState(
         {},
@@ -1147,12 +1655,13 @@ describe('TeamPlannerView', () => {
         'the title to carry the name',
       );
 
-      // The name reaches the field as a value and the crumb as a text child, so no element was built
-      // from it and the handler it carries never ran.
+      // The name reaches the field as a value and the crumb as a text child of the bold element that
+      // sits behind the section prefix, so no element was built from it and the handler it carries
+      // never ran.
       expect(requireElement(
         container.querySelector<HTMLElement>(BREADCRUMB_CURRENT_SELECTOR),
         'current crumb',
-      ).textContent).toBe(HOSTILE_TEXT);
+      ).querySelector('b')?.textContent).toBe(HOSTILE_TEXT);
 
       const titleContainer = requireElement(
         container.querySelector<HTMLElement>('.editable-toolbar-title--container'),
@@ -1179,7 +1688,7 @@ describe('TeamPlannerView', () => {
       const { container } = mountView();
 
       await waitUntil(
-        () => ASSIGNEE_NAMES.every((name) => textOfAll(container, '.fc-resource').includes(name)),
+        () => ASSIGNEE_NAMES.every((name) => laneHeaderPrincipals(container).includes(name)),
         'the planner to be drawn',
       );
 

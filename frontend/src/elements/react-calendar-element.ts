@@ -33,6 +33,13 @@ import { defineReactElement, readJsonStringAttribute } from './react-element-bas
 
 interface CalendarElementProps {
   queryId?:string;
+  /**
+   * The element itself, handed on to the view.
+   *
+   * The view writes the identity a save adopted back into the `data-query-id` attribute it read here, so a
+   * calendar created from this page describes the calendar it shows without waiting for a reload.
+   */
+  hostElement:HTMLElement;
 }
 
 // The calendar page as the Rails view mounts it in place of the Angular `opce-calendar-view`. Everything
@@ -59,10 +66,13 @@ interface CalendarElementProps {
 // component's `styleUrls` and reach no React mount, so the host installs them, once per document for both
 // planning views.
 //
+// The element is handed to the view as well as the id it carries: the attribute is read once per mount, so a
+// save the page performs has to write the adopted query id back into it for the attribute to keep naming the
+// calendar the element shows.
+//
 // No provider and no toast wraps the view: the base already supplies the error boundary, the mount's own
-// query client and the page context, and the view renders its own toast inside. No `calendar` prop is
-// passed either -- production always renders the real calendar, and that knob exists for the chrome's own
-// tests.
+// query client and the page context, and the view renders its own toast inside. No `calendar` prop is passed
+// either -- production always renders the real calendar, and that knob exists for the chrome's own tests.
 defineReactElement<CalendarElementProps>({
   tag: 'op-react-calendar-view',
   bodyClasses: ['router--calendar'],
@@ -70,6 +80,12 @@ defineReactElement<CalendarElementProps>({
     { id: CALENDAR_LAYOUT_STYLE_ID, css: CALENDAR_LAYOUT_CSS },
     { id: PAGE_CHROME_STYLE_ID, css: PAGE_CHROME_CSS },
   ],
-  readProps: (element) => ({ queryId: readJsonStringAttribute(element, 'data-query-id') }),
-  render: (props) => createElement(CalendarView, { queryId: props.queryId }),
+  readProps: (element) => ({
+    queryId: readJsonStringAttribute(element, 'data-query-id'),
+    hostElement: element,
+  }),
+  render: (props) => createElement(CalendarView, {
+    queryId: props.queryId,
+    hostElement: props.hostElement,
+  }),
 });

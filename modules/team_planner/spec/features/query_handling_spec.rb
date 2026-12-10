@@ -62,6 +62,15 @@ RSpec.describe "Team planner query handling", :js, with_ee: %i[team_planner_view
            due_date: Time.zone.today + 1.day,
            subject: "A task for the user")
   end
+  # A principal the stored planner does not hold yet, which is what makes adding one a real change.
+  shared_let(:other_user) do
+    create(:user,
+           member_with_permissions: { project => %w[
+             view_work_packages
+             view_team_planner
+             manage_team_planner
+           ] })
+  end
   shared_let(:bug) do
     create(:work_package,
            project:,
@@ -134,6 +143,23 @@ RSpec.describe "Team planner query handling", :js, with_ee: %i[team_planner_view
     # .. but not in the work packages module
     work_package_page.visit!
     query_menu.expect_no_item "I am your Query"
+  end
+
+  it "keeps the assignee the API stored without claiming an unsaved change" do
+    team_planner.save_as "Stored team planner"
+    loading_indicator_saveguard
+
+    team_planner.add_assignee other_user
+    loading_indicator_saveguard
+    team_planner.expect_assignee other_user
+
+    # The change is applied to the address at once and stored a moment later. Once the API has
+    # answered, the query holds the assignee: the address drops the settings of the page's own, and the
+    # chrome stops offering a save for a change that is already stored.
+    expect(page).to have_no_current_path(/query_props/, url: true)
+    query_title.expect_not_changed
+    # The assignee filter is hidden, so the badge still counts the one applied filter.
+    filters.expect_filter_count("1")
   end
 
   it_behaves_like "module specific query view management" do

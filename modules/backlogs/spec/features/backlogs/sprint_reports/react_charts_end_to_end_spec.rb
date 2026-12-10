@@ -124,10 +124,17 @@ RSpec.describe "React sprint report charts", :js, with_ee: %i[sprint_report_pro_
     find("op-react-burndown-chart canvas[role='img']", wait: 20)
     created_resolved_canvas = find("op-react-created-resolved-chart canvas[role='img']", wait: 20)
 
-    # The canvas is named after the key the component reads, so the label is compared with the
-    # page's own translation of that key rather than with the string it happens to resolve to.
+    # The canvas is named after the series the payload carries -- the labels Rails itself
+    # translated -- and not after the y-axis unit, so the label is compared with what the payload
+    # says rather than with a string the component happens to resolve.
     expect(created_resolved_canvas["aria-label"])
-      .to eq page.evaluate_script("I18n.t('js.created_resolved_chart.work_packages')")
+      .to eq page.evaluate_script(<<~JS)
+        (() => {
+          const element = document.querySelector("op-react-created-resolved-chart");
+          return JSON.parse(element.getAttribute("chart-data")).series
+            .map((series) => series.label).join(" / ");
+        })()
+      JS
 
     expect(page.evaluate_script("window.__cspViolations")).to be_empty
   end

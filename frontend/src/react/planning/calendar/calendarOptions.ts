@@ -36,7 +36,6 @@ import {
   EventMountArg,
   EventSourceInput,
 } from '@fullcalendar/core';
-import allLocales from '@fullcalendar/core/locales-all';
 import dayGridPlugin from '@fullcalendar/daygrid';
 import interactionPlugin, {
   EventDragStartArg,
@@ -45,6 +44,8 @@ import interactionPlugin, {
   EventResizeStartArg,
   EventResizeStopArg,
 } from '@fullcalendar/interaction';
+
+import { FULL_CALENDAR_LOCALES } from '../i18n/fullCalendarLocales';
 
 /** A weekday as `GET /api/v3/days/week` returns it, mirroring `IWeekday`. */
 export interface WeekdayLike {
@@ -256,22 +257,29 @@ export interface BuildCalendarOptionsInput {
    * `openproject_initializer` meta tag, where `locale_first_day_of_week` has already converted
    * `Setting.start_of_week` to it.
    *
+   * Absent — and then left off the option object entirely — when the page supplied no weekday: Rails
+   * emits a blank week start for an unset `Setting.start_of_week` to mean "use the language
+   * default", so FullCalendar's own locale pack decides — Sunday for `en` — exactly as the Angular
+   * calendar rendered, whose `ConfigurationService#startOfWeek()` fell back to the locale's first
+   * day for the same setting. Supplying a weekday here would move every grid column off it.
+   *
    * The Angular calendar fed the same-named option from `ConfigurationService#startOfWeek()`,
    * which is `Setting.start_of_week` unconverted: 1 (Monday) through 7 (Sunday), Sunday as 7. A
    * value from that numbering has to be converted before it arrives here, so `buildCalendarOptions`
    * rejects anything outside 0..6 rather than omit the option and let FullCalendar's own default
    * hide the mistake.
    */
-  firstDayOfWeek:number;
+  firstDayOfWeek?:number;
   /**
-   * The user's time zone, as the application configuration reports it. Left out, FullCalendar renders
+   * The user's time zone, as `meta[name="current_user"]` reports it. Left out, FullCalendar renders
    * in its own `local` zone, which is what the Angular calendar does when no time zone is configured.
    */
   timeZone?:string;
   /**
-   * The renderer of a day header's text, built from the date format the application configuration
-   * reports. Left out, FullCalendar renders its own header text, as the Angular calendar does when
-   * no date format is configured.
+   * The renderer of a day header's text, built from a date format. Left out, FullCalendar renders
+   * its own header text, as the Angular calendar does when no date format is configured — which is
+   * the case here: the configured date format is published only by an endpoint this front end does
+   * not call, so no caller supplies this and the option stays off the option object.
    */
   dayHeaderContent?:(arg:DayHeaderContentArg) => string;
   weekdays:WeekdayLike[];
@@ -284,22 +292,22 @@ export interface BuildCalendarOptionsInput {
  * The calendar's FullCalendar options: the Angular calendar's `defaultOptions()` plus the options
  * its `wp-calendar` component added on top.
  *
- * `timeZone` and `dayHeaderContent` are optional inputs the caller may supply, and each is
- * placed on the option object only when it is supplied. No shipped caller reads a configured time
- * zone or date format from the application configuration — that address is not part of this tree's
- * closed endpoint inventory — so the calendar keeps FullCalendar's own zone and its own header
- * text, which is what the Angular calendar renders when neither is configured.
+ * `timeZone` is the user's own zone, which the calendar view reads off the page's
+ * `current_user` meta tag; `dayHeaderContent` has no source this front end can reach, because the
+ * configured date format is published only by an endpoint outside the closed set of addresses the
+ * tree calls. Each is placed on the option object only when the caller supplies it, so a calendar
+ * without a configured time zone or date format keeps FullCalendar's own zone and header text —
+ * which is what the Angular calendar renders in that case.
  */
 export function buildCalendarOptions(input:BuildCalendarOptionsInput):CalendarOptions {
   const initialView = calendarViewOrUndefined(input.initialView);
 
   const options:CalendarOptions & CalendarHandlers = {
     plugins: CALENDAR_PLUGINS,
-    locales: allLocales,
+    locales: FULL_CALENDAR_LOCALES,
     locale: input.locale,
     height: '100%',
     headerToolbar: CALENDAR_HEADER_TOOLBAR,
-    firstDay: firstDayOfWeekOrThrow(input.firstDayOfWeek),
     fixedWeekCount: false,
     editable: true,
     selectable: true,
@@ -334,8 +342,14 @@ export function buildCalendarOptions(input:BuildCalendarOptionsInput):CalendarOp
     options.initialView = initialView;
   }
 
-  // Only the values the configuration supplied reach the option object, so FullCalendar falls back to
-  // its own defaults rather than receiving a zone or a renderer this page never configured.
+  // A page that supplies no week start keeps the locale pack's own first day, so the option is left
+  // off rather than filled with a weekday the page never configured.
+  if (input.firstDayOfWeek !== undefined) {
+    options.firstDay = firstDayOfWeekOrThrow(input.firstDayOfWeek);
+  }
+
+  // Only the values the caller supplied reach the option object, so FullCalendar falls back to its
+  // own defaults rather than receiving a zone or a renderer this page never configured.
   if (input.timeZone !== undefined) {
     options.timeZone = input.timeZone;
   }

@@ -38,7 +38,7 @@ import { defaultQueryPath, queryPath } from '../api/endpoints';
 import type { HalResourceShape } from '../api/hal';
 import { PageContextProvider } from '../context/pageContext';
 import { QueryProvider } from '../state/QueryProvider';
-import { MAX_DISPLAYED, dateFilter, queryParamsFromProps } from './useQueryProps';
+import { MAX_DISPLAYED } from './useQueryProps';
 import { deriveQueryPropsFromQuery, useQueryResource } from './useQueryResource';
 import type { QueryResourceOptions } from './useQueryResource';
 
@@ -86,14 +86,12 @@ const SAVED_QUERY = halDocument({
     {
       _type: 'DatesIntervalQueryFilter',
       name: 'Dates',
+      // A window is not a filter on records, so the API renders each bound as a plain string in the filter's
+      // own `values` array and publishes no `_links.values` for it.
+      values: ['2025-12-01', '2025-12-31'],
       _links: {
         filter: { href: '/api/v3/queries/filters/datesInterval', title: 'Dates' },
         operator: { href: `/api/v3/queries/operators/${OPERATOR_BETWEEN}`, title: 'between' },
-        // A window is not a resource, so the API renders each bound as a link with no href.
-        values: [
-          { href: null, title: '2025-12-01' },
-          { href: null, title: '2025-12-31' },
-        ],
       },
     },
     {
@@ -180,26 +178,65 @@ const INLINE_QUERY = halDocument({
   },
 });
 
-/** A query whose filters carry a boolean value and a value that is not a resource. */
+/** A query whose filters carry a boolean value and a window, neither of them a filter on records. */
 const SHORTHAND_FILTER_QUERY = halDocument({
   filters: [
     {
+      // A boolean list is not a filter on records, so its values are the filter's own top-level array.
+      values: [true],
       _links: {
         filter: { href: '/api/v3/queries/filters/manualSortOrder' },
         operator: { href: '/api/v3/queries/operators/%3D' },
-        values: [true],
       },
     },
     {
+      // A date is not a resource either: each bound travels as a plain string in that same array.
+      values: ['2025-12-01', '2025-12-31'],
       _links: {
         filter: { href: '/api/v3/queries/filters/createdAt' },
         operator: { href: `/api/v3/queries/operators/${OPERATOR_BETWEEN}` },
-        // A date is not a resource, so the API renders it as a link with no href and the
-        // value travels in its title; the principal beside it travels as its id.
-        values: [
-          { href: null, title: '2025-12-01' },
-          { href: '/api/v3/principals/9', title: 'Jane Doe' },
-        ],
+      },
+    },
+  ],
+});
+
+/**
+ * A saved query holding the three filter shapes a calendar meets, each as the API renders it: a text filter
+ * with a value, the window the query was saved with, and a filter on a record.
+ *
+ * The first two carry their values in the filter's own `values` array and publish no resource links; the
+ * third publishes `_links.values` of resource links and no top-level array. Both shapes have to reach the
+ * request, or a saved query's filters narrow nothing.
+ */
+const TEXT_AND_RECORD_FILTER_QUERY = halDocument({
+  _type: 'Query',
+  id: 9,
+  filters: [
+    {
+      _type: 'SubjectQueryFilter',
+      name: 'Subject',
+      values: ['zzz-no-such-subject'],
+      _links: {
+        filter: { href: '/api/v3/queries/filters/subject', title: 'Subject' },
+        operator: { href: '/api/v3/queries/operators/~', title: 'contains' },
+      },
+    },
+    {
+      _type: 'DatesIntervalQueryFilter',
+      name: 'Dates',
+      values: ['2025-12-01', '2025-12-31'],
+      _links: {
+        filter: { href: '/api/v3/queries/filters/datesInterval', title: 'Dates' },
+        operator: { href: `/api/v3/queries/operators/${OPERATOR_BETWEEN}`, title: 'between' },
+      },
+    },
+    {
+      _type: 'AssigneeQueryFilter',
+      name: 'Assignee',
+      _links: {
+        filter: { href: '/api/v3/queries/filters/assignee', title: 'Assignee' },
+        operator: { href: '/api/v3/queries/operators/%3D', title: 'is' },
+        values: [{ href: '/api/v3/users/3', title: 'Jane Doe' }],
       },
     },
   ],
@@ -357,14 +394,28 @@ describe('useQueryResource', () => {
 
       expect(props.f).toEqual([
         { n: 'manualSortOrder', o: '=', v: ['t'] },
-        { n: 'createdAt', o: '<>d', v: ['2025-12-01', '9'] },
+        { n: 'createdAt', o: '<>d', v: ['2025-12-01', '2025-12-31'] },
         { n: 'datesInterval', o: '<>d', v: [WINDOW_START, WINDOW_END] },
+      ]);
+    });
+
+    it('reads a filter\'s values from whichever of the two arrays the API renders them in', () => {
+      const props = deriveQueryPropsFromQuery(TEXT_AND_RECORD_FILTER_QUERY);
+
+      // A text filter and a window carry their values in the filter's own `values` array, a filter on a
+      // record publishes them as resource links under `_links.values`, and the API renders one shape or the
+      // other per filter — never both. The expected filters are spelled out here by hand: computing them
+      // with the mapping under test would let one defect satisfy both sides of the assertion.
+      expect(props.f).toEqual([
+        { n: 'subject', o: '~', v: ['zzz-no-such-subject'] },
+        { n: 'datesInterval', o: '<>d', v: ['2025-12-01', '2025-12-31'] },
+        { n: 'assignee', o: '=', v: ['3'] },
       ]);
     });
   });
 
   describe('the request the URL state calls for', () => {
-    it('reads a saved query without settings, and keeps the collection out of the answer', async () => {
+    it('reads a saved query without settings and renders the settings it stores', async () => {
       goTo(SAVED_CALENDAR_PATH);
 
       const answer = deferredResponse();
@@ -388,7 +439,27 @@ describe('useQueryResource', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
       // No settings were sent, so the document arrived as it was persisted.
       expect(result.current.query).toEqual(SAVED_QUERY);
-      expect(result.current.queryProps).toBeUndefined();
+      // And the settings the view renders are the ones that document stores, spelled out here by hand from
+      // the fixture: its two columns, its sort, its three filters in the order it lists them — the stored
+      // window among them, because this case passes no window for the view to put in its place — and its
+      // timestamps. The pagination is the view's own, so the hook pins none of it.
+      expect(result.current.queryProps).toEqual({
+        c: ['id', 'subject'],
+        hi: false,
+        g: '',
+        dr: 'cards',
+        is: false,
+        tv: false,
+        t: 'id:asc',
+        f: [
+          { n: 'status', o: '*', v: [] },
+          { n: 'datesInterval', o: '<>d', v: ['2025-12-01', '2025-12-31'] },
+          { n: 'assignee', o: '=', v: ['3'] },
+        ],
+        ts: 'P1D',
+      });
+      expect(result.current.queryProps).not.toHaveProperty('pp');
+      expect(result.current.queryProps).not.toHaveProperty('pa');
       expect(result.current.isLoading).toBe(false);
       expect(result.current.error).toBeUndefined();
     });
@@ -409,14 +480,19 @@ describe('useQueryResource', () => {
       expect(url).toContain('columns%5B%5D=id');
       expect(url).toContain(`pageSize=${MAX_DISPLAYED}`);
       expect(url).toContain('offset=1');
-      // The address is the builder's answer for the mapped settings, scoped to the page's project, and the
-      // raw blob was not sent.
-      expect(url).toBe(defaultQueryPath(queryParamsFromProps({
-        c: ['id'],
-        f: [{ n: 'status', o: '*', v: [] }, dateFilter(WINDOW_START, WINDOW_END)],
-        pp: MAX_DISPLAYED,
-        pa: 1,
-      }), PROJECT_IDENTIFIER));
+      // This literal is the whole address, taken from the request the hook made and then read parameter by
+      // parameter against the mapping table of `queryParamsFromProps`: `columns[]` from `c`, `groupBy` set to
+      // the empty string because the mapped settings group by nothing, `filters` as the JSON pair the payload
+      // became with the window it carried replaced, and `offset`/`pageSize` from `pa`/`pp`. Spelling the whole
+      // address out is what makes a defect in that mapping fail this line, where computing it with the mapping
+      // under test would let one defect satisfy both sides. `timelineVisible` is absent because the payload
+      // carries no `tv` and the builder drops a parameter whose value is `undefined`.
+      expect(url).toBe(
+        '/api/v3/projects/demo/queries/default?columns%5B%5D=id&groupBy=&filters=%5B%7B%22status%22%3A%7B'
+        + '%22operator%22%3A%22*%22%2C%22values%22%3A%5B%5D%7D%7D%2C%7B%22datesInterval%22%3A%7B%22operator'
+        + '%22%3A%22%3C%3Ed%22%2C%22values%22%3A%5B%222026-01-05%22%2C%222026-02-01%22%5D%7D%7D%5D'
+        + '&offset=1&pageSize=500',
+      );
       expect(url).toContain(`/projects/${PROJECT_IDENTIFIER}/queries/default`);
       expect(url).not.toContain('query_props');
       expect(result.current.queryProps).toEqual({
@@ -444,7 +520,8 @@ describe('useQueryResource', () => {
       // `pageSize: 0` keeps the collection out: the chrome reads the document's own filters.
       expect(requestUrlAt(0)).toBe(defaultQueryPath({ pageSize: 0 }, PROJECT_IDENTIFIER));
       expect(result.current.query).toEqual(DEFAULT_QUERY);
-      // No window was given, so nothing is derived: the document's filters are what the view shows.
+      // The page's default query states no settings the views render with: it is the work package table's
+      // own default, so the calendar and the planner keep the defaults they open such a page on.
       expect(result.current.queryProps).toBeUndefined();
       expect(result.current.error).toBeUndefined();
     });
@@ -459,6 +536,29 @@ describe('useQueryResource', () => {
       await waitFor(() => expect(result.current.query).toBeDefined());
 
       expect(requestUrlAt(0)).toBe(defaultQueryPath({ pageSize: 0 }));
+    });
+
+    // Which of the three URL states a page can be in renders the settings its document stores: a
+    // stored query does, a page carrying its own settings does, and a page naming neither reads the
+    // work package table's default query, whose filters neither planning view has ever applied.
+    const settingsCases:[string, string, boolean][] = [
+      ['a stored query', SAVED_CALENDAR_PATH, true],
+      [
+        'settings of its own',
+        `${SAVED_CALENDAR_PATH}?query_props=${encodeURIComponent(JSON.stringify({ c:['subject'] }))}`,
+        true,
+      ],
+      ['neither', NEW_CALENDAR_PATH, false],
+    ];
+
+    it.each(settingsCases)('reports the settings a URL naming %s renders with', async (_case, location, describes) => {
+      goTo(location);
+
+      const { result } = renderHook(() => useQueryResource(), { wrapper });
+
+      await waitFor(() => expect(result.current.query).toBeDefined());
+
+      expect(result.current.queryProps !== undefined).toBe(describes);
     });
 
     it('lets the URL settings win over a saved query the URL also names', async () => {
@@ -477,6 +577,40 @@ describe('useQueryResource', () => {
       expect(url).toContain('columns%5B%5D=subject');
       expect(url).toContain('filters=');
       expect(result.current.queryProps?.c).toEqual(['subject']);
+    });
+
+    it('follows the query a save adopted rather than the one the URL names', async () => {
+      goTo(SAVED_CALENDAR_PATH);
+      // The copy a save of the stored calendar creates: another id, another name, its own document.
+      const savedCopy = halDocument({ ...SAVED_QUERY, id: 9, name: 'Calendar copy' });
+
+      fetchMock.mockImplementation((input) => {
+        const address = typeof input === 'string'
+          ? input
+          : input instanceof URL ? input.href : input.url;
+
+        return Promise.resolve(jsonResponse(200, address.includes('/queries/9') ? savedCopy : SAVED_QUERY));
+      });
+
+      const { result, rerender } = renderHook(
+        ({ queryId }:{ queryId?:string }) => useQueryResource({ queryId }),
+        { wrapper, initialProps: { queryId: undefined } },
+      );
+
+      await waitFor(() => expect(result.current.query).toBeDefined());
+      expect(requestUrlAt(0)).toBe(queryPath('7', { pageSize: 0 }));
+
+      // The address a save writes is not a navigation, so nothing re-reads it and the adopted id is what
+      // the load follows: its own request is issued, which means its own cache entry was read rather than
+      // the one the save replaced.
+      rerender({ queryId: '9' });
+
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+      expect(requestUrlAt(1)).toBe(queryPath('9', { pageSize: 0 }));
+      // The document the page holds from here on is the adopted query's, not the one the URL still names.
+      await waitFor(() => expect(result.current.query).toEqual(savedCopy));
+      expect(result.current.query).not.toEqual(SAVED_QUERY);
     });
 
     it('derives the settings of a saved query from the document it loaded', async () => {

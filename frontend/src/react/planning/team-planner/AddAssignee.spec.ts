@@ -33,7 +33,8 @@
 //  - the hosted `opce-autocompleter`, the filters it is handed and the `change` event it reports a
 //    picked principal with;
 //  - the optimistic save: applied before the server answers, restored and reported when it refuses,
-//    and skipped when the query may not be written.
+//    reported and left alone when the query may not be written, and skipped when the query has never
+//    been saved.
 //
 // Every assertion names a translation key the view asks the global translator for, or a fixture this
 // spec supplies, never a sentence a locale supplies: a copy change cannot fail this spec while a
@@ -59,9 +60,8 @@ import {
 } from './AddAssignee';
 import type {
   AddAssigneeButtonProps, AssigneeAutocompleterProps, AssigneeRemoveButtonProps, PlannerPrincipal,
-  UseAssigneeFilterSaveOptions,
+  UseAssigneeFilterSaveOptions, UseAssigneeFilterSaveResult,
 } from './AddAssignee';
-import { encodeFilters } from '../api/endpoints';
 import { ToastProvider, useToast } from '../components/Toast';
 import type { ToastApi } from '../components/Toast';
 // The search host reads the page's project through `usePageContext`, which throws without this
@@ -132,6 +132,9 @@ type QueryDocument = NonNullable<UseAssigneeFilterSaveOptions['query']>;
 
 /** The save the hook performs, so the injected one has exactly the contract the real one has. */
 type SaveImpl = NonNullable<UseAssigneeFilterSaveOptions['saveImpl']>;
+
+/** The report the hook makes of a stored write, with the same contract `saveQuery` answers with. */
+type SavedReport = NonNullable<UseAssigneeFilterSaveOptions['onSaved']>;
 
 /**
  * A HAL body as the API sends it. The fixtures below carry fields the narrowed document type does
@@ -473,7 +476,8 @@ interface RenderedAutocompleter {
 
 /**
  * Mounts the search host inside the page context it reads: a project page by default, and the global,
- * project-less page a planner may also run on.
+ * project-less page a planner may also run on. It runs inside the toast host the planner mounts it
+ * in, which is where a read the API refused is reported to the user.
  *
  * The field is created once the candidates have arrived — an element created without them could not
  * be given them afterwards — so this waits for it, as the page object waits for the input it types
@@ -483,7 +487,9 @@ async function renderAutocompleter(
   props:AssigneeAutocompleterProps,
   context:PageContext = PAGE_CONTEXT,
 ):Promise<RenderedAutocompleter> {
-  const { container, unmount } = render(pageElement(context, createElement(AssigneeAutocompleter, props)));
+  const { container, unmount } = render(
+    pageElement(context, createElement(AssigneeAutocompleter, props)),
+  );
 
   const host = await waitFor(() => elementOf<HTMLElement>(container, AUTOCOMPLETER_SELECTOR));
 
@@ -602,10 +608,13 @@ describe('AssigneeAutocompleter', () => {
   it('reads the members of the project from the principal collection, and excludes nothing yet', async () => {
     await renderAutocompleter(autocompleterProps({ projectId: PROJECT_ID }));
 
+    // The `filters` document is written out as it travels — the JSON the API reads, then the
+    // percent-encoding the query string gives it — so an encoder that stopped producing this
+    // document fails here instead of agreeing with an assertion built by the same code.
     expect(requestedUrls()).toEqual([
-      expect.stringContaining(`/api/v3/principals?filters=${encodeURIComponent(encodeFilters([['member', '=', [PROJECT_ID]]]))}`),
+      expect.stringContaining('/api/v3/principals?filters=%5B%7B%22member%22%3A%7B%22operator%22%3A%22%3D%22%2C%22values%22%3A%5B%2242%22%5D%7D%7D%5D'),
     ]);
-    expect(requestedFilters()).toEqual(JSON.parse(encodeFilters([['member', '=', [PROJECT_ID]]])) as unknown);
+    expect(requestedFilters()).toEqual([{ member: { operator: '=', values: ['42'] } }]);
     // The whole collection, which is what the replaced search asked for as well.
     expect(requestedUrls()[0]).toContain('pageSize=-1');
   });
@@ -625,16 +634,16 @@ describe('AssigneeAutocompleter', () => {
       alreadySelectedIds: [ASSIGNEE_ID],
     }));
 
-    expect(requestedFilters()).toEqual(JSON.parse(encodeFilters([
-      ['member', '=', [PROJECT_ID]],
-      ['id', '!', [ASSIGNEE_ID]],
-    ])) as unknown);
+    expect(requestedFilters()).toEqual([
+      { member: { operator: '=', values: ['42'] } },
+      { id: { operator: '!', values: ['7'] } },
+    ]);
   });
 
   it('falls back to the project of the page the planner is mounted on', async () => {
     await renderAutocompleter(autocompleterProps({ projectId: undefined }));
 
-    expect(requestedFilters()).toEqual(JSON.parse(encodeFilters([['member', '=', [PROJECT_ID]]])) as unknown);
+    expect(requestedFilters()).toEqual([{ member: { operator: '=', values: ['42'] } }]);
   });
 
   it('searches every principal in global mode, which has no project to scope to', async () => {
@@ -646,21 +655,29 @@ describe('AssigneeAutocompleter', () => {
   it('leaves an empty selection out of the exclusion filter', async () => {
     await renderAutocompleter(autocompleterProps({ alreadySelectedIds: ['', ASSIGNEE_ID] }));
 
-    expect(requestedFilters()).toEqual(JSON.parse(encodeFilters([
-      ['member', '=', [PROJECT_ID]],
-      ['id', '!', [ASSIGNEE_ID]],
-    ])) as unknown);
+    expect(requestedFilters()).toEqual([
+      { member: { operator: '=', values: ['42'] } },
+      { id: { operator: '!', values: ['7'] } },
+    ]);
   });
 
   it('leaves the field in place with nothing to offer when the read fails', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    fetchMock.mockImplementation(() => Promise.reject(new Error('The principals could not be read.')));
+    const failure = new Error('The principals could not be read.');
+    fetchMock.mockImplementation(() => Promise.reject(failure));
+    const onReadFailure = vi.fn<(error:unknown) => void>();
 
-    const { host } = await renderAutocompleter(autocompleterProps());
+    const { host } = await renderAutocompleter(autocompleterProps({ onReadFailure }));
 
     // The row the user opened does not disappear under them, and the failure is reported once.
     expect(handedItems(host)).toEqual([]);
     expect(consoleError).toHaveBeenCalledTimes(1);
+    // An empty list must not be all the user is told: the page that mounted the field is asked to
+    // report the failure, which is what puts a message in front of them (AAP 0.12.1).
+    expect(onReadFailure).toHaveBeenCalledTimes(1);
+    // The same failure object the console was given, mapped by the API client rather than the raw
+    // rejection, so the page reports what the field saw and not a second rendition of it.
+    expect(onReadFailure).toHaveBeenCalledWith(consoleError.mock.calls[0][1]);
   });
 
   it('reports the principal a change names', async () => {
@@ -810,6 +827,7 @@ interface SaveOptions {
   canUpdateQuery?:boolean;
   saveImpl:SaveImpl;
   onChange?:Mock<(props:QueryProps) => void>;
+  onSaved?:Mock<SavedReport>;
 }
 
 /**
@@ -824,6 +842,7 @@ function renderSave(options:SaveOptions) {
     queryName: QUERY_NAME,
     canUpdateQuery: options.canUpdateQuery ?? true,
     onChange: options.onChange,
+    onSaved: options.onSaved,
     saveImpl: options.saveImpl,
   };
   const view = renderHook(() => useAssigneeFilterSave(hookOptions), { wrapper: wrapperFor(handle) });
@@ -852,7 +871,9 @@ describe('useAssigneeFilterSave', () => {
 
     expect(options.query).toBe(SAVED_QUERY);
     expect(options.saveAs).toBe(false);
-    expect(options.publicQuery).toBe(false);
+    // No visibility is stated: a write to a saved query keeps the one the query already stores. Stating
+    // one here would be a decision this caller never made, and it is what turns a shared planner private.
+    expect(options).not.toHaveProperty('publicQuery');
     expect(assigneeValuesOf(options.queryProps)).toEqual([ASSIGNEE_ID]);
     // The name a save carries is the query document's, never the caller's: a supplied name is what
     // turns a write of a saved query into a creation of a new one.
@@ -885,25 +906,41 @@ describe('useAssigneeFilterSave', () => {
     expect(toastOf('success')).toHaveTextContent(`t:${SUCCESS_KEY}`);
   });
 
-  it('writes nothing when the caller may not update the query', async () => {
+  it.each([
+    {
+      action: 'an added principal',
+      change: (save:UseAssigneeFilterSaveResult) => save.addAssignee(principal()),
+    },
+    {
+      action: 'a removed principal',
+      change: (save:UseAssigneeFilterSaveResult) => save.removeAssignee(OTHER_ASSIGNEE_HREF),
+    },
+  ])('writes nothing and reports the withheld change for $action when the query may not be written', async ({ change }) => {
     const saveImpl = successfulSave();
     const onChange = vi.fn<(props:QueryProps) => void>();
-    const { result } = renderSave({
+    const { result, handle } = renderSave({
       saveImpl, onChange, queryProps: PROPS_WITH_ASSIGNEE, canUpdateQuery: false,
     });
+    const showError = vi.spyOn(handle.api!, 'showError');
 
     // Whether the query may be written is the caller's answer, read from the query's own links;
     // nothing in the view re-derives it (AAP 0.14.3).
     await act(async () => {
-      await result.current.addAssignee(principal());
-    });
-    await act(async () => {
-      await result.current.removeAssignee(OTHER_ASSIGNEE_HREF);
+      await change(result.current);
     });
 
+    // Nothing was written and the view was handed no new props, so the filter and the lane keep the
+    // assignee they showed.
     expect(saveImpl).not.toHaveBeenCalled();
     expect(onChange).not.toHaveBeenCalled();
-    expect(document.body.querySelector('.op-toast')).toBeNull();
+
+    // The withheld change is reported, once, in the banner a refused save shows: the control stays
+    // live as the replaced page's was, so a press must be answered rather than pass silently.
+    expect(showError).toHaveBeenCalledTimes(1);
+    expect(showError).toHaveBeenCalledWith(`t:${FAILURE_KEY}`);
+    expect(document.body.querySelectorAll('.op-toast.-error')).toHaveLength(1);
+    expect(toastOf('error')).toHaveTextContent(`t:${FAILURE_KEY}`);
+    expect(requestedKeys()).toContain(FAILURE_KEY);
     expect(result.current.isPending).toBe(false);
   });
 
@@ -929,19 +966,72 @@ describe('useAssigneeFilterSave', () => {
   it('keeps an unsaved planner in its URL instead of creating a query', async () => {
     const saveImpl = successfulSave();
     const onChange = vi.fn<(props:QueryProps) => void>();
-    const { result } = renderSave({ saveImpl, onChange, query: UNSAVED_QUERY });
+    const onSaved = vi.fn<SavedReport>();
+    const { result } = renderSave({ saveImpl, onChange, onSaved, query: UNSAVED_QUERY });
 
     await act(async () => {
       await result.current.addAssignee(principal());
     });
 
     // A query-less planner holds its settings in the URL, which is where `onChange` puts them; a save
-    // here would have to invent a query, so none is issued.
+    // here would have to invent a query, so none is issued and no stored answer is reported.
     expect(saveImpl).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(assigneeValuesOf(onChange.mock.calls[0][0])).toEqual([ASSIGNEE_ID]);
     // The filter did change, which is the whole of what the user sees, so the update is still reported.
     expect(toastOf('success')).toHaveTextContent(`t:${SUCCESS_KEY}`);
+  });
+
+  it('applies an unsaved planner even where the query may not be written', async () => {
+    const saveImpl = successfulSave();
+    const onChange = vi.fn<(props:QueryProps) => void>();
+    const { result } = renderSave({
+      saveImpl, onChange, query: UNSAVED_QUERY, canUpdateQuery: false,
+    });
+
+    await act(async () => {
+      await result.current.addAssignee(principal());
+    });
+
+    // A planner that was never saved stores nothing, so there is no write for the permission to
+    // withhold: the change still lands in the URL through `onChange` and is reported as a change.
+    expect(saveImpl).not.toHaveBeenCalled();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(assigneeValuesOf(onChange.mock.calls[0][0])).toEqual([ASSIGNEE_ID]);
+    expect(toastOf('success')).toHaveTextContent(`t:${SUCCESS_KEY}`);
+    expect(document.body.querySelector('.op-toast.-error')).toBeNull();
+  });
+
+  it('reports the document a stored write answered with, once the API has accepted it', async () => {
+    const saveImpl = successfulSave();
+    const onSaved = vi.fn<SavedReport>();
+    const { result } = renderSave({ saveImpl, onSaved });
+
+    await act(async () => {
+      await result.current.addAssignee(principal());
+    });
+
+    // The settings the change wrote are the query's own from here on, so the caller is told what the
+    // write answered with: it is the document its page re-reads instead of the URL's own settings.
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onSaved.mock.calls[0][0]).toBe(SAVED_RESULT);
+  });
+
+  it('reports no stored answer when the API refuses the write', async () => {
+    const saveImpl = vi.fn<SaveImpl>().mockRejectedValue(new Error('Request failed'));
+    const onSaved = vi.fn<SavedReport>();
+    const onChange = vi.fn<(props:QueryProps) => void>();
+    const { result } = renderSave({ saveImpl, onSaved, onChange });
+
+    await act(async () => {
+      await result.current.addAssignee(principal());
+    });
+
+    // The write stored nothing: the change was taken back, and the caller keeps describing the settings
+    // it holds rather than an answer the API never gave.
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onChange.mock.calls[1][0]).toBe(PROPS_WITHOUT_ASSIGNEE);
   });
 
   it('reports the write in flight until the server answers', async () => {

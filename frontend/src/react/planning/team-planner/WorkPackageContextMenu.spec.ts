@@ -35,27 +35,58 @@ import {
 import type { Mock } from 'vitest';
 
 import { ToastProvider } from '../components/Toast';
-import { duplicatePath, moveToProjectPath, timeEntryDialogPath } from '../api/endpoints';
+import {
+  duplicatePath, moveToProjectPath, timeEntryDialogPath, workPackagesBulkDeleteDialogPath,
+} from '../api/endpoints';
 import type { PlannerCalendarWorkPackage } from './Planner';
 import {
-  ARE_YOU_SURE_KEY,
-  CANCEL_KEY,
   CONTEXT_MENU_LABEL_KEY,
   CREATE_CHILD_KEY,
   DELETE_FAILED_KEY,
   DELETE_KEY,
-  DELETED_KEY,
   DUPLICATE_KEY,
   LOG_TIME_KEY,
   MOVE_TO_PROJECT_KEY,
   OPEN_DETAILS_KEY,
   WorkPackageContextMenu,
+  openDeleteDialog,
+  openTimeEntryDialog,
 } from './WorkPackageContextMenu';
-import type { ContextMenuServices } from './WorkPackageContextMenu';
+import type { ContextMenuServices, ContextMenuWorkPackage } from './WorkPackageContextMenu';
 import type { TurboVisitOptions } from '../query/useUrlState';
 
 const WORK_PACKAGE_ID = '42';
 const WORK_PACKAGE_SUBJECT = 'Fix the login flow';
+const CSRF_TOKEN = 'test-csrf-token';
+const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
+const TURBO_STREAM = 'text/vnd.turbo-stream.html';
+const DELETE_DIALOG_TEXT = 'Delete work package';
+const DIALOG_TARGET_ID = 'primerized-dialog-container';
+
+/**
+ * Sign this case's requests the way the page does.
+ *
+ * The menu's dialog read travels through the api client, which refuses to send a request while the
+ * page holds no token, so a case that drives the real reach needs the meta tag Rails renders.
+ */
+function addCsrfMeta():void {
+  const meta = document.createElement('meta');
+  meta.name = 'csrf-token';
+  meta.content = CSRF_TOKEN;
+  document.head.append(meta);
+}
+
+/**
+ * A Turbo stream response, as `WorkPackages::BulkController#delete_dialog` answers: the dialog the
+ * deletion is confirmed in, appended to the page by Turbo.
+ */
+function deleteDialogResponse():Response {
+  const stream = `<turbo-stream action="append" target="${DIALOG_TARGET_ID}">`
+    + `<template><dialog>${DELETE_DIALOG_TEXT}</dialog></template>`
+    + '</turbo-stream>';
+
+  return new Response(stream, { status: 200, headers: { 'Content-Type': TURBO_STREAM } });
+}
 
 const WORK_PACKAGE:PlannerCalendarWorkPackage = {
   id: WORK_PACKAGE_ID,
@@ -67,6 +98,24 @@ const WORK_PACKAGE:PlannerCalendarWorkPackage = {
   duration: 'P3D',
   project: { name: 'Demo', href: '/api/v3/projects/1' },
 };
+
+/**
+ * A work package as the calendar's document carries it: the numeric id every API call and work package
+ * route is addressed by, and the semantic id apart from it.
+ *
+ * The fixture above could not expose the two, because its two ids happen to be the same text.
+ */
+const CALENDAR_WORK_PACKAGE_ID = '6';
+const CALENDAR_WORK_PACKAGE_DISPLAY_ID = 'DP-6';
+
+const CALENDAR_WORK_PACKAGE:ContextMenuWorkPackage = {
+  id: CALENDAR_WORK_PACKAGE_ID,
+  displayId: CALENDAR_WORK_PACKAGE_DISPLAY_ID,
+  subject: WORK_PACKAGE_SUBJECT,
+};
+
+/** The calendar page a split view is opened over, as its Rails route writes it. */
+const CALENDAR_PATH = '/projects/demo/calendars/31';
 
 /*
  * The translator every component of the page reads, answering with the key it was asked for.
@@ -85,7 +134,7 @@ interface StubServices extends ContextMenuServices {
   visits:VisitStub;
   assign:Mock<(location:string) => void>;
   requestDialog:Mock<(workPackageId:string) => Promise<boolean>>;
-  deleteWorkPackage:Mock<(workPackageId:string) => Promise<void>>;
+  requestDeleteDialog:Mock<(workPackageId:string, backUrl:string) => Promise<boolean>>;
 }
 
 function stubServices():StubServices {
@@ -96,35 +145,34 @@ function stubServices():StubServices {
     visits,
     assign: vi.fn(),
     requestDialog: vi.fn(() => Promise.resolve(true)),
-    deleteWorkPackage: vi.fn(() => Promise.resolve()),
+    requestDeleteDialog: vi.fn(() => Promise.resolve(true)),
   };
 }
 
 interface MountOptions {
   services?:StubServices;
   onClose?:Mock<() => void>;
-  onDeleted?:Mock<(workPackageId:string) => void>;
   anchor?:{ x:number; y:number };
+  /** The document the menu acts on. The planner-shaped fixture applies when absent. */
+  workPackage?:ContextMenuWorkPackage;
 }
 
-function mountMenu(options:MountOptions = {}):{ services:StubServices; onClose:Mock<() => void>; onDeleted:Mock<(workPackageId:string) => void> } {
+function mountMenu(options:MountOptions = {}):{ services:StubServices; onClose:Mock<() => void> } {
   const services = options.services ?? stubServices();
   const onClose = options.onClose ?? vi.fn();
-  const onDeleted = options.onDeleted ?? vi.fn();
 
   render(createElement(
     ToastProvider,
     null,
     createElement(WorkPackageContextMenu, {
-      workPackage: WORK_PACKAGE,
+      workPackage: options.workPackage ?? WORK_PACKAGE,
       anchor: options.anchor ?? { x: 10, y: 20 },
       onClose,
-      onDeleted,
       services,
     }),
   ));
 
-  return { services, onClose, onDeleted };
+  return { services, onClose };
 }
 
 /** The item the menu lists under one translated label. */
@@ -146,6 +194,10 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  // A case that armed fake timers must not hand them to the next one, and a meta tag one case added
+  // must not sign the next case's requests.
+  vi.useRealTimers();
+  document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
   window.history.replaceState({}, '', hrefBefore);
 
   if (appBaseBefore === undefined) {
@@ -185,6 +237,83 @@ describe('the work package context menu', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  /*
+   * The split view's path carries the work package's semantic id, which is the form the replaced menu
+   * wrote (`wp-view-context-menu.directive.ts:255`, `${basePathWithoutDetails()}/details/${displayId}`)
+   * and the form the calendar's own event click writes. The two cases below are that pair: a document
+   * carrying a semantic id gets it, and one carrying none falls back to the numeric id its API calls
+   * are addressed by.
+   */
+  it('writes the split view with the semantic id the document carries', () => {
+    window.history.replaceState({}, '', `${CALENDAR_PATH}?query_props=%7B%7D`);
+
+    const { services, onClose } = mountMenu({ workPackage: CALENDAR_WORK_PACKAGE });
+
+    fireEvent.click(item(translate(OPEN_DETAILS_KEY)));
+
+    expect(services.visits).toHaveBeenCalledWith(
+      `${CALENDAR_PATH}/details/${CALENDAR_WORK_PACKAGE_DISPLAY_ID}?query_props=%7B%7D`,
+      { frame: 'content-bodyRight', action: 'advance' },
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to the numeric id for the split view of a document that carries no semantic id', () => {
+    window.history.replaceState({}, '', `${CALENDAR_PATH}?query_props=%7B%7D`);
+
+    const { services } = mountMenu({
+      workPackage: { id: CALENDAR_WORK_PACKAGE_ID, subject: WORK_PACKAGE_SUBJECT },
+    });
+
+    fireEvent.click(item(translate(OPEN_DETAILS_KEY)));
+
+    expect(services.visits).toHaveBeenCalledWith(
+      `${CALENDAR_PATH}/details/${CALENDAR_WORK_PACKAGE_ID}?query_props=%7B%7D`,
+      { frame: 'content-bodyRight', action: 'advance' },
+    );
+  });
+
+  /*
+   * The semantic id is the details path's alone. Every other item addresses an API resource or a work
+   * package route, both of which the numeric id names, so a document carrying both must not have its
+   * display id leak into them. A row states the one address its item reaches, which is then asserted
+   * once, when the menu has run it.
+   */
+  it.each<[string, (services:StubServices) => void]>([
+    [LOG_TIME_KEY, (services) => {
+      expect(services.requestDialog).toHaveBeenCalledWith(CALENDAR_WORK_PACKAGE_ID);
+    }],
+    [MOVE_TO_PROJECT_KEY, (services) => {
+      expect(services.assign).toHaveBeenCalledWith(moveToProjectPath(CALENDAR_WORK_PACKAGE_ID));
+    }],
+    [DUPLICATE_KEY, (services) => {
+      expect(services.assign).toHaveBeenCalledWith(duplicatePath(CALENDAR_WORK_PACKAGE_ID));
+    }],
+    [CREATE_CHILD_KEY, (services) => {
+      expect(services.visits).toHaveBeenCalledWith(
+        `${CALENDAR_PATH}/details/new?query_props=%7B%7D&parent_id=${CALENDAR_WORK_PACKAGE_ID}`,
+        { frame: 'content-bodyRight', action: 'advance' },
+      );
+    }],
+    [DELETE_KEY, (services) => {
+      // The delete is Rails' dialog and Rails' write; the client only asks for it, by the numeric id.
+      expect(services.requestDeleteDialog).toHaveBeenCalledWith(
+        CALENDAR_WORK_PACKAGE_ID,
+        expect.any(String),
+      );
+    }],
+  ])('addresses the work package by its numeric id for %s', async (key, addressed) => {
+    window.history.replaceState({}, '', `${CALENDAR_PATH}?query_props=%7B%7D`);
+
+    const { services } = mountMenu({ workPackage: CALENDAR_WORK_PACKAGE });
+
+    fireEvent.click(item(translate(key)));
+
+    await waitFor(() => {
+      addressed(services);
+    });
+  });
+
   it('asks for the work package its own log time dialog', () => {
     const { services, onClose } = mountMenu();
 
@@ -209,6 +338,37 @@ describe('the work package context menu', () => {
     });
   });
 
+  it('reports a log time dialog whose request never answers, once the client stops waiting for it', async () => {
+    addCsrfMeta();
+    vi.useFakeTimers();
+    // A server that answers nothing of its own and rejects only when the client's deadline aborts
+    // the request it handed to fetch.
+    vi.stubGlobal('fetch', (_url:string, init:RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+    }));
+
+    const services = stubServices();
+
+    // The reach the page ships, so the deadline that makes the item report itself is the real one.
+    services.requestDialog.mockImplementation(openTimeEntryDialog);
+
+    mountMenu({ services });
+
+    fireEvent.click(item(translate(LOG_TIME_KEY)));
+
+    // Step past the client's own deadline without restating what it is: the transport has exactly one
+    // timer armed for it, so advancing until none is left means that deadline has fired.
+    await act(async () => {
+      for (let step = 0; step < 600 && vi.getTimerCount() > 0; step += 1) {
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+    });
+
+    // Without the deadline the item would do nothing visible at all; the menu's own reporting seam is
+    // what tells the user the dialog did not open.
+    expect(screen.getByText(translate(DELETE_FAILED_KEY))).not.toBeNull();
+  });
+
   it('opens the page the work package is moved to another project from', () => {
     const { services } = mountMenu();
 
@@ -227,6 +387,21 @@ describe('the work package context menu', () => {
     expect(duplicatePath(WORK_PACKAGE_ID)).toBe('/work_packages/42/copy');
   });
 
+  it.each([
+    [MOVE_TO_PROJECT_KEY, '/openproject/work_packages/42/move/new'],
+    [DUPLICATE_KEY, '/openproject/work_packages/42/copy'],
+  ])('reaches %s under the deployment\'s base path exactly once', (label, expected) => {
+    // An installation served under a sub-path prefixes every page address with it, and the address the
+    // item follows is built from that same value: the menu must not add it a second time.
+    window.appBasePath = '/openproject';
+
+    const { services } = mountMenu();
+
+    fireEvent.click(item(translate(label)));
+
+    expect(services.assign).toHaveBeenCalledWith(expected);
+  });
+
   it('opens the split create form of a child, with the work package as its parent', () => {
     window.history.replaceState({}, '', '/projects/demo/team_planners/new');
 
@@ -241,56 +416,102 @@ describe('the work package context menu', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('asks before it deletes, and deletes nothing until the user confirms', () => {
-    const { services, onDeleted } = mountMenu();
+  it('opens the dialog Rails renders for the work package, and writes nothing itself', () => {
+    window.history.replaceState({}, '', '/projects/demo/team_planners/new?query_props=%7B%7D');
+
+    const fetchMock = vi.fn();
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { services, onClose } = mountMenu();
 
     fireEvent.click(item(translate(DELETE_KEY)));
 
-    const dialog = screen.getByRole('dialog', { name: translate(DELETE_KEY) });
-
-    expect(within(dialog).getByText(ARE_YOU_SURE_KEY)).not.toBeNull();
-    expect(within(dialog).getByText(WORK_PACKAGE_SUBJECT)).not.toBeNull();
-    expect(services.deleteWorkPackage).not.toHaveBeenCalled();
-
-    fireEvent.click(within(dialog).getByRole('button', { name: translate(CANCEL_KEY) }));
-
-    expect(services.deleteWorkPackage).not.toHaveBeenCalled();
-    expect(onDeleted).not.toHaveBeenCalled();
-    expect(screen.getByRole('menu', { name: translate(CONTEXT_MENU_LABEL_KEY) })).not.toBeNull();
+    // The item hands the work package to the page the dialog is rendered from, with the list it is
+    // dismissed back to, and the menu makes no request of its own.
+    expect(services.requestDeleteDialog).toHaveBeenCalledWith(
+      WORK_PACKAGE_ID,
+      '/projects/demo/team_planners/new?query_props=%7B%7D',
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    // The confirmation is Rails' dialog rather than one the menu draws over itself.
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('deletes the work package once it is confirmed, and takes the menu away', async () => {
-    const { services, onClose, onDeleted } = mountMenu();
+  it.each([
+    ['the planner\'s own URL', '/projects/demo/team_planners/new', '/projects/demo/team_planners/new'],
+    [
+      'the open split view beside the planner',
+      '/projects/demo/team_planners/new/details/42?query_props=%7B%7D',
+      '/projects/demo/team_planners/new?query_props=%7B%7D',
+    ],
+    ['a full work package view', '/work_packages/42/details/overview', '/work_packages'],
+  ])('asks for the dialog to return to the list behind %s', (_label, path, expected) => {
+    window.history.replaceState({}, '', path);
+
+    const { services } = mountMenu();
 
     fireEvent.click(item(translate(DELETE_KEY)));
-    fireEvent.click(screen.getByRole('button', { name: translate(DELETE_KEY) }));
 
-    expect(services.deleteWorkPackage).toHaveBeenCalledWith(WORK_PACKAGE_ID);
-
-    await waitFor(() => {
-      expect(onDeleted).toHaveBeenCalledWith(WORK_PACKAGE_ID);
-    });
-    expect(onClose).toHaveBeenCalled();
-    // The confirmation tells the user it went through.
-    expect(screen.getByText(translate(DELETED_KEY))).not.toBeNull();
+    expect(services.requestDeleteDialog).toHaveBeenCalledWith(WORK_PACKAGE_ID, expected);
   });
 
-  it('reports a delete the server refused, and leaves the planner on screen', async () => {
+  it('reports a delete dialog that could not be opened, and leaves the planner on screen', async () => {
     const services = stubServices();
 
-    services.deleteWorkPackage.mockImplementation(() => Promise.reject(new Error('refused')));
+    services.requestDeleteDialog.mockImplementation(() => Promise.resolve(false));
 
     mountMenu({ services });
 
     fireEvent.click(item(translate(DELETE_KEY)));
-    fireEvent.click(screen.getByRole('button', { name: translate(DELETE_KEY) }));
 
     await waitFor(() => {
       expect(screen.getByText(translate(DELETE_FAILED_KEY))).not.toBeNull();
     });
+  });
 
-    // Nothing claims the work package is gone.
-    expect(screen.queryByText(translate(DELETED_KEY))).toBeNull();
+  it('asks for the dialog as a GET through the client, and never as a DELETE', async () => {
+    addCsrfMeta();
+    window.history.replaceState({}, '', '/projects/demo/team_planners/new');
+
+    const target = document.createElement('div');
+
+    target.id = DIALOG_TARGET_ID;
+    document.body.append(target);
+
+    const fetchMock:Mock<(url:string, init:RequestInit) => Promise<Response>> = vi.fn(() => Promise.resolve(deleteDialogResponse()));
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    const services = stubServices();
+
+    // The reach the page ships, so the request recorded here is the one the menu makes.
+    services.requestDeleteDialog.mockImplementation(openDeleteDialog);
+
+    mountMenu({ services });
+
+    fireEvent.click(item(translate(DELETE_KEY)));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    const [url, init] = fetchMock.mock.calls[0];
+
+    expect(url).toBe(workPackagesBulkDeleteDialogPath([WORK_PACKAGE_ID], '/projects/demo/team_planners/new'));
+    expect(init).toMatchObject({
+      method: 'GET',
+      headers: { Accept: TURBO_STREAM, 'X-CSRF-Token': CSRF_TOKEN },
+    });
+    // Asking for the dialog is the whole of what the menu does: nothing it sends is a write.
+    expect(fetchMock.mock.calls.some(([, sent]) => sent.method === 'DELETE')).toBe(false);
+    // Turbo performs the stream it was handed, so the dialog is on the page once it has.
+    await waitFor(() => {
+      expect(target.textContent).toContain(DELETE_DIALOG_TEXT);
+    });
+
+    target.remove();
   });
 
   it('closes on Escape', () => {

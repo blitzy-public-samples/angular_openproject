@@ -70,6 +70,27 @@ export interface HalResourceShape {
 }
 
 /**
+ * The object view of a value whose shape is not known yet, for reading a
+ * document by key.
+ *
+ * `null`, an array and a primitive are each `undefined`: none of them carries
+ * fields to read by name.
+ */
+export function asRecord(value:unknown):Record<string, unknown>|undefined {
+  return isRecord(value) ? value : undefined;
+}
+
+/**
+ * A string field of a document, or `undefined` when it carries anything else
+ * there, a missing key and a document the caller does not hold included.
+ */
+export function readField(record:Record<string, unknown>|undefined, key:string):string|undefined {
+  const value = record?.[key];
+
+  return typeof value === 'string' ? value : undefined;
+}
+
+/**
  * The link named by `rel`, or `undefined` when the document carries no such
  * relation or carries something other than an object there.
  *
@@ -155,6 +176,24 @@ export function extractEmbedded<T>(resource:unknown, rel:string):T {
   }
 
   return value as T;
+}
+
+/**
+ * Whether the API already stores the query a view shows.
+ *
+ * The test the replaced pages apply: a document without an identifier, or with
+ * the `'new'` placeholder one carries before it is created, has nothing to write
+ * to and can only be saved under a name. An identifier written as a number names
+ * a stored query once it is finite, because that is an id the API can address.
+ */
+export function isPersistedQuery(resource:unknown):boolean {
+  const id = asRecord(resource)?.id;
+
+  if (typeof id === 'string') {
+    return id !== '' && id !== 'new';
+  }
+
+  return typeof id === 'number' && Number.isFinite(id);
 }
 
 /**

@@ -25,31 +25,25 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { useCallback, useRef, useState } from 'react';
-import { apiGet, apiPost } from '../api/client';
-import { workPackageFormPath, workPackageSchemaPath } from '../api/endpoints';
-import { HalApiError, HalClientError, HalLinkError } from '../api/errors';
 import type { HalApiFieldError } from '../api/errors';
-import { extractEmbedded } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
-import { useQueryClient } from '../state/QueryProvider';
-import { queryKeys } from '../state/keys';
 
 /*
- * The validated half of the one optimistic write path the calendar and the team
- * planner share.
+ * The form-validation primitives of the one write path the calendar and the team
+ * planner share: the payload the work package form endpoint validates and the
+ * field messages it answers a refusal with.
  *
- * A change to a work package is accepted only once the work package form endpoint
- * has projected it, so every drag, resize and drop asks this module for a
- * validated payload before anything is written; the write itself and its rollback
- * belong to `useWorkPackageDateChange`. The payload builder ports the Angular
- * changeset's `minimalPayload` / `applyChanges` for the closed set of values these
- * views change, so the body the API receives is the body the Angular views sent.
+ * A change to a work package is accepted only once that endpoint has projected it,
+ * so every drag, resize and drop carries this module's payload into the form call
+ * that precedes the write; the write itself, its rollback and the toasts belong to
+ * `useWorkPackageDateChange`, the module's only consumer. The builder ports the
+ * Angular changeset's `minimalPayload` / `applyChanges` for the closed set of
+ * values these views change, so the body the API receives is the body the Angular
+ * views sent, and the reader passes the API's own refusal messages on untouched.
  *
- * Requests travel through `../api/client`, which reads the page's CSRF token on
- * every call, so no token, session value or cache of either is held here. Nothing
- * is recorded either: the journal and version bump the API writes inside its own
- * transaction are the only audit trail a change needs.
+ * Nothing here issues a request, keeps state or reads a token, and nothing is
+ * recorded: the journal and version bump the API writes inside its own transaction
+ * are the only audit trail a change needs.
  */
 
 /**
@@ -157,165 +151,6 @@ export function readValidationErrors(form:HalResourceShape):HalApiFieldError[] {
   return errors;
 }
 
-export interface WorkPackageFormResult {
-  /**
-   * Whether the form accepted the change. `false` means it must not be patched,
-   * and `validationErrors` carries the reasons.
-   */
-  valid:boolean;
-  /** The work package as the form projected it, which is what a patch sends. */
-  payload:HalResourceShape;
-  schema:HalResourceShape;
-  validationErrors:HalApiFieldError[];
-}
-
-export interface UseWorkPackageFormOptions {
-  workPackageId:string|number;
-  /**
-   * The project the view renders in. Callers hold it and pass it on, but both
-   * endpoints this hook reaches address the work package by its own id, so it
-   * selects nothing on the wire.
-   */
-  projectId?:string|number|null;
-  /** The version the change is based on. Read from the query cache when absent. */
-  lockVersion?:unknown;
-}
-
-export interface UseWorkPackageFormResult {
-  validate(values:WorkPackageChangeValues):Promise<WorkPackageFormResult>;
-  loadSchema(schemaId?:string|number):Promise<HalResourceShape>;
-  reset():void;
-  isSubmitting:boolean;
-  error:HalApiError|HalClientError|HalLinkError|null;
-  /** The last form response this hook accepted, or `null` before the first one. */
-  form:HalResourceShape|null;
-}
-
-/**
- * A work package document as the query cache holds it: the relations every HAL
- * document carries plus the version a change is based on.
- */
-interface WorkPackageDocument extends HalResourceShape {
-  lockVersion?:unknown;
-}
-
-/**
- * Validates work package changes against the form endpoint and keeps the last form
- * it accepted.
- *
- * The lock version is the option's when the caller supplies one and the cached
- * work package's otherwise. It is the version the change is based on, and no single
- * work package read belongs to these views' endpoint set, so nothing is fetched to
- * find it.
- *
- * `validate` resolves with the projected payload, the schema and the field
- * messages. A refused change is a resolved result with `valid: false`, so the
- * caller branches on the value instead of on a thrown error; only a request that
- * failed or a document that could not be read rejects, and a cancellation rejects
- * untouched because telling it from a failure is the caller's job.
- */
-export function useWorkPackageForm(options:UseWorkPackageFormOptions):UseWorkPackageFormResult {
-  const queryClient = useQueryClient();
-  const [form, setForm] = useState<HalResourceShape|null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [error, setError] = useState<HalApiError|HalClientError|HalLinkError|null>(null);
-
-  /*
-   * The projected payload of the last accepted form: the reference the next request
-   * is built against, the way the Angular changeset reads `form$.value.payload`.
-   * Held in a ref so that `validate` keeps one identity while still seeing the
-   * latest document. Only its relation names are ever read, so a change that was
-   * never patched cannot carry a stale date into a later request.
-   */
-  const lastProjectedPayload = useRef<HalResourceShape|null>(null);
-
-  const { workPackageId, lockVersion } = options;
-
-  const resolveLockVersion = useCallback(():unknown => {
-    if (lockVersion !== undefined) {
-      return lockVersion;
-    }
-
-    const cached = queryClient.getQueryData<WorkPackageDocument>(queryKeys.workPackage(workPackageId));
-
-    return cached?.lockVersion;
-  }, [lockVersion, queryClient, workPackageId]);
-
-  const resolveReference = useCallback(():HalResourceShape|null => (
-    lastProjectedPayload.current
-    ?? queryClient.getQueryData<WorkPackageDocument>(queryKeys.workPackage(workPackageId))
-    ?? null
-  ), [queryClient, workPackageId]);
-
-  const validate = useCallback(async (values:WorkPackageChangeValues):Promise<WorkPackageFormResult> => {
-    setIsSubmitting(true);
-    setError(null);
-
-    try {
-      const payload = buildWorkPackagePayload({
-        lockVersion: resolveLockVersion(),
-        reference: resolveReference(),
-        values,
-      });
-
-      const response = await apiPost<HalResourceShape>(workPackageFormPath(workPackageId), payload);
-
-      // A form document holds both of these. Without either there is nothing to
-      // patch, so the relation is demanded rather than read defensively: the typed
-      // error this raises is how a malformed answer surfaces.
-      const schema = extractEmbedded<HalResourceShape>(response, 'schema');
-      const projectedPayload = extractEmbedded<HalResourceShape>(response, 'payload');
-      const validationErrors = readValidationErrors(response);
-
-      lastProjectedPayload.current = projectedPayload;
-      setForm(response);
-
-      return {
-        valid: validationErrors.length === 0,
-        payload: projectedPayload,
-        schema,
-        validationErrors,
-      };
-    } catch (caught) {
-      // A cancellation is the caller's decision, not a refused change: it is
-      // rethrown untouched and leaves no error behind.
-      if (isAbortError(caught)) {
-        throw caught;
-      }
-
-      if (isTypedError(caught)) {
-        setError(caught);
-      }
-
-      throw caught;
-    } finally {
-      setIsSubmitting(false);
-    }
-  }, [resolveLockVersion, resolveReference, workPackageId]);
-
-  /**
-   * The schema of one work package in one project, read once and handed back.
-   *
-   * It is a loader and nothing more: no state of this hook changes and no cache
-   * entry is written, because where a schema belongs is the caller's decision. A
-   * caller that does not name a schema id gets the work package's own, which is the
-   * compound id the API expects.
-   */
-  const loadSchema = useCallback((schemaId?:string|number):Promise<HalResourceShape> => (
-    apiGet<HalResourceShape>(workPackageSchemaPath(schemaId ?? workPackageId))
-  ), [workPackageId]);
-
-  /** Forget the last form and the reference it supplied, and clear the failure. */
-  const reset = useCallback(():void => {
-    lastProjectedPayload.current = null;
-    setForm(null);
-    setIsSubmitting(false);
-    setError(null);
-  }, []);
-
-  return { validate, loadSchema, reset, isSubmitting, error, form };
-}
-
 /**
  * Whether the reference document describes this key as a relation.
  *
@@ -352,18 +187,6 @@ function messageOf(error:unknown):string|undefined {
   const message = error.message;
 
   return typeof message === 'string' && message.trim() !== '' ? message : undefined;
-}
-
-/** Whether a rejection is the caller cancelling the request it issued. */
-function isAbortError(error:unknown):boolean {
-  return (error as { name?:unknown }|null)?.name === 'AbortError';
-}
-
-/** Whether a rejection is one of the failures this module reports as its own. */
-function isTypedError(error:unknown):error is HalApiError|HalClientError|HalLinkError {
-  return error instanceof HalApiError
-    || error instanceof HalClientError
-    || error instanceof HalLinkError;
 }
 
 // A document to read by key. An array is a list with no named fields, so it is not

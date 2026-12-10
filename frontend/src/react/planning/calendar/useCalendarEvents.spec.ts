@@ -603,6 +603,25 @@ describe('calendar event hooks', () => {
     pa: 1,
   };
 
+  /**
+   * A work package as the API serves it: no `isLeaf` member at all, and a `children`
+   * relation only on the work packages that have children. The replaced
+   * `WorkPackageResource#isLeaf` was derived on the client from that same relation, so
+   * the reader has to derive it here too.
+   */
+  const API_WORK_PACKAGE_DOCUMENT = {
+    id: '44',
+    displayId: '44',
+    subject: 'Automatically scheduled leaf',
+    startDate: '2024-06-10',
+    dueDate: '2024-06-12',
+    scheduleManually: false,
+    _links: {
+      type: { href: '/api/v3/types/3' },
+      update: { href: '/api/v3/work_packages/44' },
+    },
+  };
+
   it('fetches the work packages and the meetings of the window, and the two day lists', async () => {
     const api = stubApi();
 
@@ -676,6 +695,50 @@ describe('calendar event hooks', () => {
     expect(result.current.events[0].className).toBe('fc-event-clickable __hl_background __hl_type_3');
     expect(result.current.events[1].className).toBe(MEETING_EVENT_CLASS);
     expect(result.current.workPackages).toHaveLength(1);
+  });
+
+  it('maps a work package without children to a draggable, resizable event', async () => {
+    stubApi({ workPackages: collection([API_WORK_PACKAGE_DOCUMENT]), meetings: collection([]) });
+
+    const { result } = renderHook(() => useCalendarEvents({
+      projectId: PROJECT_ID,
+      startDate: WINDOW_START,
+      endDate: WINDOW_END,
+    }), { wrapper: Wrapper });
+
+    await waitFor(() => expect(result.current.events).toHaveLength(1));
+
+    // The document names no children, so it is a leaf: its dates may be changed even
+    // though it schedules itself, which is what the Angular calendar allowed.
+    expect(result.current.events[0].editable).toBe(true);
+    expect(result.current.events[0].durationEditable).toBe(true);
+  });
+
+  it('maps a work package that names children to an event of fixed dates', async () => {
+    stubApi({
+      workPackages: collection([{
+        ...API_WORK_PACKAGE_DOCUMENT,
+        _links: {
+          ...API_WORK_PACKAGE_DOCUMENT._links,
+          // The relation the API publishes instead of `isLeaf`, for a parent.
+          children: [{ href: '/api/v3/work_packages/46' }],
+        },
+      }]),
+      meetings: collection([]),
+    });
+
+    const { result } = renderHook(() => useCalendarEvents({
+      projectId: PROJECT_ID,
+      startDate: WINDOW_START,
+      endDate: WINDOW_END,
+    }), { wrapper: Wrapper });
+
+    await waitFor(() => expect(result.current.events).toHaveLength(1));
+
+    // A parent takes its dates from its children, so the update link it carries is not
+    // enough to let a drag or a resize change them.
+    expect(result.current.events[0].editable).toBe(false);
+    expect(result.current.events[0].durationEditable).toBe(false);
   });
 
   it('requests no event source before the calendar reports a window', async () => {

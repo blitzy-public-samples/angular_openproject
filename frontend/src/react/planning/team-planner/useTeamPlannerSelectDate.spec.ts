@@ -135,6 +135,17 @@ const MALFORMED_DETAILS:[string, unknown][] = [
   ['dates that are not strings', { assignee: ASSIGNEE, start: 1, end: 2 }],
 ];
 
+/**
+ * Assignees that name no principal: neither a principals `href` nor a principal reference carrying
+ * one, so the split create form has nothing to prefill.
+ */
+const UNREADABLE_ASSIGNEES:[string, unknown][] = [
+  ['a number', 7],
+  ['an object without an href', {}],
+  ['a reference whose href is empty', { href: '' }],
+  ['a reference whose href is not a string', { href: 7 }],
+];
+
 describe('teamPlannerSelectDate', () => {
   let visitSpy:Mock<NavigationPort['visit']>;
   let navigation:NavigationPort;
@@ -183,6 +194,40 @@ describe('teamPlannerSelectDate', () => {
       const unsubscribe = subscribeToTeamPlannerSelectDate(vi.fn(), { navigation });
 
       dispatchSelectDate(document, { start: DETAIL.start, end: DETAIL.end });
+      unsubscribe();
+
+      expect(visitSpy).toHaveBeenCalledTimes(1);
+      expectSplitCreateVisit(visitSpy, selectDateParameters({
+        assignee: '',
+        start: DETAIL.start,
+        end: DETAIL.end,
+      }));
+    });
+
+    it('prefills the principal a reference in the detail names', () => {
+      const unsubscribe = subscribeToTeamPlannerSelectDate(vi.fn(), { navigation });
+
+      // A principal reference, the shape the planner's own lane resources and assignee lists carry,
+      // rather than the bare href the Rails page object's `add_item` passes.
+      dispatchSelectDate(document, {
+        assignee: { href: '/api/v3/users/7' },
+        start: DETAIL.start,
+        end: DETAIL.end,
+      });
+      unsubscribe();
+
+      expect(visitSpy).toHaveBeenCalledTimes(1);
+      expectSplitCreateVisit(visitSpy, {
+        startDate: DETAIL.start,
+        dueDate: DETAIL.end,
+        assignee_href: '/api/v3/users/7',
+      });
+    });
+
+    it.each(UNREADABLE_ASSIGNEES)('prefills nothing when the assignee is %s', (_label, assignee) => {
+      const unsubscribe = subscribeToTeamPlannerSelectDate(vi.fn(), { navigation });
+
+      dispatchSelectDate(document, { assignee, start: DETAIL.start, end: DETAIL.end });
       unsubscribe();
 
       expect(visitSpy).toHaveBeenCalledTimes(1);

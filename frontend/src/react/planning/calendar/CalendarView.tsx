@@ -33,7 +33,7 @@ import { queryPath, viewsPath } from '../api/endpoints';
 import { findLink } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import type { BreadcrumbItem } from '../chrome/Breadcrumb';
-import { PageChrome } from '../chrome/PageChrome';
+import { PageChrome, queryTitle } from '../chrome/PageChrome';
 import { LoadingSkeleton } from '../components/LoadingSkeleton';
 import { ToastProvider, useToast } from '../components/Toast';
 import { usePageContext } from '../context/pageContext';
@@ -43,6 +43,8 @@ import type { QueryProps } from '../query/useQueryProps';
 import { useQueryResource } from '../query/useQueryResource';
 import { readUrlState, turboNavigation } from '../query/useUrlState';
 import type { NavigationPort } from '../query/useUrlState';
+import { WorkPackageContextMenu } from '../team-planner/WorkPackageContextMenu';
+import type { ContextMenuAnchor, ContextMenuWorkPackage } from '../team-planner/WorkPackageContextMenu';
 import { FullCalendarView } from './FullCalendarView';
 
 /*
@@ -50,7 +52,9 @@ import { FullCalendarView } from './FullCalendarView';
  *
  * This is the composition root of the calendar folder. The page chrome, the query load and the query
  * settings are wired here; the calendar area below it owns the grid, the events and the write path, and
- * every rule either of them applies lives in the module beside it, tested there.
+ * every rule either of them applies lives in the module beside it, tested there. The work package menu a
+ * right-click opens is the page's own too: the area raises the document the event draws, and the page
+ * renders the menu the planner's cards open over it.
  *
  * What the page does not own, it does not render. Rails renders the project page, the calendars index,
  * the new-calendar form and the split view's right-hand column (`content_for :content_body_right`), so
@@ -73,8 +77,8 @@ import { FullCalendarView } from './FullCalendarView';
  */
 
 /**
- * What the calendar area of this page is handed: the project the page belongs to and the query settings
- * the user currently sees.
+ * What the calendar area of this page is handed: the project the page belongs to, the query settings the
+ * user currently sees, and the work package a right-click landed on.
  *
  * It is the shape `FullCalendarView` takes, so the page composes with that area in production and with a
  * stand-in wherever the chrome is what a test is about.
@@ -85,6 +89,21 @@ export interface CalendarAreaProps {
 
   /** The settings the query runs with: the URL's own, or the ones a filter edit produced. */
   queryProps?:QueryProps;
+
+  /**
+   * Whether the query the page shows could not be read.
+   *
+   * The area then draws an empty frame and requests neither collection: the settings that decide which
+   * work packages and meetings belong on the calendar are the ones the API refused, and a default window
+   * read in their place would draw a calendar the user never asked for (AAP 0.12.1, failed load).
+   */
+  loadFailed?:boolean;
+
+  /**
+   * Raised when the user right-clicks a work package of the calendar, carrying the document the event
+   * draws and the browser event behind it. The page opens the work package menu over it.
+   */
+  onContextMenu?:(input:{ workPackage:ContextMenuWorkPackage; event:MouseEvent }) => void;
 }
 
 /**
@@ -102,6 +121,16 @@ export interface CalendarViewProps {
    * reload of it has to keep showing the same calendar.
    */
   queryId?:string;
+
+  /**
+   * The element the view is mounted in, when Rails mounted it.
+   *
+   * Its `data-query-id` attribute is where the element host read the identity above, and it is read once
+   * per mount: a save the page performs writes the query it adopted back into that attribute, so the
+   * element keeps describing the calendar the page shows rather than the one it replaced. Absent when the
+   * view is rendered outside an element, which is how the chrome's own tests mount it.
+   */
+  hostElement?:HTMLElement;
 
   /**
    * The calendar area to render inside the chrome. Defaults to `FullCalendarView`, which is the only
@@ -143,6 +172,9 @@ const UNSAVED_QUERY_SEGMENT = 'new';
 /** The path segment the page's query id sits behind: `…/calendars/<id>`, with anything after it kept. */
 const CALENDAR_QUERY_SEGMENT = /(\/calendars\/)[^/?]+/;
 
+/** The attribute the Rails helper writes the query id into, and the element host reads it from once. */
+const QUERY_ID_ATTRIBUTE = 'data-query-id';
+
 /** The Turbo frame Rails renders the calendar list into, and the parameter it marks its entry by. */
 const SIDE_MENU_FRAME_ID = 'calendar_sidemenu';
 const SIDE_MENU_QUERY_PARAM = 'id';
@@ -154,19 +186,18 @@ const SIDE_MENU_QUERY_PARAM = 'id';
  */
 const DETAILS_SEGMENT = '/details/';
 
-/**
- * The one filter the calendar never offers: the page is already scoped to its project. The replaced
- * page pushes `project` onto its hidden filters, the way the planner hides the seven filters it models
- * as lanes.
- */
-const HIDDEN_FILTERS:string[] = ['project'];
-
 /** The partition both planning pages open in, as the Angular `ViewPartitionState` names it. */
 const SPLIT_PARTITION = '-split';
 
 /** The relations the query document publishes for the actions the settings menu offers. */
 const UPDATE_REL = 'update';
 const DELETE_REL = 'delete';
+
+/**
+ * The relation the API publishes only to a caller allowed to write the query, which is what makes the
+ * title a field: it replaces the replaced page's `can('query', 'updateImmediately')` permission check.
+ */
+const IMMEDIATE_UPDATE_REL = 'updateImmediately';
 const ICAL_REL = 'icalUrl';
 
 /** The relation a document names its own address by, which the view that files a query points back at. */
@@ -235,6 +266,20 @@ function publishedAction(query:HalResourceShape|undefined, rel:string):boolean|u
 }
 
 /**
+ * Whether the caller may change the query the page shows, read from the document alone.
+ *
+ * The API publishes `updateImmediately` to a caller allowed to create or update the query and omits it
+ * for one who is not (`lib/api/v3/queries/query_representer.rb:99`), so the link's presence is the whole
+ * answer — the same reading the Team Planner makes of it for its own toolbar. This is the permission the
+ * replaced page asked its authorisation service for; no role is read and no permission is evaluated
+ * here, and a document that has not arrived yet answers `false` because the label the replaced page
+ * painted first was the fixed one.
+ */
+function canUpdateQueryImmediately(query:HalResourceShape|undefined):boolean {
+  return publishedAction(query, IMMEDIATE_UPDATE_REL) === true;
+}
+
+/**
  * Whether the element's attribute is the only thing naming the query: the URL names none, and carries
  * the position an id can be written into.
  */
@@ -285,42 +330,6 @@ function documentIdOf(resource:HalResourceShape|undefined):string|undefined {
   }
 
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined;
-}
-
-/** A document's own `name`, or `undefined` when it carries none or an empty one. */
-function nameOf(resource:HalResourceShape|undefined):string|undefined {
-  const value = (resource as Record<string, unknown>|undefined)?.name;
-
-  return typeof value === 'string' && value !== '' ? value : undefined;
-}
-
-/**
- * Whether the API already stores the query the page shows.
- *
- * The test the replaced page applies: a document without an identifier, or with the placeholder one a
- * query carries before it is created, is the module's unsaved calendar and names nothing yet.
- */
-function isPersistedQuery(query:HalResourceShape|undefined):boolean {
-  const id = documentIdOf(query);
-
-  return id !== undefined && id !== UNSAVED_QUERY_SEGMENT;
-}
-
-/**
- * The title the page shows, and the crumb that names the page: the stored query's own name, or the
- * module's unsaved calendar title while the query carries no name of its own.
- *
- * Both places take the one value, as they did on the replaced page, whose `selectedTitle` the toolbar and
- * the breadcrumb shared and which fell back to `staticQueryName` only where the query had no name
- * (`wp-calendar-page.component.ts:73-86,147`). A stored calendar that was never named is one of those,
- * and is the state the calendar feature specs read "Unnamed calendar" in.
- */
-function titleOf(query:HalResourceShape|undefined, unsavedTitle:string):string {
-  if (!isPersistedQuery(query)) {
-    return unsavedTitle;
-  }
-
-  return nameOf(query) ?? unsavedTitle;
 }
 
 /**
@@ -436,12 +445,25 @@ function calendarBreadcrumbItems(
  */
 function CalendarPage({
   queryId,
+  hostElement,
   calendar: CalendarArea = FullCalendarView,
   navigation = turboNavigation,
 }:CalendarViewProps):ReactElement {
   const { t } = useI18n();
   const { project } = usePageContext();
   const toast = useToast();
+
+  // The address the page was served at, kept for the one repair the element's attribute makes: the id
+  // Rails resolved is written into the URL provisionally, because a query the API does not have must not
+  // become the address the user is left on.
+  const servedHref = useRef<string|undefined>(undefined);
+
+  // Whether the page has stopped reading the query it was pointed at. A repair the API answers with no
+  // query takes the address back to the page Rails served, and the settings that address carries are not
+  // the ones the page was asked for: reading the default query in their place would draw a calendar the
+  // user never asked for. The frame therefore stays empty, with the failure reported, until something
+  // else asks the page for a query — a reload, a navigation, or an edit of the user's own.
+  const [loadEnded, setLoadEnded] = useState<boolean>(false);
 
   // The attribute Rails rendered is adopted into the URL only when the URL names no query at all. The
   // load reads the URL and nothing else, so it waits for that one repair rather than issuing a request
@@ -454,13 +476,31 @@ function CalendarPage({
     }
 
     if (queryId !== undefined) {
+      servedHref.current = window.location.href;
       adoptAttributeQueryId(queryId);
     }
 
     setIdentitySettled(true);
   }, [identitySettled, queryId]);
 
-  const { query, queryProps, isLoading, error, refetch } = useQueryResource({ enabled: identitySettled });
+  // The query a save of this page adopted. A save rewrites the address with the History API rather than
+  // navigating, so nothing else would re-read the URL it wrote: the id is held here, the load follows it,
+  // and the page names the query it now shows instead of the one the save replaced (QA-08, QAF-10).
+  const [adoptedQueryId, setAdoptedQueryId] = useState<string|undefined>(undefined);
+
+  // The element describes the query the page shows: the host read the attribute once, when it mounted, so a
+  // save has to write the identity it adopted back into it. Written the way the Rails helper writes it, a
+  // JSON string, because that is what the host parses.
+  useEffect(() => {
+    if (hostElement !== undefined && adoptedQueryId !== undefined) {
+      hostElement.setAttribute(QUERY_ID_ATTRIBUTE, JSON.stringify(adoptedQueryId));
+    }
+  }, [adoptedQueryId, hostElement]);
+
+  const { query, queryProps, isLoading, error, refetch } = useQueryResource({
+    enabled: identitySettled && !loadEnded,
+    queryId: adoptedQueryId,
+  });
 
   // The settings the page renders with: the URL's own, and from the moment a filter is edited, that
   // edit's result. The calendar area draws from these, so an edit reaches it immediately instead of
@@ -477,22 +517,113 @@ function CalendarPage({
 
   // One report per failure, in the API's own words. The reference is what keeps a re-render from
   // repeating the message the user has already been shown.
+  //
+  // The toast is the user's report and the console error is the diagnostic a failed or malformed
+  // response leaves behind; both are raised under that one reference. The sentence is this page's own
+  // and only the failure follows it, so no request address, token or response body reaches the log.
   useEffect(() => {
     if (error === undefined || reportedError.current === error) {
       return;
     }
 
     reportedError.current = error;
+    console.error('The calendar could not load its query', error);
     toast.showApiError(error, t(GENERIC_ERROR_KEY));
   }, [error, t, toast]);
 
+  /*
+   * A query the page was pointed at and could not read takes the provisional repair of the address back
+   * with it.
+   *
+   * The id the element's attribute named was written into the URL before it was known to exist, and an
+   * address naming a query the API does not have is not an address this page keeps: `replaceState` puts
+   * the served one back, so the browser keeps the single entry it had and nothing navigates behind the
+   * user's back. The load then stops, which is what keeps the frame empty instead of reading the default
+   * query in the place of the one that failed.
+   */
+  useEffect(() => {
+    if (error === undefined || query !== undefined) {
+      return;
+    }
+
+    const served = servedHref.current;
+
+    if (served === undefined) {
+      return;
+    }
+
+    servedHref.current = undefined;
+
+    if (window.location.href !== served) {
+      window.history.replaceState(window.history.state, '', served);
+    }
+
+    setLoadEnded(true);
+  }, [error, query]);
+
+  // A document that does arrive is the query the page shows, so a page that had stopped reading starts
+  // again from it rather than keeping the frame empty.
+  useEffect(() => {
+    if (query !== undefined) {
+      setLoadEnded(false);
+    }
+  }, [query]);
+
+  /**
+   * The filter edit whose settings are being read: the settings the page applied before it and the
+   * address they were shown at, kept until the read of the edited settings has answered.
+   */
+  const pendingFilterEdit = useRef<{ props:QueryProps|undefined; href:string }|undefined>(undefined);
+
   const handleFiltersChange = useCallback((next:QueryProps):void => {
+    // The edit is applied and reported at once — the filter chip appears and the view reloads — so both
+    // the settings it replaces and the address it is written to are recorded before either is touched.
+    pendingFilterEdit.current = { props: appliedProps, href: window.location.href };
+
+    // An edit is the user asking for a calendar, which is the something-else a page that stopped reading
+    // a load that ended without a document resumes from: the frame it keeps empty is the one the failed
+    // query would have filled, not one the user has just asked to see.
+    setLoadEnded(false);
+
     setAppliedProps(next);
     applyQueryProps(next);
     // The URL write alone would leave the events the filter excluded on screen: a `pushState` does not
     // re-trigger the load, so the reload is asked for here.
     refetch();
-  }, [refetch]);
+  }, [appliedProps, refetch]);
+
+  /*
+   * A document answered the read of an edit's settings: the page follows it, and there is nothing left
+   * of the edit to take back.
+   */
+  useEffect(() => {
+    if (query !== undefined) {
+      pendingFilterEdit.current = undefined;
+    }
+  }, [query]);
+
+  /*
+   * A filter edit the API refused is taken back: the settings the page applied before it and the address
+   * they were shown at, restored through `replaceState` so no history entry is added and nothing
+   * navigates. The refusal reaches the user once, in the API's own words, through the report above; the
+   * filter panel keeps the row of the filter that failed, because it holds the edit it reported until a
+   * document the edit was not made against replaces it (AAP 0.12.2, "Changing a filter").
+   */
+  useEffect(() => {
+    const pending = pendingFilterEdit.current;
+
+    if (pending === undefined || error === undefined) {
+      return;
+    }
+
+    pendingFilterEdit.current = undefined;
+
+    if (window.location.href !== pending.href) {
+      window.history.replaceState(window.history.state, '', pending.href);
+    }
+
+    setAppliedProps(pending.props);
+  }, [error]);
 
   /**
    * Follow the query a save wrote: the page adopts it, and the calendar list is re-read for it.
@@ -511,9 +642,10 @@ function CalendarPage({
    */
   const handleQuerySaved = useCallback((saved?:HalResourceShape):void => {
     const savedQueryId = documentIdOf(saved);
+    const shownQueryId = documentIdOf(query);
     // A save that created a query leaves this page's own document behind: the write answered with an
     // identifier the page was not showing, and a calendar the module does not list yet is what it is.
-    const created = savedQueryId !== undefined && savedQueryId !== documentIdOf(query);
+    const created = savedQueryId !== undefined && savedQueryId !== shownQueryId;
     const filed = created
       ? fileQueryUnderCalendarList(saved, savedQueryId).catch((error:unknown) => {
         // The calendar is stored either way, so the failed filing is reported in the API's own words rather
@@ -531,7 +663,18 @@ function CalendarPage({
       }
 
       setAppliedProps(undefined);
-      refetch();
+      setAdoptedQueryId(savedQueryId);
+      // The write gives the page a query it has not tried to read yet, so a page that had stopped reading a
+      // load that ended without a document reads this one: the save is the something-else that asks for it.
+      setLoadEnded(false);
+
+      // A save that wrote the query the page already shows — a rename — leaves the identity where it was, so
+      // the new document is asked for here. A save that gave the page an identity it did not have is followed
+      // by the load itself: the adopted id is what the request is built from, and a page whose settings were
+      // already absent would otherwise render no further and keep the query it replaced.
+      if (savedQueryId === undefined || savedQueryId === shownQueryId) {
+        refetch();
+      }
     });
   }, [query, refetch, t, toast]);
 
@@ -546,14 +689,45 @@ function CalendarPage({
     navigation.visit(unsavedQueryUrl());
   }, [navigation]);
 
-  // The stored query's name is both the page's title and the current crumb, and the module's unsaved
-  // calendar title is that same value until a document carries a name of its own. `PageChrome` derives
-  // its own toolbar text from the document it is handed; passing it the resolved title here is what
-  // keeps the breadcrumb and the toolbar from naming the page differently.
-  const title = titleOf(query, t(TITLE_KEY));
+  // The work package menu a right-click on the calendar opens, held here rather than in the calendar area:
+  // the menu belongs to the page, and holding it in this component's state is what makes it close with the
+  // page instead of outliving the grid it was opened over.
+  const [contextMenu, setContextMenu] = useState<{
+    workPackage:ContextMenuWorkPackage;
+    anchor:ContextMenuAnchor;
+  }|undefined>(undefined);
+
+  /**
+   * Open the work package menu where the pointer asked for it.
+   *
+   * The calendar area hands over the document the right-clicked event draws, so the menu acts on the work
+   * package the user sees rather than on one looked up again.
+   */
+  const handleContextMenu = useCallback((input:{
+    workPackage:ContextMenuWorkPackage;
+    event:MouseEvent;
+  }):void => {
+    setContextMenu({
+      workPackage: input.workPackage,
+      anchor: { x: input.event.clientX, y: input.event.clientY },
+    });
+  }, []);
+
+  /** Close the work package menu: an item ran, Escape was pressed, or the user pressed outside it. */
+  const closeContextMenu = useCallback(():void => {
+    setContextMenu(undefined);
+  }, []);
+
+  const title = t(TITLE_KEY);
+  // The crumb names the view the toolbar names, from the one resolution the chrome applies to both: the
+  // stored query's own name once its document has arrived, and the unsaved title until then. The replaced
+  // page built its last crumb from `selectedTitle` for this reason (QAF-11, QA-07). `queryTitle` is that
+  // one resolution, exported by the chrome that derives the toolbar's own text from it, so the crumb and
+  // the toolbar cannot name the page differently.
+  const pageTitle = queryTitle(query, title);
   const breadcrumbItems = useMemo<BreadcrumbItem[]>(
-    () => calendarBreadcrumbItems(title, t(CALENDAR_LIST_KEY), project),
-    [project, t, title],
+    () => calendarBreadcrumbItems(pageTitle, t(CALENDAR_LIST_KEY), project),
+    [pageTitle, project, t],
   );
 
   // Every decision below is read off the document the API answered with; none of them is evaluated here.
@@ -571,18 +745,26 @@ function CalendarPage({
   // entry from the moment the document exists keeps that order without changing what the document says.
   const shareCalendarOffered = query !== undefined;
 
+  // Whether the calendar has nothing to draw because the query could not be read. The area is told, so it
+  // requests neither collection and keeps its grid: an empty calendar frame with the shading and the
+  // navigation of a real one, rather than the default window drawn in the place of the query that failed.
+  const loadFailed = loadEnded || (error !== undefined && query === undefined);
+
   return (
     <PageChrome
       title={title}
-      // The calendar's title is a field the user renames the view in, exactly as it is on the replaced page:
-      // the query document publishes the action that writes it, and that relation is the whole decision. A
-      // query the server publishes no `update` for keeps the fixed label, which is the branch
-      // `Pages::Calendar#expect_title` selects on.
-      titleEditable={canUpdateQuery}
+      // The calendar's title is a field only for a caller the query's own `updateImmediately` action is
+      // published to, and a fixed label for everyone else — the permission the replaced page asked its
+      // authorisation service for (`can('query', 'updateImmediately')`, `partitioned-query-space-page.
+      // component.ts:237`), which a plain project member is not given. The query's `update` form, which
+      // the API publishes to every caller that may render one, gates the settings menu below and decides
+      // nothing about the title. Until a document has arrived nothing has stated the permission, so the
+      // label stays fixed: that is where the replaced page started as well (`titleEditingEnabled = false`,
+      // `wp-calendar-page.component.ts:95`).
+      titleEditable={canUpdateQueryImmediately(query)}
       breadcrumbItems={breadcrumbItems}
       query={query}
       queryProps={appliedProps}
-      hiddenFilters={HIDDEN_FILTERS}
       canUpdateQuery={canUpdateQuery}
       canDeleteQuery={canDeleteQuery}
       showCalendarSharing={shareCalendarOffered}
@@ -593,7 +775,25 @@ function CalendarPage({
       onQueryDeleted={handleQueryDeleted}
     >
       <LoadingSkeleton loading={isLoading} />
-      <CalendarArea projectId={project?.id} queryProps={appliedProps} />
+      <CalendarArea
+        projectId={project?.id}
+        queryProps={appliedProps}
+        loadFailed={loadFailed}
+        onContextMenu={handleContextMenu}
+      />
+      {contextMenu === undefined
+        ? null
+        : (
+          // The menu the replaced Angular calendar opened on a right-click, over the document the event
+          // draws. It is the same component the planner's cards open, which is what keeps one menu for
+          // both planning views: its delete item opens the dialog Rails renders, and Rails performs the
+          // write when the user submits it, so the page reloads itself and nothing here refetches.
+          <WorkPackageContextMenu
+            workPackage={contextMenu.workPackage}
+            anchor={contextMenu.anchor}
+            onClose={closeContextMenu}
+          />
+        )}
     </PageChrome>
   );
 }

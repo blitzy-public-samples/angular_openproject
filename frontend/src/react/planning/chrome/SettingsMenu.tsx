@@ -31,7 +31,7 @@ import {
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactElement } from 'react';
 import { apiFetch } from '../api/client';
 import { queryPath } from '../api/endpoints';
-import { findLink } from '../api/hal';
+import { findLink, isPersistedQuery } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import type { QueryProps } from '../query/useQueryProps';
 import { useI18n } from '../i18n/useI18n';
@@ -152,19 +152,6 @@ function documentId(resource:HalResourceShape|undefined):string|undefined {
   }
 
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined;
-}
-
-/**
- * Whether the query the view holds is one the API already stores.
- *
- * The same test the replaced menu applies: a document without an identifier, or with the placeholder
- * identifier a not-yet-created resource carries, has nothing to write to and can only be saved under a
- * name.
- */
-function isPersistedQuery(query:HalResourceShape|undefined):boolean {
-  const id = documentId(query);
-
-  return id !== undefined && id !== 'new';
 }
 
 /**

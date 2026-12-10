@@ -26,6 +26,7 @@
 //++
 
 import { renderStreamMessage } from '@hotwired/turbo';
+import { apiGetFragment } from '../api/client';
 import { conflictFlashPath } from '../api/endpoints';
 import { isHalApiError } from '../api/errors';
 
@@ -39,6 +40,10 @@ import { isHalApiError } from '../api/errors';
  * reload the message tells the user to make. The Angular work package notification service asked for
  * that banner instead of showing a toast, because it is the only place the reload is offered, and the
  * work package writes this module serves keep doing so.
+ *
+ * The banner exists in no other form than that stream, so it is handed to Turbo as it arrives rather
+ * than rebuilt here; what this module guarantees is that the request for it behaves like every other
+ * request the tree makes, because it travels through the one client.
  */
 
 /** The error identifier the API answers a write refused for a conflicting modification with. */
@@ -57,23 +62,18 @@ export function isUpdateConflict(error:unknown):boolean {
  * reports the failure its own way rather than leaving the refused write silent. The page a planning
  * view mounts into is the application layout, which always renders that region; a page that does not
  * is the only case the last check guards.
+ *
+ * The request carries the client's own deadline, so a server that never answers does not leave this
+ * pending: the client stops it at the deadline, this resolves `false`, and the caller's toast
+ * fallback runs -- which is what keeps a refused write from being reported by nothing at all.
  */
 export async function showConflictFlash():Promise<boolean> {
-  const base = window.appBasePath ?? '';
-
   try {
-    const response = await fetch(`${base}${conflictFlashPath()}?scheme=danger`, {
-      headers: { Accept: 'text/vnd.turbo-stream.html' },
-      credentials: 'same-origin',
+    const { body, contentType } = await apiGetFragment(conflictFlashPath('danger'), {
+      accept: 'text/vnd.turbo-stream.html',
     });
 
-    if (!response.ok) {
-      return false;
-    }
-
-    const html = await response.text();
-
-    if (!response.headers.get('Content-Type')?.includes('text/vnd.turbo-stream.html')) {
+    if (!contentType.includes('text/vnd.turbo-stream.html')) {
       return false;
     }
 
@@ -81,7 +81,7 @@ export async function showConflictFlash():Promise<boolean> {
       return false;
     }
 
-    renderStreamMessage(html);
+    renderStreamMessage(body);
 
     return true;
   } catch {

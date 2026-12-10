@@ -270,6 +270,24 @@ describe('ToolbarTitle', () => {
     expect(field.classList.contains('-error')).toBe(false);
   });
 
+  it('reports the emptied name once, though the field a running save disables hands its focus back', () => {
+    const { container, rerender } = renderToolbarTitle({ showSaveButton: true });
+    const field = fieldOf(container);
+
+    fireEvent.change(field, { target: { value: '   ' } });
+    fireEvent.keyDown(field, { key: 'Enter' });
+
+    expect(emptySubmitSpy).toHaveBeenCalledTimes(1);
+
+    // The caller's write disables the field while it runs, so the focus leaves it and re-enters the save
+    // path with the same emptied name: the user made one claim, and it is reported once.
+    rerender(createElement(ToolbarTitle, propsOf({ showSaveButton: true, inFlight: true })));
+    fireEvent.focusOut(fieldOf(container), { relatedTarget: document.body });
+
+    expect(emptySubmitSpy).toHaveBeenCalledTimes(1);
+    expect(saveSpy).not.toHaveBeenCalled();
+  });
+
   it('disables the field and queues no save while a save is in flight', () => {
     const { container } = renderToolbarTitle({ showSaveButton: true, inFlight: true });
     const field = fieldOf(container);

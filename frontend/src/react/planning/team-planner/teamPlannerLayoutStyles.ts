@@ -52,6 +52,11 @@ export const TEAM_PLANNER_LAYOUT_STYLE_ID = 'op-react-team-planner-view-layout';
 
 /**
  * The compiled declarations, byte for byte as those sheets compile them.
+ *
+ * The add-existing pane's own sheet (`add-existing-pane.component.sass`) is a component `styleUrl` as
+ * well, so the box a search in flight shows, the source card of a drag and the results list's styled
+ * scroll bar are carried here too. `@include styled-scroll-bar` is expanded into the declarations it
+ * compiles to, with its own `$scrollbar-size` (10px) and `$scrollbar-color` (#DDDDDD).
  */
 export const TEAM_PLANNER_LAYOUT_CSS = `op-react-team-planner-view {
   display: block;
@@ -330,4 +335,35 @@ op-react-team-planner-view .op-wp-single-card--inline-buttons .op-icon--wrapper 
 }
 op-react-team-planner-view .op-wp-single-card--inline-buttons.-show {
   opacity: 1;
+}
+op-react-team-planner-view .op-add-existing-pane--results {
+  overflow: auto;
+  scrollbar-color: transparent transparent;
+  scrollbar-width: thin;
+}
+op-react-team-planner-view .op-add-existing-pane--results::-webkit-scrollbar {
+  height: 10px;
+  width: 10px;
+}
+op-react-team-planner-view .op-add-existing-pane--results::-webkit-scrollbar-track {
+  background: transparent;
+}
+op-react-team-planner-view .op-add-existing-pane--results::-webkit-scrollbar-thumb {
+  background: #DDDDDD;
+  visibility: hidden;
+}
+op-react-team-planner-view .op-add-existing-pane--results:hover {
+  scrollbar-color: #DDDDDD transparent;
+}
+op-react-team-planner-view .op-add-existing-pane--results:hover::-webkit-scrollbar-thumb {
+  visibility: visible;
+}
+op-react-team-planner-view .op-add-existing-pane--loading {
+  height: 85px;
+  padding: 8px 16px;
+  background: white;
+  border-radius: 5px;
+}
+op-react-team-planner-view .op-add-existing-pane--wp_dragging {
+  opacity: 0.2;
 }`;

@@ -909,6 +909,27 @@ describe('ProjectInclude', () => {
       expect(collectionStub.mock).not.toHaveBeenCalled();
     });
 
+    it('draws the replaced loader: nine 12px bars indented in a 200 by 140 box', () => {
+      const { container } = renderInclude({ projects: PROJECTS, loading: true });
+
+      openDropdown(container);
+
+      const loading = queryOrFail<HTMLElement>(container, LOADING_SELECTOR);
+      const svg = queryOrFail<SVGSVGElement>(loading, 'svg');
+      const bars = Array.from(svg.querySelectorAll('rect'));
+
+      expect(svg.getAttribute('viewBox')).toBe('0 0 200 140');
+      expect(bars).toHaveLength(9);
+      // The offsets the replaced loader indents its bars by, in the order it draws them: the
+      // first bar spans the row, the next two sit one level in, and so on down the tree.
+      expect(bars.map((bar) => bar.getAttribute('x'))).toEqual(['0', '10', '10', '20', '20', '0', '10', '10', '0']);
+      expect(bars.map((bar) => bar.getAttribute('y'))).toEqual(['0', '16', '32', '48', '64', '80', '96', '112', '128']);
+      expect(bars.map((bar) => bar.getAttribute('height'))).toEqual(Array(9).fill('12'));
+      expect(bars.map((bar) => bar.getAttribute('width'))).toEqual(Array(9).fill('100%'));
+      // The one colour the loader was given, as the CSS custom property it resolves through.
+      expect(bars.map((bar) => bar.getAttribute('fill'))).toEqual(Array(9).fill('var(--bgColor-neutral-muted)'));
+    });
+
     it('renders its own list while the page keeps reporting that the view is loading', async () => {
       installCsrfMeta();
       const stub = stubProjectCollection(

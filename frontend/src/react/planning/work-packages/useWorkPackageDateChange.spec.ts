@@ -57,7 +57,7 @@ import type { HalResourceShape } from '../api/hal';
 import { QueryProvider, createQueryClient } from '../state/QueryProvider';
 import type { QueryClient } from '../state/QueryProvider';
 import { queryKeys } from '../state/keys';
-import { WorkPackageValidationError, useWorkPackageDateChange } from './useWorkPackageDateChange';
+import { WorkPackageChangeNotAppliedError, WorkPackageValidationError, useWorkPackageDateChange } from './useWorkPackageDateChange';
 import type {
   UseWorkPackageDateChangeOptions,
   WorkPackageDateChangeInput,
@@ -89,8 +89,26 @@ const SEEDED_DURATION = 'P5D';
 const SEEDED_SUBJECT = 'Fixture work package';
 const DRAGGED_START_DATE = '2024-06-10';
 
+/** The end a resize of the fixture event asks for, a week after the seeded one. */
+const RESIZED_DUE_DATE = '2024-06-14';
+
+/** The date a milestone holds, which is the one value both of its ends are. */
+const MILESTONE_DATE = '2024-06-12';
+
+/** The end the server derives for an automatically scheduled work package, a week past the one asked for. */
+const DERIVED_DUE_DATE = '2024-06-21';
+
+/** Where the server schedules the start of an automatically scheduled work package by its own rules. */
+const SCHEDULED_START_DATE = '2024-06-10';
+
 /** The key the write path falls back to when the failure carries no message of its own. */
 const GENERIC_ERROR_KEY = 'js.error.internal';
+
+/** The key a change the API answered without applying is reported with, as the planner reads it. */
+const NOT_APPLIED_KEY = 'js.team_planner.cannot_drag_here';
+
+/** The name a cancelled request rejects with, which is how a cancellation is told from a failure. */
+const ABORT_ERROR = 'AbortError';
 
 // The messages the stubbed API answers with. They are fixtures, not translations.
 const VALIDATION_MESSAGE = 'Start date must not be after the due date';
@@ -110,6 +128,7 @@ interface RecordedRequest {
   method:string;
   body:unknown;
   headers:Record<string, string>;
+  signal:AbortSignal|undefined;
 }
 
 /** The answer one stubbed address gives. A route returns a rejected promise to fail the transport. */
@@ -129,6 +148,8 @@ interface WorkPackageDocument extends HalResourceShape {
   startDate?:string|null;
   dueDate?:string|null;
   duration?:string|null;
+  /** The single date a milestone holds, which both of its ends are. */
+  date?:string|null;
   subject?:string;
 }
 
@@ -181,7 +202,13 @@ function requestOf(url:string, init:RequestInit):RecordedRequest {
     method: init.method ?? 'GET',
     body: typeof init.body === 'string' ? JSON.parse(init.body) as unknown : undefined,
     headers: (init.headers ?? {}) as Record<string, string>,
+    signal: init.signal ?? undefined,
   };
+}
+
+/** The rejection a cancelled request produces, which is what the transport stops it with. */
+function cancellation():DOMException {
+  return new DOMException('The request was cancelled.', ABORT_ERROR);
 }
 
 /**
@@ -238,11 +265,46 @@ function projectedWorkPackage(changes:WorkPackageDocument = {}):WorkPackageDocum
   return { ...seededWorkPackage(), ...changes };
 }
 
+/**
+ * The values the seeded work package is back at, which is what a restored cache document reports.
+ *
+ * Written out rather than derived from the document, so the assertion names the dates the fixture holds.
+ */
+function seededValues():WorkPackageChangeValues {
+  return {
+    startDate: SEEDED_START_DATE,
+    dueDate: SEEDED_DUE_DATE,
+    duration: SEEDED_DURATION,
+    assignee: { href: ASSIGNEE_HREF },
+  };
+}
+
 /** A projection that names an assignee relation, which is what keeps the assignee a link. */
 function projectedWithAssignee(href:string|null, changes:WorkPackageDocument = {}):WorkPackageDocument {
   const projected = projectedWorkPackage(changes);
 
   return { ...projected, _links: { ...projected._links, assignee: { href } } };
+}
+
+/**
+ * The work package as the server answers a write it applied: the requested dates, one version on.
+ *
+ * A `200` is not on its own a saved change — the document the API answers with is the work package it
+ * now holds — so a case that expects a success answers with the values that were asked for.
+ */
+function savedWorkPackage(changes:WorkPackageDocument = {}):WorkPackageDocument {
+  return projectedWorkPackage({ startDate: DRAGGED_START_DATE, lockVersion: LOCK_VERSION + 1, ...changes });
+}
+
+/**
+ * The work package as the server projects it for a resize of the fixture event's end.
+ *
+ * The end the gesture asked for is the one it carried, and the start is the server's own scheduling:
+ * an automatically scheduled work package keeps its duration, so the end that did not move comes back on
+ * another date.
+ */
+function rescheduledWorkPackage(changes:WorkPackageDocument = {}):WorkPackageDocument {
+  return projectedWorkPackage({ startDate: SCHEDULED_START_DATE, dueDate: RESIZED_DUE_DATE, ...changes });
 }
 
 /**
@@ -293,6 +355,19 @@ type MountedDateChange = ReturnType<typeof mountDateChange>;
 /** One change as the views hand it over: the work package, and the values the interaction produced. */
 function dateChange(changes:WorkPackageChangeValues):WorkPackageDateChangeInput {
   return { workPackageId: WORK_PACKAGE_ID, changes };
+}
+
+/**
+ * A resize of the fixture event's end, as the calendar hands it over.
+ *
+ * The gesture names both ends because both are what it drew on screen, and only the end moved: the
+ * start travels at the value the work package already had, which is what `previous` states.
+ */
+function resizeChange():WorkPackageDateChangeInput {
+  return {
+    ...dateChange({ startDate: SEEDED_START_DATE, dueDate: RESIZED_DUE_DATE }),
+    previous: { startDate: SEEDED_START_DATE, dueDate: SEEDED_DUE_DATE },
+  };
 }
 
 /**
@@ -363,7 +438,7 @@ describe('useWorkPackageDateChange', () => {
       seedWorkPackage(client);
       installFetch({
         [FORM_URL]: () => halDocument(formAnswer()),
-        [PATCH_URL]: () => halDocument(projectedWorkPackage({ lockVersion: LOCK_VERSION + 1 })),
+        [PATCH_URL]: () => halDocument(savedWorkPackage()),
       });
 
       const view = mountDateChange(client);
@@ -399,7 +474,7 @@ describe('useWorkPackageDateChange', () => {
         },
         [PATCH_URL]: () => {
           sequence.push('patch');
-          return halDocument(projectedWorkPackage({ lockVersion: LOCK_VERSION + 1 }));
+          return halDocument(savedWorkPackage());
         },
       });
 
@@ -417,7 +492,7 @@ describe('useWorkPackageDateChange', () => {
       seedWorkPackage(client);
       installFetch({
         [FORM_URL]: () => halDocument(formAnswer()),
-        [PATCH_URL]: () => halDocument(projectedWorkPackage({ lockVersion: LOCK_VERSION + 1 })),
+        [PATCH_URL]: () => halDocument(savedWorkPackage()),
       });
 
       const view = mountDateChange(client);
@@ -435,8 +510,10 @@ describe('useWorkPackageDateChange', () => {
       const client = createQueryClient();
       seedWorkPackage(client);
       installFetch({
-        [FORM_URL]: () => halDocument(formAnswer({ payload: projectedWithAssignee(PLANNER_ASSIGNEE_HREF) })),
-        [PATCH_URL]: () => halDocument(projectedWithAssignee(PLANNER_ASSIGNEE_HREF)),
+        [FORM_URL]: () => halDocument(formAnswer({
+          payload: projectedWithAssignee(PLANNER_ASSIGNEE_HREF, { startDate: DRAGGED_START_DATE }),
+        })),
+        [PATCH_URL]: () => halDocument(projectedWithAssignee(PLANNER_ASSIGNEE_HREF, { startDate: DRAGGED_START_DATE })),
       });
 
       const view = mountDateChange(client);
@@ -476,6 +553,94 @@ describe('useWorkPackageDateChange', () => {
     });
   });
 
+  describe('a change the API applied around a value it did not alter', () => {
+    it('saves a resize whose answer re-derived the end the gesture did not move', async () => {
+      const client = createQueryClient();
+      seedWorkPackage(client);
+      const onSuccess = vi.fn();
+      installFetch({
+        // The projection carries the end the change asked for and a start of the server's own, which
+        // is what an automatically scheduled work package gets: the change is applied all the same.
+        [FORM_URL]: () => halDocument(formAnswer({ payload: rescheduledWorkPackage() })),
+        [PATCH_URL]: () => halDocument(rescheduledWorkPackage({ lockVersion: LOCK_VERSION + 1 })),
+      });
+
+      const view = mountDateChange(client, { onSuccess });
+      await changeDates(view, resizeChange());
+
+      // The start the change left alone was re-derived, and the change still travelled and was saved.
+      expect(requestUrls()).toEqual([FORM_URL, PATCH_URL]);
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+      expect(onSuccess).toHaveBeenCalledWith(expect.objectContaining({
+        startDate: SCHEDULED_START_DATE,
+        dueDate: RESIZED_DUE_DATE,
+      }));
+      expect(view.result.current.error).toBeNull();
+      expect(view.result.current.errorMessage).toBeNull();
+    });
+
+    it('saves a milestone written as its two ends, which the API holds as one date', async () => {
+      const client = createQueryClient();
+      seedWorkPackage(client);
+      const onSuccess = vi.fn();
+      // A milestone is dragged as the pair of ends its one date is; the form projects it as that single
+      // `date`, which is the answer carrying both ends of the change.
+      const milestone = projectedWorkPackage({
+        startDate: undefined,
+        dueDate: undefined,
+        duration: undefined,
+        date: MILESTONE_DATE,
+        lockVersion: LOCK_VERSION + 1,
+      });
+      installFetch({
+        [FORM_URL]: () => halDocument(formAnswer({ payload: milestone })),
+        [PATCH_URL]: () => halDocument(milestone),
+      });
+
+      const view = mountDateChange(client, { onSuccess });
+      await changeDates(view, {
+        ...dateChange({ startDate: MILESTONE_DATE, dueDate: MILESTONE_DATE }),
+        previous: { ...seededValues(), startDate: null, dueDate: null, duration: null, date: MILESTONE_DATE },
+      });
+
+      expect(requestUrls()).toEqual([FORM_URL, PATCH_URL]);
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+      expect(view.result.current.error).toBeNull();
+      expect(view.result.current.errorMessage).toBeNull();
+    });
+
+    it('saves a change whose form scheduled the dates it asked for as the server can hold them', async () => {
+      const client = createQueryClient();
+      seedWorkPackage(client);
+      const onSuccess = vi.fn();
+      // The work package is scheduled automatically, so the form derives both ends from its own rules:
+      // neither the due date the resize asked for nor the one the work package held comes back. That is
+      // the change applied rather than one the API left where it was, which is what the values the work
+      // package held before tell apart.
+      const derived = projectedWorkPackage({
+        startDate: SCHEDULED_START_DATE,
+        dueDate: DERIVED_DUE_DATE,
+        lockVersion: LOCK_VERSION + 1,
+      });
+      installFetch({
+        [FORM_URL]: () => halDocument(formAnswer({ payload: derived })),
+        [PATCH_URL]: () => halDocument(derived),
+      });
+
+      const view = mountDateChange(client, { onSuccess });
+      await changeDates(view, resizeChange());
+
+      expect(requestUrls()).toEqual([FORM_URL, PATCH_URL]);
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+      expect(onSuccess).toHaveBeenCalledWith(expect.objectContaining({
+        startDate: SCHEDULED_START_DATE,
+        dueDate: DERIVED_DUE_DATE,
+      }));
+      expect(view.result.current.error).toBeNull();
+      expect(view.result.current.errorMessage).toBeNull();
+    });
+  });
+
   describe('a change the form refuses', () => {
     it('issues no PATCH when the form reports a validation error', async () => {
       const client = createQueryClient();
@@ -501,6 +666,92 @@ describe('useWorkPackageDateChange', () => {
         { message: VALIDATION_MESSAGE, attribute: 'startDate' },
       ]);
       expect(view.result.current.errorMessage).toBe(VALIDATION_MESSAGE);
+    });
+  });
+
+  describe('a change the API answered without applying', () => {
+    it('issues no PATCH when the form projects the change and does not carry it', async () => {
+      const client = createQueryClient();
+      const seeded = seededWorkPackage();
+      seedWorkPackage(client, seeded);
+      installFetch({
+        // A form answers `200` with nothing under `validationErrors` and still projects the dates it
+        // had, which is a move it will not make: the projection is where that shows.
+        [FORM_URL]: () => halDocument(formAnswer({ payload: projectedWorkPackage() })),
+      });
+
+      const view = mountDateChange(client);
+      const rejection = await rejectChange(view, { ...dateChange(DRAG_CHANGES), previous: seededValues() });
+
+      // The form was asked once and the patch was not sent, exactly as for a reported refusal.
+      expect(requests).toHaveLength(1);
+      expect(requests[0].url).toBe(FORM_URL);
+      expect(rejection).toBeInstanceOf(WorkPackageChangeNotAppliedError);
+      // The start date is the value the change altered, and the projection kept the one it had.
+      expect((rejection as WorkPackageChangeNotAppliedError).attributes).toEqual(['startDate']);
+      // The event is back where it started, in the cache the view renders from.
+      expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
+      // The sentence the views already show for a move they will not make, and no field message.
+      expect(view.result.current.errorMessage).toBe(translationOf(NOT_APPLIED_KEY));
+      expect(tMock).toHaveBeenCalledWith(NOT_APPLIED_KEY, {});
+      expect(view.result.current.fieldErrors).toEqual([]);
+    });
+
+    it('fails a saved document that kept its previous dates, and reports it the same way', async () => {
+      const client = createQueryClient();
+      const seeded = seededWorkPackage();
+      seedWorkPackage(client, seeded);
+      const onSuccess = vi.fn();
+      installFetch({
+        [FORM_URL]: () => halDocument(formAnswer()),
+        // The save rescheduled the work package by its predecessors: the answer is the record it
+        // kept, one version on, and the dates the user dropped it at are not in it.
+        [PATCH_URL]: () => halDocument(projectedWorkPackage({ lockVersion: LOCK_VERSION + 1 })),
+      });
+
+      const view = mountDateChange(client, { onSuccess });
+      const rejection = await rejectChange(view, { ...dateChange(DRAG_CHANGES), previous: seededValues() });
+
+      // The form accepted the change, so it was patched — and the answer is what failed it.
+      expect(requestUrls()).toEqual([FORM_URL, PATCH_URL]);
+      expect(rejection).toBeInstanceOf(WorkPackageChangeNotAppliedError);
+      expect((rejection as WorkPackageChangeNotAppliedError).attributes).toEqual(['startDate']);
+      // Nothing reported the change as saved, and the event went back to its previous dates.
+      expect(onSuccess).not.toHaveBeenCalled();
+      expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
+      expect(view.result.current.errorMessage).toBe(translationOf(NOT_APPLIED_KEY));
+      expect(tMock).toHaveBeenCalledWith(NOT_APPLIED_KEY, {});
+      // A change the server did not apply carries no field message of its own.
+      expect(view.result.current.fieldErrors).toEqual([]);
+    });
+
+    it('fails a saved document that re-derived the end the change altered', async () => {
+      const client = createQueryClient();
+      const seeded = seededWorkPackage();
+      seedWorkPackage(client, seeded);
+      const onSuccess = vi.fn();
+      installFetch({
+        [FORM_URL]: () => halDocument(formAnswer({ payload: rescheduledWorkPackage() })),
+        // The save kept the end the change moved and scheduled around it, which is the change not
+        // applied: relaxing the rule for a value the change left alone must not accept this one.
+        [PATCH_URL]: () => halDocument(projectedWorkPackage({
+          startDate: SCHEDULED_START_DATE,
+          lockVersion: LOCK_VERSION + 1,
+        })),
+      });
+
+      const view = mountDateChange(client, { onSuccess });
+      const rejection = await rejectChange(view, resizeChange());
+
+      expect(requestUrls()).toEqual([FORM_URL, PATCH_URL]);
+      expect(rejection).toBeInstanceOf(WorkPackageChangeNotAppliedError);
+      // The end the change altered is the one the answer did not carry; the start it left alone is
+      // re-derived and is no failure.
+      expect((rejection as WorkPackageChangeNotAppliedError).attributes).toEqual(['dueDate']);
+      expect(onSuccess).not.toHaveBeenCalled();
+      expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
+      expect(view.result.current.errorMessage).toBe(translationOf(NOT_APPLIED_KEY));
+      expect(view.result.current.fieldErrors).toEqual([]);
     });
   });
 
@@ -534,11 +785,145 @@ describe('useWorkPackageDateChange', () => {
       expect(view.result.current.isPending).toBe(true);
 
       await act(async () => {
-        answer.resolve(halDocument(projectedWorkPackage({ lockVersion: LOCK_VERSION + 1 })));
+        answer.resolve(halDocument(savedWorkPackage()));
         await submitted;
       });
 
       expect(view.result.current.isPending).toBe(false);
+    });
+  });
+
+  describe('a view that goes away mid-write', () => {
+    it('cancels the write in flight and writes nothing into the tree that is leaving', async () => {
+      const client = createQueryClient();
+      const seeded = seededWorkPackage();
+      seedWorkPackage(client, seeded);
+      const formReached = deferred<void>();
+      const onError = vi.fn();
+      const rejections:Error[] = [];
+
+      installFetch({
+        // The stub answers only once the request is cancelled, which is what a write in flight is: it
+        // has been sent and its answer has not arrived.
+        [FORM_URL]: (request) => new Promise<Response>((_resolve, reject) => {
+          formReached.resolve(undefined);
+          request.signal?.addEventListener('abort', () => reject(cancellation()));
+        }),
+      });
+
+      const view = mountDateChange(client, { onError });
+      let submitted:Promise<unknown> = Promise.resolve();
+
+      await act(async () => {
+        submitted = view.result.current.changeDates(dateChange(DRAG_CHANGES))
+          .catch((error:unknown) => {
+            rejections.push(error as Error);
+          });
+        await formReached.promise;
+      });
+
+      act(() => {
+        view.unmount();
+      });
+      await act(async () => {
+        await submitted;
+      });
+
+      // The one request the mount made was stopped rather than left to run on.
+      expect(requests).toHaveLength(1);
+      expect(requests[0].url).toBe(FORM_URL);
+      expect(requests[0].signal?.aborted).toBe(true);
+      // The caller learns it was cancelled, and nothing is reported as a failure: no error state, no
+      // field messages, no message, and no callback — a disconnecting view is not shown anything.
+      expect(rejections).toHaveLength(1);
+      expect(rejections[0].name).toBe(ABORT_ERROR);
+      expect(onError).not.toHaveBeenCalled();
+      expect(view.result.current.error).toBeNull();
+      expect(view.result.current.errorMessage).toBeNull();
+      expect(view.result.current.fieldErrors).toEqual([]);
+      // The document the optimistic write replaced is put back, so a client that outlives the unmount
+      // still renders the dates the work package actually has.
+      expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
+    });
+  });
+
+  describe('the values a failure leaves behind', () => {
+    it('reports the values the caller rendered when the cache held no document', async () => {
+      const client = createQueryClient();
+      const onError = vi.fn();
+      const previous:WorkPackageChangeValues = {
+        startDate: SEEDED_START_DATE,
+        dueDate: SEEDED_DUE_DATE,
+        duration: SEEDED_DURATION,
+      };
+      installFetch({
+        [FORM_URL]: () => halDocument(formAnswer({
+          validationErrors: { startDate: { message: VALIDATION_MESSAGE } },
+        })),
+      });
+
+      // A calendar or a planner draws the work package from its collection list, so the cache holds no
+      // per-work-package document to restore — the values the caller rendered are all there is.
+      const view = mountDateChange(client, { onError });
+      const rejection = await rejectChange(view, { ...dateChange(DRAG_CHANGES), previous });
+
+      expect(rejection).toBeInstanceOf(WorkPackageValidationError);
+      expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toBeUndefined();
+      expect(view.result.current.revertedValues).toEqual({
+        startDate: SEEDED_START_DATE,
+        dueDate: SEEDED_DUE_DATE,
+        duration: SEEDED_DURATION,
+      });
+      // The caller is told, exactly as for any other failure.
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    it('writes a changed assignee into the document relations and never at its top level', async () => {
+      const client = createQueryClient();
+      seedWorkPackage(client);
+      const answer = deferred<Response>();
+      const patchReached = deferred<void>();
+
+      installFetch({
+        [FORM_URL]: () => halDocument(formAnswer({
+          payload: projectedWithAssignee(PLANNER_ASSIGNEE_HREF, { startDate: DRAGGED_START_DATE }),
+        })),
+        [PATCH_URL]: () => {
+          patchReached.resolve(undefined);
+          return answer.promise;
+        },
+      });
+
+      const view = mountDateChange(client);
+      let submitted:Promise<unknown> = Promise.resolve();
+
+      await act(async () => {
+        submitted = view.result.current.changeDates(dateChange({
+          startDate: DRAGGED_START_DATE,
+          assignee: { href: PLANNER_ASSIGNEE_HREF },
+        }));
+        await patchReached.promise;
+      });
+
+      const optimistic = client.getQueryData<WorkPackageDocument>(queryKeys.workPackage(WORK_PACKAGE_ID));
+
+      // The assignee is a relation, so the optimistic write puts it where a work package carries one...
+      expect(optimistic?._links?.assignee).toEqual({ href: PLANNER_ASSIGNEE_HREF });
+      // ...the relations the document already published are still there...
+      expect(optimistic?._links?.schema).toEqual({ href: SCHEMA_HREF });
+      // ...and nothing is invented at the top level, where a work package carries no assignee.
+      expect(optimistic).not.toHaveProperty('assignee');
+      expect(optimistic?.startDate).toBe(DRAGGED_START_DATE);
+
+      await act(async () => {
+        answer.resolve(halDocument(projectedWithAssignee(PLANNER_ASSIGNEE_HREF, {
+          startDate: DRAGGED_START_DATE,
+          lockVersion: LOCK_VERSION + 1,
+        })));
+        await submitted;
+      });
+
+      expect(view.result.current.error).toBeNull();
     });
   });
 
@@ -559,7 +944,7 @@ describe('useWorkPackageDateChange', () => {
       expect((rejection as HalApiError).status).toBe(409);
       // The event is back where it started, in the cache the view renders from.
       expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
-      expect(view.result.current.revertedTo).toEqual(seeded);
+      expect(view.result.current.revertedValues).toEqual(seededValues());
       expect(view.result.current.errorMessage).toBe(CONFLICT_MESSAGE);
       // No retry: the change travelled once per endpoint and was not repeated.
       expect(requestUrls()).toEqual([FORM_URL, PATCH_URL]);
@@ -591,7 +976,7 @@ describe('useWorkPackageDateChange', () => {
       expect(rejection).toBeInstanceOf(HalApiError);
       expect((rejection as HalApiError).status).toBe(422);
       expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
-      expect(view.result.current.revertedTo).toEqual(seeded);
+      expect(view.result.current.revertedValues).toEqual(seededValues());
       expect(view.result.current.errorMessage).toBe(CONSTRAINT_MESSAGE);
       expect(view.result.current.fieldErrors).toEqual([
         { message: FIELD_CONSTRAINT_MESSAGE, attribute: 'startDate' },
@@ -613,7 +998,7 @@ describe('useWorkPackageDateChange', () => {
 
       expect(rejection).toBeInstanceOf(HalClientError);
       expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
-      expect(view.result.current.revertedTo).toEqual(seeded);
+      expect(view.result.current.revertedValues).toEqual(seededValues());
       expect(view.result.current.errorMessage).toBe(translationOf(GENERIC_ERROR_KEY));
       // The hook asked for the key rather than writing a sentence of its own, and never retried.
       expect(tMock).toHaveBeenCalledWith(GENERIC_ERROR_KEY, {});
@@ -653,7 +1038,7 @@ describe('useWorkPackageDateChange', () => {
       seedWorkPackage(client);
       installFetch({
         [FORM_URL]: () => halDocument(formAnswer()),
-        [PATCH_URL]: () => halDocument(projectedWorkPackage({ lockVersion: LOCK_VERSION + 1 })),
+        [PATCH_URL]: () => halDocument(savedWorkPackage()),
       });
       await changeDates(mountDateChange(client), dateChange(DRAG_CHANGES));
 
@@ -677,7 +1062,7 @@ describe('useWorkPackageDateChange', () => {
       seedWorkPackage(client);
       installFetch({
         [FORM_URL]: () => halDocument(formAnswer()),
-        [PATCH_URL]: () => halDocument(projectedWorkPackage({ lockVersion: LOCK_VERSION + 1 })),
+        [PATCH_URL]: () => halDocument(savedWorkPackage()),
       });
       await changeDates(mountDateChange(client), dateChange(DRAG_CHANGES));
 

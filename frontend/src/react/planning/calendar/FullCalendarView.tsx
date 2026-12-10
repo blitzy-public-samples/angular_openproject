@@ -47,13 +47,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent, ReactElement } from 'react';
 
 import { useToast } from '../components/Toast';
+import { readCurrentUser } from '../context/currentUser';
 import { readLocale } from '../context/locale';
 import { useI18n } from '../i18n/useI18n';
 import type { QueryProps } from '../query/useQueryProps';
 import {
-  openFullView, turboNavigation, visitSplitCreate, visitSplitView,
+  documentNavigation, openMeetingDocument, openWorkPackageDocument, visitSplitCreate, visitSplitView,
 } from '../query/useUrlState';
-import { useWorkPackageDateChange } from '../work-packages/useWorkPackageDateChange';
+import type { DocumentNavigationPort } from '../query/useUrlState';
+import { changeValuesOf, isCancellation, useWorkPackageDateChange } from '../work-packages/useWorkPackageDateChange';
 import type { UseWorkPackageDateChangeResult } from '../work-packages/useWorkPackageDateChange';
 import {
   BACKGROUND_EVENT_SOURCE,
@@ -106,16 +108,35 @@ export interface FullCalendarViewProps {
   queryProps?:QueryProps;
 
   /**
-   * Raised when the user right-clicks a work package event, carrying the id the event was
-   * mounted with and the browser event behind it.
+   * Whether the query the page shows could not be read.
    *
-   * The menu itself is not built here. The Angular calendar opened a
-   * `WorkPackageViewContextMenu` through the context-menu service, and no recorded calendar
-   * spec right-clicks an event, so this layer raises the selection and leaves the menu to a
-   * caller that owns one. A right-click on the grid itself is not raised at all, so the
-   * browser's own menu keeps working there.
+   * The calendar then draws an empty frame: no work package and no meeting is requested, because the
+   * settings that decide which of them belong on the grid are the ones that are missing. The grid, the
+   * non-working-day shading and the navigation stay, so the area is a calendar with nothing on it rather
+   * than a blank page (AAP 0.12.1).
    */
-  onContextMenu?:(input:{ workPackageId:string; event:MouseEvent }) => void;
+  loadFailed?:boolean;
+
+  /**
+   * Raised when the user right-clicks a work package event, carrying the document the event draws
+   * and the browser event behind it.
+   *
+   * The menu itself is not built here: the page that owns the calendar area renders the one the
+   * replaced Angular calendar opened, and this layer hands it everything that menu reads. The
+   * browser's own menu is suppressed exactly when that menu is raised in its place, which is what
+   * `WorkPackageViewContextMenu` did through its service; a right-click on the grid itself is not
+   * raised at all, so the browser's own menu keeps working there.
+   */
+  onContextMenu?:(input:{ workPackage:WorkPackageLike; event:MouseEvent }) => void;
+
+  /**
+   * The port a meeting click and a whole work package page are opened through.
+   *
+   * Defaults to the production port, which assigns `window.location.href` as the Angular calendar
+   * did. It is a prop only so a spec can inject a recording port: production passes nothing, and a
+   * document load would take the browser away from the spec's page.
+   */
+  documentNavigation?:DocumentNavigationPort;
 }
 
 /** The window the calendar last reported, which is the range its events are fetched for. */
@@ -169,6 +190,14 @@ const NO_RANGE:VisibleRange = {};
 const NO_EVENTS:CalendarEventInput[] = [];
 
 /**
+ * The pause the replaced Angular calendar put between a container resize and its re-measure.
+ *
+ * `WpCalendarComponent` debounced the observer's `resize$` by 50 ms before calling `updateSize()`, so
+ * a split-pane drag or a zen-mode transition re-measures once rather than once per frame.
+ */
+const RESIZE_DEBOUNCE_MS = 50;
+
+/**
  * The calendar area: a FullCalendar month or week grid over the query's work packages and
  * meetings, draggable and resizable where the API lets the work package be changed.
  *
@@ -177,15 +206,27 @@ const NO_EVENTS:CalendarEventInput[] = [];
  * it already runs with and leaves the grid, its scroll position and an open drag untouched.
  */
 export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
-  const { projectId, queryProps, onContextMenu } = props;
+  const {
+    projectId, queryProps, loadFailed, onContextMenu,
+  } = props;
+  // The document-navigation seam: a spec injects its own recording port, production passes nothing
+  // and gets the `window.location.href` assignment the Angular calendar performed.
+  const documentNavigator = props.documentNavigation ?? documentNavigation;
 
   const navigation = useCalendarNavigation();
   const [visibleRange, setVisibleRange] = useState<VisibleRange>(NO_RANGE);
+  // The failed load is the one state that empties the frame: the settings that decide which work packages
+  // and meetings belong on the grid are the ones that were not read, so neither collection is requested and
+  // the grid draws nothing (AAP 0.12.1). A page whose URL carries no settings is not that state — the
+  // ordinary saved calendar has none to hand over, and it draws the window the replaced service built for
+  // itself, which is why the fallback for absent props lives in `useCalendarEvents` rather than here.
+  const nothingToDraw = loadFailed === true;
   const eventsState = useCalendarEvents({
     projectId,
     queryProps,
     startDate: visibleRange.start,
     endDate: visibleRange.end,
+    loadFailed: nothingToDraw,
   });
   // Declared before the write path below, which reports both of its outcomes through them: a
   // refusal has to reach the user as the message the API sent, and an accepted change as the
@@ -193,6 +234,8 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
   const toast = useToast();
   const { t, locale } = useI18n();
   const localeInfo = useMemo(() => readLocale(), []);
+  // The user's own zone, read off the page head rather than fetched: see `pageTimeZone` below.
+  const userTimeZone = useMemo(() => pageTimeZone(), []);
   // The write hook declares `changeDates` as a method of its result, and taking it out of the
   // result is what this view wants: the callable closes over the hook's own state and reads no
   // `this`. The rule is silenced at the two destructuring sites rather than the signatures of
@@ -204,6 +247,17 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     onError: (_error, message) => toast.showError(message),
   });
   const calendarRef = useRef<FullCalendar>(null);
+
+  /*
+   * The box the calendar is drawn in, which the resize observer below watches, and the instance the
+   * teardown destroys.
+   *
+   * The instance is held here rather than read off `calendarRef` when the view goes away: React
+   * detaches a component ref in the mutation phase and runs the passive cleanups afterwards, so
+   * `calendarRef.current` is already `null` by then, on a deleted tree as well as on an unmount.
+   */
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const instanceRef = useRef<Calendar | null>(null);
 
   // What has already been reported, so a failure or a truncation notice is raised once per
   // value rather than once per render, and a toast the user dismissed is not put back.
@@ -254,11 +308,18 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
       await changeDates({
         workPackageId: input.workPackage.id,
         changes: dateChangesFor(input.workPackage, input, input.dragged),
+        // What the event was drawn at, so a failure reports the dates it is back at even though this
+        // view holds no per-work-package cache entry.
+        previous: changeValuesOf(input.workPackage),
         lockVersion: lockVersionOf(input.workPackage),
       });
-    } catch {
-      // Nothing is shown here: the message belongs to the write hook, which already raised it.
-      input.revert();
+    } catch (error) {
+      // Nothing is shown here: the message belongs to the write hook, which already raised it. A write
+      // the unmount cancelled is not a failure, so the gesture is left exactly where it is — there is
+      // no view left to put it back for, and only a real failure calls `revert()`.
+      if (!isCancellation(error)) {
+        input.revert();
+      }
     }
   }, [changeDates]);
 
@@ -269,6 +330,10 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
    * none exists until FullCalendar has reported one.
    */
   const handleDatesSet = useCallback((arg:DatesSetArg):void => {
+    // The instance is reached while it is still rendered, which is the only moment it is reachable:
+    // the view carries the very object `destroy()` belongs to.
+    instanceRef.current ??= asCalendar(arg.view.calendar);
+
     const start = arg.view.activeStart;
     const end = arg.view.activeEnd;
 
@@ -287,13 +352,17 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
    * Tag a work package event with the id of the work package it draws, which is what the
    * wrapper's context menu reads back off the node the user right-clicked.
    *
+   * The node carries that id as DOM text, whether the document holds it as the number the collection sends
+   * or as the same id in text, so it is written in its string form rather than left to the attribute's own
+   * conversion.
+   *
    * A meeting's event is left alone: it carries its own id and opens its own page.
    */
   const handleEventDidMount = useCallback((arg:EventMountArg):void => {
     const workPackage = workPackageOf(arg.event);
 
     if (workPackage !== undefined) {
-      arg.el.dataset.workPackageId = workPackage.id;
+      arg.el.dataset.workPackageId = String(workPackage.id);
     }
   }, []);
 
@@ -320,13 +389,21 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     });
   }, [isNonWorkingDay]);
 
-  /** Open the document behind a clicked event: the meeting's page, or the work package. */
+  /**
+   * Open the document behind a clicked event: the meeting's page, or the work package.
+   *
+   * Two of the three targets are whole-document loads, which is how the Angular calendar opened
+   * them — `window.location.href = pathHelper.meetingPath(meeting.id)` and the work package path
+   * with the work package's `displayId` outside the calendar page. Only the split view is a Turbo
+   * visit into the right-hand frame, and it carries the semantic id: the origin resolved the numeric
+   * id to `displayId ?? id` before writing the details path, so both branches now agree on it.
+   */
   const handleEventClick = useCallback((arg:EventClickArg):void => {
     const { meeting, workPackage } = arg.event.extendedProps as CalendarEventProps;
 
     if (meeting !== undefined) {
-      // A meeting belongs to no query space, so it opens as its own page.
-      turboNavigation.visit(`${window.appBasePath ?? ''}/meetings/${meeting.id}`);
+      // A meeting belongs to no query space, so it opens as its own page, loaded as a whole document.
+      openMeetingDocument(meeting.id, documentNavigator);
       return;
     }
 
@@ -336,12 +413,14 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
 
     if (onCalendarPage()) {
       // Rails renders the split view into the right-hand column; nothing is fetched here.
-      visitSplitView(workPackage.id);
+      visitSplitView(workPackage.displayId ?? workPackage.id);
       return;
     }
 
-    openFullView(workPackage.displayId ?? workPackage.id);
-  }, []);
+    // The dashboard and My Page widgets are no partitioned query space: the work package opens as
+    // its own page, loaded as a whole document.
+    openWorkPackageDocument(workPackage.displayId ?? workPackage.id, documentNavigator);
+  }, [documentNavigator]);
 
   /** Write the dates a drag moved the event to, unless it landed on a day nobody works. */
   const handleEventDrop = useCallback((arg:EventDropArg):void => {
@@ -427,23 +506,6 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     clearBackgroundEvents();
   }, [clearBackgroundEvents]);
 
-  /**
-   * Raise the work package a right-click landed on, and leave every other right-click alone.
-   *
-   * Nothing is prevented here: with no menu to show in its place, suppressing the browser's
-   * own would take a capability away without offering one.
-   */
-  const handleContextMenu = useCallback((event:ReactMouseEvent<HTMLDivElement>):void => {
-    const container = (event.target as HTMLElement | null)?.closest('.fc-event');
-    const workPackageId = container instanceof HTMLElement ? container.dataset.workPackageId : undefined;
-
-    if (workPackageId === undefined || workPackageId === '') {
-      return;
-    }
-
-    onContextMenu?.({ workPackageId, event: event.nativeEvent });
-  }, [onContextMenu]);
-
   const workPackageEvents = useMemo<CalendarEventInput[]>(
     () => events.filter((event) => event.extendedProps.workPackage !== undefined),
     [events],
@@ -453,6 +515,35 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     () => events.filter((event) => event.extendedProps.meeting !== undefined),
     [events],
   );
+
+  /**
+   * Raise the work package document a right-click landed on, and leave every other right-click alone.
+   *
+   * The event node carries only the id it was mounted with, as DOM text, while the document behind the
+   * event carries the id the API serves — a number, in the collection this view reads. The document is
+   * looked up among the work package events, which is what the menu needs to name the work package it acts
+   * on, and `workPackageWithId` reconciles the two id shapes.
+   *
+   * The browser's own menu gives way only when a menu is raised in its place: a caller that supplies no
+   * handler, and a right-click on the grid itself, keep the menu the browser would show.
+   */
+  const handleContextMenu = useCallback((event:ReactMouseEvent<HTMLDivElement>):void => {
+    const container = (event.target as HTMLElement | null)?.closest('.fc-event');
+    const workPackageId = container instanceof HTMLElement ? container.dataset.workPackageId : undefined;
+
+    if (workPackageId === undefined || workPackageId === '') {
+      return;
+    }
+
+    const workPackage = workPackageWithId(workPackageEvents, workPackageId);
+
+    if (workPackage === undefined || onContextMenu === undefined) {
+      return;
+    }
+
+    event.preventDefault();
+    onContextMenu({ workPackage, event: event.nativeEvent });
+  }, [onContextMenu, workPackageEvents]);
 
   /*
    * The events the two sources answer with, as of the latest render.
@@ -504,6 +595,9 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     initialView: navigation.initialView,
     locale,
     firstDayOfWeek: localeInfo.firstDayOfWeek,
+    // The page's own zone, left off entirely when the head names none so FullCalendar stays on
+    // `local`, which is what the Angular calendar passed in that case.
+    timeZone: userTimeZone,
     weekdays,
     nonWorkingDays,
     eventSources,
@@ -524,6 +618,7 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     navigation.initialView,
     locale,
     localeInfo.firstDayOfWeek,
+    userTimeZone,
     weekdays,
     nonWorkingDays,
     eventSources,
@@ -570,6 +665,11 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
    * A failed request is reported and the calendar stays: the grid, its shading, its navigation
    * and the toolbar above it remain usable, and an empty query renders a real empty grid rather
    * than a blank area or a skeleton nobody removes.
+   *
+   * The toast is the user's report and the console error is the diagnostic a failed or malformed
+   * response leaves behind; both are raised once per failure, under the same reference. The sentence
+   * is this view's own and only the failure follows it, so no request address, token or response body
+   * reaches the log.
    */
   useEffect(() => {
     if (loadError === undefined || reportedRef.current.error === loadError) {
@@ -577,13 +677,13 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     }
 
     reportedRef.current.error = loadError;
+    console.error('The calendar could not load its events', loadError);
     toast.showApiError(loadError, t('js.error.internal'));
   }, [loadError, t, toast]);
 
   /*
-   * The truncation notice is raised once per message. The Angular calendar sent it through the
-   * toaster's notice channel, which the shared toast does not have; it travels on the error
-   * channel instead, so it is announced rather than dropped.
+   * The truncation notice is raised once per message, on the notice channel: the Angular calendar
+   * sent it through the toaster's `addNotice`, which renders the `-info` toast rather than an error.
    */
   useEffect(() => {
     if (tooManyResultsText === undefined) {
@@ -596,26 +696,60 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     }
 
     reportedRef.current.notice = tooManyResultsText;
-    toast.showError(tooManyResultsText);
+    toast.showNotice(tooManyResultsText);
   }, [tooManyResultsText, toast]);
 
   /*
-   * Tear the calendar down with the view, so no `.fc-` node, no resize observer and no document
-   * listener outlives the mount. The library's own React wrapper destroys the instance it built
-   * on unmount as well, and a second `destroy()` is a no-op.
+   * Re-measure the grid when the box it is drawn in changes size, which is what the replaced Angular
+   * calendar did: `OpCalendarService#resizeObserver` fed `resize$` and `WpCalendarComponent` debounced
+   * it by 50 ms into `this.ucCalendar.getApi().updateSize()`. FullCalendar 6 re-measures on a window
+   * resize only, so without this, opening or closing the split pane beside the calendar or toggling zen
+   * mode would leave the grid at its previous measurement.
+   *
+   * The observer and the timer it schedules are created and released by this one effect, so nothing
+   * outlives the mount that watched the box.
+   */
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+
+    // A document without the observer keeps the measurement the calendar made when it rendered.
+    if (wrapper === null || typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+
+    let timer:number | undefined;
+    const observer = new ResizeObserver(() => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        calendarApi()?.updateSize();
+      }, RESIZE_DEBOUNCE_MS);
+    });
+
+    observer.observe(wrapper);
+
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(timer);
+    };
+  }, [calendarApi]);
+
+  /*
+   * Tear the calendar down with the view, so no `.fc-` node outlives the mount. The instance is the one
+   * `handleDatesSet` took while the calendar was rendered, because the ref it is normally reached
+   * through is already detached here. The library's own React wrapper destroys the instance it built on
+   * unmount as well, and `destroy()` on an instance that no longer renders is a no-op, so the second
+   * call is harmless.
    */
   useEffect(() => {
     return () => {
-      const api = calendarRef.current?.getApi();
-
-      if (api !== undefined) {
-        asCalendar(api).destroy();
-      }
+      instanceRef.current?.destroy();
     };
   }, []);
 
   return (
     <div
+      ref={wrapperRef}
       className="op-wp-calendar"
       data-test-selector="op-wp-calendar"
       data-indicator-name="table"
@@ -635,6 +769,49 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
  */
 function workPackageOf(event:EventApi):WorkPackageLike | undefined {
   return (event.extendedProps as CalendarEventProps).workPackage;
+}
+
+/**
+ * The work package document one event draws, found among the work package events by its id.
+ *
+ * A right-click arrives on the event's own node, which carries the id alone — as DOM text, because that is
+ * what the attribute holds — while the event's document carries the id the API serves, a number in the
+ * collection this view reads. The two are compared in their string form, the same reconciliation
+ * `useCalendarEvents` makes for a meeting's project id, so an event whose payload id is `2` is still the
+ * one the node tagged `2` names. An event that carries no work package stays out of the comparison rather
+ * than matching through the text `String(undefined)` would produce; a meeting's event carries none, so it
+ * never matches and never opens a work package menu.
+ */
+function workPackageWithId(
+  events:CalendarEventInput[],
+  workPackageId:string,
+):WorkPackageLike | undefined {
+  const match = events.find((event) => {
+    const id = event.extendedProps.workPackage?.id;
+
+    return id !== undefined && String(id) === workPackageId;
+  });
+
+  return match?.extendedProps.workPackage;
+}
+
+/**
+ * The user's own time zone, as the page's head names it, or `undefined` when it names none.
+ *
+ * `meta[name="current_user"]`'s `data-time-zone` is `User.current.time_zone.tzinfo.name`, which is
+ * `UserPreference#time_zone` resolved — the preference, else `Setting.user_default_timezone`, else
+ * `Etc/UTC`. The Angular calendar passed that same IANA name, which it took from
+ * `configuration.userPreferences.timeZone` in a request of its own; the meta tag carries it with no
+ * request at all, and the application configuration resource is not an address this front end calls.
+ *
+ * Named for what it decides rather than for the reader it wraps, because the grid cannot show which
+ * of the two values it holds: `@fullcalendar/core` formats a named zone it has no implementation for
+ * exactly as it formats `local`, and neither this build nor the Angular one registers one.
+ */
+export function pageTimeZone():string | undefined {
+  const { timeZone } = readCurrentUser();
+
+  return timeZone.length > 0 ? timeZone : undefined;
 }
 
 /**

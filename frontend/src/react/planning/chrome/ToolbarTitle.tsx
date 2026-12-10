@@ -163,6 +163,13 @@ export function ToolbarTitle({
     const trimmed = value.trim();
     setCurrent(trimmed);
 
+    // Avoid double saving. The guard stands in front of the empty branch too: emptying the field is a
+    // write of the caller's, and the field is disabled while that write runs, so the focus leaving the
+    // disabled field re-enters here and would report the same emptied name a second time.
+    if (submittingRef.current || inFlight) {
+      return;
+    }
+
     if (trimmed === '') {
       setEmptySubmitted(true);
       inputRef.current?.focus();
@@ -174,10 +181,6 @@ export function ToolbarTitle({
 
     if (!force && trimmed === title) {
       return; // Nothing changed.
-    }
-
-    if (submittingRef.current || inFlight) {
-      return; // Avoid double saving.
     }
 
     submittingRef.current = true;
