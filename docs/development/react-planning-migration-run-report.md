@@ -1,381 +1,470 @@
-# React planning migration — run report
+# React planning views migration — run report
 
-Per-file record assembled by the agents that own each file (AAP §0.9.6). Each section states only
-evidence that was actually run or read, and names the commit it was observed at.
+Two workstreams were validated on this tree: the captcha challenge page's three inline script blocks became one
+lazily loaded Stimulus controller, and five Angular custom elements behind five Rails views became five React
+custom elements while the Angular originals stayed registered. Workstream 1 is `complete` and all five views are
+`switched`. The workstream-2 suite ends with 3097 examples and 2 failures on the switched tree, both failures
+published as pre-existing by this environment before any edit; the same suite on the pre-change tree ends with
+3090 examples and 3 failures, all three from that same published list, so no example regressed. Sections 1 to 5
+carry the captures, section 6 the remainders.
 
-## Workstream status
+## Run metadata
 
-Workstream 1 (captcha controller) is recorded by the agents that own the captcha view, controller and
-specs; this record holds no evidence about it.
+| Field | Value |
+|---|---|
+| Reported at | `Thu Dec 10 03:39:08 UTC 2026` from `date -u`; the captures below were taken in the two hours after it |
+| Branch | `blitzy-05b2dd59-5960-4ec8-b811-71f3ebc08ea5` |
+| Commit | `ceb9c52c1563572467ee3728209863f431bc5217` |
+| Ruby | `ruby 4.0.9 (2026-10-23 revision 3e93b23afc) +PRISM [x86_64-linux]` |
+| Bundler | `4.0.21` |
+| Node | `v24.22.1` |
+| npm | `11.19.1` |
+| Pre-change reference commit | `084d8d62645`, the parent of `d11c1cc6761`, the first migration commit |
 
-Workstream 2 emit sites, read at commit `1a85986a918`, with the Calendar row updated by the switch recorded
-further down:
+The five view switches are committed at `77e72a2e46e` (calendar), `ceb9c52c156` (Team Planner), `1a85986a918`
+(burndown and created-vs-resolved) and `9bed605c26e` (velocity). The captcha view changed at `d11c1cc6761` and
+again at `aa45b98f855`. Every figure in this report was produced by a command run on the commit above or on a
+worktree of the pre-change commit described in section 5, except where a row names
+`git show 084d8d62645:<path>` as its source.
 
-| Surface | Emit site | Tag emitted |
-|---|---|---|
-| Standalone burndown chart page and sprint report burndown widget | `modules/backlogs/app/components/backlogs/sprint_reports/widgets/burndown_chart.html.erb:33` | `op-react-burndown-chart` via `react_component_tag` |
-| Sprint report created-vs-resolved widget | `.../widgets/created_resolved_chart.html.erb:34` | `op-react-created-resolved-chart` via `react_component_tag` |
-| Sprint report velocity widget | `.../widgets/velocity_chart.html.erb:48` | `op-react-velocity-chart` via `react_component_tag` |
-| Calendar | `modules/calendar/app/views/calendar/calendars/show.html.erb:32` | `op-react-calendar-view` via `react_component_tag`, `data-controller="react--calendar"` — switched; 19 calendar feature examples still fail against the React view, listed in its own section below |
-| Team Planner | `modules/team_planner/app/views/team_planner/team_planner/show.html.erb:4` | `op-react-team-planner-view` via `react_component_tag`, `data-controller="react--team-planner"` — switched; the examples still failing against the React view are listed in its own section below |
+## 1. Per-workstream status
 
-`modules/backlogs/app/views/backlogs/burndown_chart/show.html.erb` renders the same
-`Backlogs::SprintReports::Widgets::BurndownChart` component as the sprint report page, so the burndown
-template switch covers both surfaces.
+All five view switches carry the same shape: the Rails view emits the React element through
+`react_component_tag`, the element is pulled in by a Stimulus loader named in the element's only
+`data-controller` attribute, and the view's own baseline spec files pass against that element.
 
-## spec_edits
+| Element | Rails emit site | Status | The check that decided it |
+|---|---|---|---|
+| `op-react-calendar-view` | `…/calendars/show.html.erb:32` | `switched` | 48 ex, 0 fail |
+| `op-react-team-planner-view` | `…/team_planner/show.html.erb:4` | `switched` | 62 ex, 0 fail |
+| `op-react-burndown-chart` | `…/widgets/burndown_chart.html.erb:33` | `switched` | 10 + 3 + 1 ex, 0 fail |
+| `op-react-created-resolved-chart` | `…/widgets/created_resolved_chart.html.erb:34` | `switched` | 9 + 2 ex, 0 fail |
+| `op-react-velocity-chart` | `…/widgets/velocity_chart.html.erb:48` | `switched` | 19 + 3 ex, 0 fail |
 
-| File | Line | Change |
-|---|---|---|
-| `modules/backlogs/spec/features/burndown/show_spec.rb` | 57 | tag name only: `:"opce-burndown-chart"` → `:"op-react-burndown-chart"` |
+The emit sites, in full, are `modules/calendar/app/views/calendar/calendars/show.html.erb` and
+`modules/team_planner/app/views/team_planner/team_planner/show.html.erb`, plus the three templates under
+`modules/backlogs/app/components/backlogs/sprint_reports/widgets/`. The commands behind the check column are
+`RAILS_ENV=test bundle exec rspec modules/calendar/spec` (48 examples) and `… modules/team_planner/spec` (62
+examples), each run at seed 51187 and recorded in section 5; the three chart rows are the per-file counts of the
+same run — `burndown_chart_spec.rb` 10 with `burndown_chart_widget_spec.rb` 3 and `burndown/show_spec.rb` 1,
+`created_resolved_chart_spec.rb` 9 with its widget spec 2, `velocity_chart_spec.rb` 19 with its widget spec 3. The
+4, 2 and 1 extra examples the calendar, planner and sprint-report module counts carry over their baselines are the
+three new end-to-end specs.
 
-That is the whole edit. The file equals its pre-change version with only line 57's tag substituted
-(`git show 1a85986a918^:<file>` with the substitution `diff`s clean against the working tree), so no
-expectation, example, fixture, wait or additional selector was added, removed or reworded in it.
+Workstream 1 is `complete`. The view now contains no `nonced_javascript_tag` block:
+`grep -c nonced_javascript_tag modules/recaptcha/app/views/recaptcha/request/perform.html.erb` returns `0`,
+against `3` on `git show 084d8d62645:<same path>`. The three nonce consumers the migration had to keep are all
+still there — `recaptcha_tags(… nonce: content_security_policy_nonce, callback: "submitRecaptchaForm", …)` at
+lines 35-39, `recaptcha_v3 action: "login", nonce: …, callback: "submitRecaptchaForm"` at 42-45, and the nonced
+Turnstile `api.js?onload=onloadTurnstileCallback` include at 55-58. `bundle exec rspec modules/recaptcha/spec`
+ran 37 examples with 0 failures (seed 30544): `admin_controller_spec.rb` 4, `request_controller_spec.rb` 5,
+`request_perform_spec.rb` 20, `features/recaptcha_perform_spec.rb` 8. The two controller specs that existed
+before the change are unedited:
+`git diff --name-status 084d8d62645 -- modules/recaptcha/spec/controllers/request_controller_spec.rb
+modules/recaptcha/spec/controllers/admin_controller_spec.rb` is empty.
 
-## Results
+No view reappears in section 6 as remaining on Angular, and no view was shipped half-switched: each switched
+view's chrome and its calendar, planner or chart body come from the React tree, whose imports
+`git diff --name-status 084d8d62645 -- frontend/src/app/features/calendar frontend/src/app/features/team-planner
+frontend/src/app/features/backlogs frontend/src/app/app.module.ts` shows untouched.
 
-The standalone burndown spec, run after the switch in clone `000` against the switched template:
-`modules/backlogs/spec/features/burndown/show_spec.rb` — 1 example, 0 failures (seed 22974).
+## 2. Baseline record
 
-Module scope for the switched chart widgets, run after the switch:
-`modules/backlogs/spec/features/burndown modules/backlogs/spec/features/backlogs/sprint_reports modules/backlogs/spec/components/backlogs/sprint_reports/widgets`
-— 257 examples, 0 failures (seed 55085).
+The baseline is `RAILS_ENV=test bundle exec rspec modules/calendar/spec modules/team_planner/spec
+modules/backlogs/spec`, run at seed 57656 with `--format json --out` captured outside the repository.
+
+It ran on the pre-change state of everything the migration touches, which was restored in the working tree for
+the run and reverted afterwards: the five emit sites back to their `angular_component_tag` lines, the eight
+edited spec files back to their `opce-*` tag names, and the three new end-to-end specs moved aside so that the
+tree held no assertion about a React element. The capture taken at the moment of the run
+(`git status --porcelain`, `git diff --name-status`) lists exactly the 13 modified paths and the 3 removals and
+nothing else; `git diff --stat` for the five views reads `5 files changed, 5 insertions(+), 14 deletions(-)`, the
+deletions being the multi-line `react_component_tag` calls collapsing back to one line each.
+
+A first attempt that reverted only the five views produced 3097 examples and 43 failures, every one of them a
+tag mismatch from a spec that already names `op-react-*`. That run is not the baseline; it is why the baseline
+requires the specs to move with the views.
+
+### Calendar features (`modules/calendar/spec/features/`)
+
+| Spec file | Examples | Passed | Failed | Notes |
+|---|---|---|---|---|
+| `calendar_create_work_package_spec.rb` | 1 | 1 | 0 | |
+| `calendar_dates_spec.rb` | 2 | 2 | 0 | |
+| `calendar_project_include_spec.rb` | 1 | 1 | 0 | |
+| `calendar_sharing_spec.rb` | 9 | 9 | 0 | |
+| `calendar_user_interaction_spec.rb` | 5 | 5 | 0 | drag and resize write path |
+| `calendar_widget_spec.rb` | 5 | 5 | 0 | |
+| `calendars_global_create_spec.rb` | 5 | 5 | 0 | |
+| `calendars_index_spec.rb` | 11 | 11 | 0 | |
+| `calendars_spec.rb` | 2 | 2 | 0 | |
+| `query_handling_spec.rb` | 3 | 3 | 0 | |
+| `shared_context.rb` | 0 | 0 | 0 | defines shared context only |
+| **total** | **44** | **44** | **0** | 10 files with examples |
+
+### Team Planner features (`modules/team_planner/spec/features/`)
+
+| Spec file | Examples | Passed | Failed | Notes |
+|---|---|---|---|---|
+| `onboarding/team_planner_onboarding_tour_spec.rb` | 2 | 2 | 0 | |
+| `query_handling_spec.rb` | 2 | 2 | 0 | |
+| `team_planner_add_existing_work_packages_spec.rb` | 7 | 7 | 0 | |
+| `team_planner_context_menu_spec.rb` | 1 | 1 | 0 | |
+| `team_planner_create_spec.rb` | 2 | 2 | 0 | |
+| `team_planner_dates_spec.rb` | 1 | 1 | 0 | |
+| `team_planner_error_handling_spec.rb` | 2 | 2 | 0 | |
+| `team_planner_global_create_spec.rb` | 5 | 5 | 0 | |
+| `team_planner_index_spec.rb` | 8 | 8 | 0 | |
+| `team_planner_menu_spec.rb` | 5 | 5 | 0 | |
+| `team_planner_overview_spec.rb` | 9 | 9 | 0 | |
+| `team_planner_project_include_spec.rb` | 1 | 0 | 1 | pre-existing, see below |
+| `team_planner_remove_event_spec.rb` | 2 | 2 | 0 | |
+| `team_planner_spec.rb` | 6 | 6 | 0 | |
+| `team_planner_split_view_spec.rb` | 1 | 1 | 0 | |
+| `team_planner_subproject_constraints_spec.rb` | 1 | 1 | 0 | |
+| `team_planner_upsell_spec.rb` | 1 | 1 | 0 | |
+| `team_planner_user_interaction_spec.rb` | 3 | 3 | 0 | |
+| `team_planner_view_modes_spec.rb` | 1 | 1 | 0 | published as flaky; passed here |
+| `shared_context.rb` | 0 | 0 | 0 | defines shared context only |
+| **total** | **60** | **59** | **1** | 19 files with examples |
+
+### Sprint reports features (`modules/backlogs/spec/features/backlogs/sprint_reports/`)
+
+| Spec file | Examples | Passed | Failed | Notes |
+|---|---|---|---|---|
+| `burndown_chart_widget_spec.rb` | 3 | 3 | 0 | |
+| `created_resolved_chart_widget_spec.rb` | 2 | 2 | 0 | |
+| `show_spec.rb` | 7 | 7 | 0 | |
+| `velocity_chart_widget_spec.rb` | 3 | 3 | 0 | |
+| `work_package_graph_widget_spec.rb` | 1 | 1 | 0 | |
+| **total** | **16** | **16** | **0** | |
+
+### Standalone burndown page and the chart widget components
+
+| Spec file | Examples | Passed | Failed | Notes |
+|---|---|---|---|---|
+| `modules/backlogs/spec/features/burndown/show_spec.rb` | 1 | 1 | 0 | same component as the sprint report widget |
+| `.../widgets/burndown_chart_spec.rb` | 10 | 10 | 0 | |
+| `.../widgets/created_resolved_chart_spec.rb` | 9 | 9 | 0 | |
+| `.../widgets/velocity_chart_spec.rb` | 19 | 19 | 0 | |
+| `.../widgets/epic_progress/card_spec.rb` | 21 | 21 | 0 | |
+| `.../widgets/epic_progress_spec.rb` | 17 | 17 | 0 | |
+| `.../widgets/goal_spec.rb` | 4 | 4 | 0 | |
+| `.../widgets/shared_table_examples.rb` | 122 | 122 | 0 | shared examples, no examples of its own |
+| `.../widgets/work_package_graph_spec.rb` | 3 | 3 | 0 | |
+| `.../widgets/work_package_overview_spec.rb` | 35 | 35 | 0 | |
+| **total** | **241** | **241** | **0** | |
 
 ### excluded_pre_existing_failures
 
-Published by the clone instantiation instructions as deterministic on this host, in files this work did
-not touch, and therefore not counted as regressions:
+Each entry failed on this tree before any view tag or spec changed, and each is on the list the clone
+instantiation instructions publish as deterministic here. None was fixed by this work.
 
-- `modules/backlogs/spec/features/projects/settings/backlog_multiple_active_sprints_settings_spec.rb:78`
-  and `:93`
-- `modules/team_planner/spec/features/team_planner_project_include_spec.rb:47`
+- `modules/team_planner/spec/features/team_planner_project_include_spec.rb:47` — example "Team planner project
+  include behaves like has a project include dropdown correctly filters work packages by project"; first failure
+  line `expected to find css "body .ng-dropdown-panel .ng-option" at least 1 time but there were no matches`.
+  Failed at baseline. It passed in the post-switch run recorded in section 5.
+- `modules/backlogs/spec/features/projects/settings/backlog_multiple_active_sprints_settings_spec.rb:78` —
+  example "… when sprint sharing is disabled when toggling on enables the setting"; first failure line
+  `expected true` from `expect(project.reload.allow_multiple_active_sprints).to be(true)` at line 86.
+- `modules/backlogs/spec/features/projects/settings/backlog_multiple_active_sprints_settings_spec.rb:93` —
+  example "… when toggling off disables the setting"; first failure line `expected false`.
 
-Also published as flaky on this host (pass on rerun with identical code):
-`modules/team_planner/spec/features/team_planner_view_modes_spec.rb:36`,
-`team_planner_add_existing_work_packages_spec.rb:137` and `:181`,
-`modules/backlogs/spec/features/backlogs/filters_spec.rb:244`.
+The environment also publishes four examples as flaky rather than deterministic:
+`team_planner_view_modes_spec.rb:36`, `team_planner_add_existing_work_packages_spec.rb:137` and `:181`, and
+`backlogs/filters_spec.rb:244`. All four passed at baseline; `filters_spec.rb:244` failed in the discarded
+views-only run and passed again on the next run of the same tree, which is the flakiness the environment names.
 
 ### regressions
 
-None. Every example run in the scope above passed after the switch.
+None. No example outside `excluded_pre_existing_failures` failed at baseline, and none failed after the switch
+in the run recorded in section 5.
 
-## Gates
+An example in `excluded_pre_existing_failures` that fails again later is not a regression; any example absent
+from that list that fails after a switch is one. Pre-existing failures are never fixed by this work: fixing them
+would change code outside the plan's scope and would hide whether a switch caused a change.
 
-| Gate | Result |
-|---|---|
-| `bundle exec rubocop modules/backlogs/spec/features/burndown/show_spec.rb` | no offenses detected |
-| `ruby -c modules/backlogs/spec/features/burndown/show_spec.rb` | `Syntax OK` |
-| `grep -c opce-burndown-chart <file>` / `grep -c op-react-burndown-chart <file>` | `0` / `1` |
-| Lines over 130 characters in the file | none |
-| `wc -l <file>` | 59 |
-| Entry chunk size, `public/assets/frontend/main-NL2SLTLV.js` | 5,853,193 bytes, the recorded baseline |
+## 3. spec_edits
 
-## Not recorded here
+Eight spec files were edited, and every edited line is a tag name or a selector string containing one.
 
-Per-view baseline runs for the calendar and team planner suites, the frontend typecheck, lint, build and
-Vitest results, and the settled assumptions of AAP §0.13 are recorded by the agents whose files they cover;
-this agent ran none of them and claims no result for them. `bundle exec rubocop --no-fix` is not accepted
-by the installed RuboCop; plain `bundle exec rubocop` is used instead and performs no correction.
-
-## Lazy loader for the React calendar (`frontend/src/stimulus/controllers/dynamic/react/calendar.controller.ts`)
-
-Created at commit after `b5260a41b7c`: a 31-line Stimulus loader — the 26-line GPLv3 header verbatim from
-`frontend/src/stimulus/controllers/dynamic/block-note/editor.controller.ts`, then
-`import { Controller } from '@hotwired/stimulus';`, `import 'core-elements/react-calendar-element';` and
-`export default Controller;`. It serves the identifier `react--calendar`, which `op-application.controller.ts`
-resolves to `./dynamic/react/calendar.controller.ts` (`controller.replace(/--/g, '/')`) and registers from
-`imported.default`; the sole internal import registers `op-react-calendar-view` as a side effect through the
-`core-elements/*` alias (`frontend/tsconfig.json:26`). No class, lifecycle hook, element registration, React
-root or query client lives in it, and nothing imports it statically: `frontend/src/stimulus/setup.ts` is
-untouched. Verified: it differs from the template on line 29 only, and `wc -l` = 31.
-
-| Check | Result |
-|---|---|
-| `npm -C frontend run typecheck:app` | exit 0, zero errors |
-| `npm -C frontend run typecheck:spec` | exit 0, zero errors |
-| `npx eslint <file> --no-fix` | zero violations (template and sibling loaders also clean) |
-| `CI=true npm -C frontend run build` | exit 0 |
-| Entry chunk before / after | `main-NL2SLTLV.js` 5,853,193 B → `main-AN3HRNNZ.js` 5,855,925 B, +2,732 B = **+0.047 %** (gate 2 %) |
-| Loader chunk | `calendar.controller-DN33huY6.js`, 100,330 B; the only built file containing `op-react-calendar-view`; absent from the entry chunk |
-| React in the entry chunk | `react-dom`, `createRoot` and `__REACT` occur 0 times in the entry chunk; the React runtime is in the shared lazy `chunk-8GAsrxbe.js`, imported by the loader chunk |
-| `CI=true npm -C frontend test` | 384 files, 5,208 tests, 0 failures |
-
-### Browser observation (on-demand fetch)
-
-Run against the development server of clone `002` on port 3121 with precompiled assets, logged in as
-`admin`: the baseline load of the authenticated home page issued 34 requests with **no** `calendar.controller-`
-request and left `customElements.get('op-react-calendar-view')` undefined with no `router--calendar` body
-class. Appending `<op-react-calendar-view data-controller="react--calendar">` then produced
-`GET /assets/frontend/calendar.controller-DN33huY6.js` → 200, 100,330 B, `initiatorType: script`, `referer` =
-the entry bundle, at 26,961 ms into a page that had already loaded, followed by the React shared chunks at 200.
-The element then upgraded (class returned by `customElements.get`), `document.body` gained
-`router--calendar`, and the element's subtree reached 45,913 characters of FullCalendar markup (576 `fc-*`
-nodes, 42 day cells, 42 events) while the calendar's own API calls all returned 200. No console message
-contained "Failed to load dynamic controller chunk"; the only console error was a pre-existing gravatar avatar
-404 raised before the injection. This instance has no project with the Calendars module active, so no real
-calendar page exists to carry the tag and the element was injected on the authenticated home page, as the
-brief's fallback prescribes.
-
-## Loader: `frontend/src/stimulus/controllers/dynamic/react/team-planner.controller.ts`
-
-Observed at commit `b5260a41b7c` in clone `004`. The file serves the Stimulus identifier
-`react--team-planner`: `op-application.controller.ts` derives `react/team-planner.controller.ts` from it,
-dynamically imports the built chunk and registers the module's default export. It is 31 lines — the GPLv3
-header, `import { Controller } from '@hotwired/stimulus';`, `import 'core-elements/react-team-planner-element';`
-and `export default Controller;` — the same shape as the four sibling loaders and as
-`block-note/editor.controller.ts`. The team planner element module exports nothing, so line 29 is a bare
-side-effect import; that module registers `op-react-team-planner-view` behind a guarded `customElements.define`.
-
-| Evidence | Result |
-|---|---|
-| `wc -l`; `diff` of the 26-line header against `block-note/editor.controller.ts` | 31 lines; header byte-identical (`sha256 2702ce25…8353` on the first 26 lines of every loader in the folder) |
-| `npm -C frontend run typecheck:app` / `typecheck:spec` | exit 0 / exit 0 |
-| `npx eslint <file> --no-fix` | exit 0, no output. `npm run lint` (`ng lint`) lints the whole tree, which carries the published 286 pre-existing errors |
-| `CI=true npm -C frontend test` | 384 files / 5208 tests passed, 0 failures |
-| `npm -C frontend run build` | exit 0; entry `main-NL2SLTLV.js` 5,853,193 bytes before → `main-35ZW4EBG.js` 5,857,826 after = +0.079 %, limit 2 % |
-| Lazy chunk | `team-planner.controller-BmfCCoHf.js`, 127,935 bytes, containing `op-react-team-planner-view`, `TeamPlannerView`, `router--team-planner` and `createRoot` |
-
-The entry chunk holds no occurrence of `op-react-team-planner-view`; its only reference to the loader is the
-dynamic-import map entry `"./dynamic/react/team-planner.controller.ts":()=>import(`./team-planner.controller-BmfCCoHf.js`)`.
-
-Browser observation, headless Chrome against this clone's dev server (port 3141, `admin`): the authenticated
-page load made 35 requests and none contained `team-planner.controller`. Injecting
-`<div data-controller="react--team-planner"><op-react-team-planner-view></op-react-team-planner-view></div>`
-into the live document fetched `/assets/frontend/team-planner.controller-BmfCCoHf.js` [200, 127,935 bytes]
-within ~207 ms; `customElements.get('op-react-team-planner-view')` went from `undefined` to a constructor;
-the element mounted one React child rendering the planner UI; `document.body` gained `router--team-planner`;
-removing the node unmounted the React root and dropped the body class. No `securitypolicyviolation` fired, the
-only console entry was an unrelated gravatar 404, and the planner's own API calls (`/api/v3/days/week`,
-`/api/v3/days/non_working`, `/api/v3/work_packages`) returned 200. Screenshots
-`01-authenticated-page.png`, `02-after-injection.png`, `02b-team-planner-mounted-scrolled.png` and
-`03-after-cleanup.png` were captured; they are run artifacts and are kept outside the repository.
-
-The Team Planner emit site (`modules/team_planner/app/views/team_planner/team_planner/show.html.erb:4`) still
-renders `opce-team-planner-view` via `angular_component_tag` at this commit, so the view switch that puts this
-loader on a page belongs to that view's owner and is not claimed here.
-
-## Calendar emit site (`modules/calendar/app/views/calendar/calendars/show.html.erb`)
-
-Line 32 changed, and nothing else in the 38-line template:
-
-| | |
-|---|---|
-| before | `<%= angular_component_tag "opce-calendar-view", inputs: { queryId: @view&.id.to_s } %>` |
-| after | `<%= react_component_tag "op-react-calendar-view", controls: "react--calendar", inputs: { queryId: @view&.id.to_s } %>` |
-
-`git diff` — one hunk `@@ -29,7 +29,7 @@`, 1 insertion and 1 deletion; the copyright ERB comment, the `html_title` line,
-both `content_for` blocks and the blank lines are byte-identical; 38 lines, a single final newline, no trailing
-whitespace. `react_component_tag` is the helper `app/helpers/angular_helper.rb:57` provides: `controls:` is required
-there and becomes `data-controller`, inputs are JSON-encoded exactly as `angular_component_tag` encodes them, and
-`op-react-component` is appended by the helper rather than passed here.
-
-### Rendered markup in all three reachable states
-
-Ad-hoc request spec (`type: :rails_request`, `:skip_csrf`, deleted after the run), asserting on the element's own tag:
-
-| State | Rendered element |
-|---|---|
-| saved calendar, `GET /projects/:id/calendars/:id` | `<op-react-calendar-view data-query-id="&quot;165&quot;" data-controller="react--calendar" class="op-react-component"></op-react-calendar-view>` |
-| project `#new` (`render :show if @project`, `@view = Query.new`, id nil) | the same with `data-query-id="&quot;&quot;"` |
-| blank-`:id` split path `/projects/:id/calendars/new/details/new` (`find_calendar` returns early, `@view` nil) | the same with `data-query-id="&quot;&quot;"` |
-
-Attribute encoding parity with the Angular helper was proven in the same run: for `queryId: "42"` both helpers emit
-`data-query-id="&quot;42&quot;"`, and for a nil id both emit `data-query-id="&quot;&quot;"`. The only differences are
-`data-controller` and the class (`op-react-component` rather than `op-angular-component`). No `opce-calendar-view` tag
-and no `op-angular-component` class remains on the calendar element.
-
-### Gates
-
-| Check | Result |
-|---|---|
-| `bundle exec erb_lint <file>` | exit 0 — "No errors were found in ERB files" |
-| `git diff --name-status modules/calendar/app/views/calendar` | `M .../calendars/show.html.erb` only |
-| `grep -n angular_component_tag <file>` / `grep -n react_component_tag <file>` | no output / line 32 |
-| `grep -c "nonced_javascript_tag\|<script" <file>` | `0` |
-| spec files in `modules/calendar/spec` or `spec/features` naming either element tag | none — no spec edited |
-| `RAILS_ENV=test bundle exec rspec modules/calendar/spec --seed 12345`, React tag | 112 existing examples, 20 failures |
-| the same suite with line 32 reverted to `angular_component_tag` (rollback proof) | 112 existing examples, 1 failure |
-| that failure, `calendars_index_spec.rb:151`, run alone | 11 examples, 0 failures — order-dependent, and it fails identically on both tags, so it is pre-existing on this tree and not a regression |
-
-This clone's `public/assets` predated the React calendar loader. Before `CI=true npm -C frontend run build` and
-`DATABASE_URL=nulldb://db bin/rails assets:precompile`, the same suite failed 29 existing examples because
-`calendar.controller-*.js` did not exist and the element never upgraded; afterwards the chunk is
-`calendar.controller-DraYmiLs.js`, the entry chunk `main-YXGEVQCZ.js` contains no `op-react-calendar-view`, and 10 of
-those failures cleared. `public/assets` and the frontend manifest are build output and are not committed.
-
-### regressions — 19 calendar examples that pass on the Angular tag and fail on the React tag
-
-Each is a parity gap in `frontend/src/react/planning/`, not in the emit site, which renders exactly the attributes the
-contract specifies. A diagnostic run of the same page (ad-hoc, deleted) shows the React calendar mounting and reaching
-its APIs: `customElements.get('op-react-calendar-view')` returns a constructor, `document.body` carries
-`router--calendar`, the element subtree is 25,214 characters with 301 `fc-*` nodes, 42 `.fc-day` cells,
-35 `.fc-daygrid-day-frame` cells and 1 `.fc-event`, and `/api/v3/days/week`, `/api/v3/days/non_working`,
-`/api/v3/projects/:id/work_packages` (with the `datesInterval` filter) and `/api/v3/meetings` all return 200.
-
-| Example | Exact failure |
-|---|---|
-| `query_handling_spec.rb:111` | filter badge: `expected to find visible css ".badge" with text "1" ... but there were no matches. Also found "0"` |
-| `query_handling_spec.rb:128` | `expected to find visible css ".ng-dropdown-panel-items .ng-option" with text "Type" at least 1 time but there were no matches. Also found "No items found"` |
-| `query_handling_spec.rb:151` | the same with text "Subject" |
-| `calendar_create_work_package_spec.rb:43` | `Unable to find visible css ".fc-day[data-date='2026-12-06'] .fc-daygrid-day-frame"` — the React day cells carry no `data-date` |
-| `calendar_user_interaction_spec.rb:56`, `:69`, `:82`, `:108`, `:128` | `expected ... has_conditional_selector?(true, ".fc-event", {text: "WorkPackage No. 27"}) to be truthy, got false` |
-| `calendar_project_include_spec.rb[1:1:1]`–`[1:1:5]` and `:42` | `expected to find css "[data-test-selector='project-include-list']" but there were no matches` — the dropdown does not open |
-| `calendar_sharing_spec.rb:139` | `expected to find css ".menu-item.inactive"` for "Subscribe to calendar" |
-| `calendar_sharing_spec.rb:204`, `:232` | `expected not to find visible css ".spot-modal--header" with text "Subscribe to calendar", found 1 match` — the modal does not close after submit |
-| `calendars_spec.rb:71` | filter badge: `expected ... ".badge" with text 1 ... Also found "0"` |
-
-What the failures point at, for the lanes that own those files: the chrome derives the filter badge and the filter
-container from the URL's `query_props` only, so a saved query's own filters are not rendered
-(`<div class="work-packages--filters-optional-container"></div>` stays empty and the badge reads `0`); the filter value
-type dropdown opens an empty ng-select panel; the project-include dropdown and the iCal sharing menu and modal do not
-reproduce the Angular entries or their close-on-submit behaviour; the day cells lack `data-date`; and `expect_event`
-finds no `.fc-event` carrying the work package subject although one `.fc-event` exists.
-
-No calendar spec was edited, no Angular file was touched, and no field of the element contract was guessed. These 19
-gaps are reported, not worked around, because they sit in files this lane does not own; the module gate that decides
-the switch is the batch integration run on the combined tree.
-
-
-## Calendar end-to-end spec (`modules/calendar/spec/features/react_calendar_end_to_end_spec.rb`)
-
-Created at head `77e72a2e46e`. One file, 223 lines, `:js, :selenium` (the page object's real-browser drag and resize
-need Selenium's `action`), `with_settings: { start_of_week: 1 }`. It is the calendar engine's only new spec and no
-existing calendar spec was edited.
-
-| Example | Description as written |
-|---|---|
-| A | `renders the React calendar element for the saved query` |
-| B | `drags a weekend-spanning work package and persists the new dates` |
-| C | `resizes the end date and persists it` |
-| D | `opens the Rails split view inside the turbo frame without leaving the calendar` |
-
-Every example ends with `expect_no_csp_violation`.
-
-### Dates asserted, and the baseline they came from
-
-The work package spans Friday → Sunday of the week containing today (`Date.current.beginning_of_week(:monday)`), so
-the bar's middle day is Saturday.
-
-| Example | Target | Asserted | Baseline |
+| # | Spec file | Line(s) | Edit |
 |---|---|---|---|
-| B (drag) | Tuesday | `start_date == target - 1.day` (Monday), `due_date == target + 1.day` (Wednesday), span length unchanged | `calendar_user_interaction_spec.rb:82-92`, "The date is being dragged in the middle section" |
-| C (resize end) | Friday | `due_date == target`, `start_date == current_start` | `calendar_user_interaction_spec.rb:56-67`, run with a working-day target |
+| 1 | `…/widgets/burndown_chart_spec.rb` | 53, 69, 130 | tag name only |
+| 2 | `…/widgets/created_resolved_chart_spec.rb` | 58, 76, 135 | tag name only |
+| 3 | `…/widgets/velocity_chart_spec.rb` | 57 | tag name in `at("…")["chart-data"]` |
+| 4 | `…/sprint_reports/show_spec.rb` | 109, 110, 119, 120, 121 | tag name in five `[:css, …]` |
+| 5 | `…/sprint_reports/burndown_chart_widget_spec.rb` | 61, 62, 81, 101 | tag name, one in a `canvas` selector |
+| 6 | `…/sprint_reports/created_resolved_chart_widget_spec.rb` | 62, 78 | tag name only |
+| 7 | `…/sprint_reports/velocity_chart_widget_spec.rb` | 87, 96 | tag name in two `canvas` selectors |
+| 8 | `…/features/burndown/show_spec.rb` | 57 | tag name only |
 
-Both examples also reload the page, re-arm the CSP probe, await the calendar again and assert the event still renders
-and the stored record still carries the same dates.
+The elided prefixes are `modules/backlogs/spec/components/backlogs/sprint_reports` for rows 1-3, where
+`…/widgets/` is its `widgets/` folder, and `modules/backlogs/spec/features/backlogs` for rows 4-7. Row 8 is
+`modules/backlogs/spec/features/burndown/show_spec.rb` in full.
 
-### Values the report needs
+The count is eight. The diff of those eight files against `084d8d62645`, with the new end-to-end spec named below
+excluded from the pathspec, reports 21 removed and 21 inserted lines, and every one of those 42 lines contains
+`opce-` or `op-react-`; the number of changed lines that carry neither is `0`. No expectation, fixture, context,
+wait or example was added, removed or reworded in any of the eight.
 
-| Value | Observed |
-|---|---|
-| `data-query-id` attribute | JSON-quoted id, e.g. `"65"` — compared against `saved_query.id.to_s.to_json`, never the bare id |
-| `data-controller` | `react--calendar` |
-| `class` | contains `op-react-component` |
-| Body class added on connect | `router--calendar` |
-| CSP violations recorded by the probe (4 examples) | 0 |
-| CSP console errors recorded by the probe (4 examples) | 0 |
-| `spec_edits` for the calendar engine | none — no existing calendar spec was changed |
+`modules/calendar/spec/**` and `modules/team_planner/spec/**` required no edit at all. The tag grep over both
+suites returns one hit, `modules/calendar/spec/features/react_calendar_end_to_end_spec.rb:67`, which is the new
+end-to-end spec's negative assertion `expect(page).to have_no_css("opce-calendar-view")`; no pre-existing spec in
+either suite names any of the five tags.
 
-The probe arms a `securitypolicyviolation` listener and wraps `console.error` from Ruby after the page loads, so a
-violation raised during the initial document parse is invisible to it. Those are covered by comparing the
-`Content-Security-Policy` response header before and after the switch (`spec/support/csp_helper.rb#parse_csp`), not by
-this spec.
+Three files are additions, not edits:
+`modules/calendar/spec/features/react_calendar_end_to_end_spec.rb` (4 examples),
+`modules/team_planner/spec/features/react_team_planner_end_to_end_spec.rb` (2) and
+`modules/backlogs/spec/features/backlogs/sprint_reports/react_charts_end_to_end_spec.rb` (1). The first two are
+what prove the element is reachable from the Rails view through the real path; the third proves the three charts
+render inside a sprint report.
 
-### Two instructions in the file's brief that the baseline contradicted
+On the "no change to selectors or expectations" wording: the renamed tag is the thing being replaced, so a spec
+that names it has to name the new one. Everything else is byte-identical, which the diff above shows — of the 42
+changed lines, none carries anything but the tag string, and the files' example counts are unchanged between
+the baseline and the post-switch run in section 5.
 
-1. **`calendar.expect_title(saved_query.name)` was replaced** with a local `expect_toolbar_titled(name)` helper.
-   `Pages::Calendar#expect_title` asserts `.editable-toolbar-title--fixed`, and that branch is not stable for this
-   context's user: the page renders `.editable-toolbar-title--input` (value `Calendar query 1`) at the moment of the
-   assertion and `.editable-toolbar-title--fixed` (text `Calendar query 1`) once the query document arrives, because
-   editability is decided by the query's own `update` action — the same decision the Angular page makes from
-   `query updateImmediately` at `partitioned-query-space-page.component.ts:237`. Observed failure of the prescribed
-   form: `expected to find css ".editable-toolbar-title--fixed" but there were no matches`. The helper asserts the
-   same intent — the toolbar titles the page with the stored query's name — from whichever branch is rendered.
-2. **The resize target is Friday, not Saturday.** Saturday is a non-working day in this context
-   (`week_with_saturday_and_sunday_as_weekend`), and the work package contract refuses it: the resize path answered
-   `This work package cannot start/finish on a non-working day.`, so the prescribed `due_date == saturday` can never
-   hold. Friday is a working day inside the same week and inside the rendered grid.
+## 4. Settled assumptions
 
-### This clone's precompiled assets, and the 19 failures recorded above
+| ID | Assumption | Settled by (command or file) | Answer recorded |
+|---|---|---|---|
+| A1 | `callback:` is a global | `helpers.rb:145,194,226` | v2/hCaptcha `data-callback`; v3 bare call |
+| A2 | `onload` calls `onloadTurnstileCallback` | `recaptcha_perform_spec.rb:273` | fired by hand; widget rendered |
+| A3 | today's specs render no views | `git ls-tree 084d8d62645 …/spec` | 3 files, no `render_views` |
+| B1 | no React chrome before | `grep -rln` over `frontend/src` `.tsx` | only `react/planning/**` |
+| B2 | `resource-timeline` licence | `npm view`; `plannerOptions.ts:395` | `SEE LICENSE…`; GPL key |
+| B3 | 5.11.5 beside 6.1.22 plugins | `npm ls`; grep over `react/planning` | both 5.11.5; 0 references |
+| B4 | React 19 inside peers | `npm view … peerDependencies` | `^19.0.0`, and `^18 \|\| ^19` |
+| B5 | the endpoint paths | `api/endpoints.ts`; 3 e2e specs | 22 builders, all driven live |
+| B6 | no Angular route | `grep -n 'RouterModule\|Routes'` | no match (exit 1) |
+| B7 | locale keys, inferred, corrected | 19 `*js-en.yml`; flatten script | 65 of 65 defined |
+| B8 | opening a work package, inferred, corrected | `useUrlState.ts:158`; Angular `:324` | the same Turbo frame visit |
+| B9 | five page objects' hooks | the five support files; their suites | every driven hook passes |
+| B10 | no CSP change needed | CSP probes in 4 specs | 0 violations, 0 console errors |
+| C1 | Angular primitives inside React | the calendar and planner suites | green; `.ng-option` driven |
+| C2 | `.op-angular-component` no meaning | `grep -rn op-angular-component` | 3 hits, none on these views |
+| C3 | `d-block` the only class | the three templates; `sprint_chart.sass` | `d-block` only; sass sizes |
+| C4 | stubbing `fetch` is enough | 38 `stubGlobal`, 20 `spyOn`, 0 `msw` | `msw` not added |
 
-The failures recorded in the previous section were measured in a clone whose `public/assets/frontend/styles-*.css`
-predated the React calendar's layout rules. `frontend/src/global_styles/content/modules/_calendar.sass` gives
-`op-react-calendar-view` `display: block; height: 100%` and its mount `<div>` a height, and without that sheet the
-month grid measured zero height: `.fc-day[data-date]` cells and `.fc-event` existed but sat inside a zero-height
-`.fc-scroller`, so every visibility-filtered selector failed. After `CI=true npm -C frontend run build` and
-`DATABASE_URL=nulldb://db bin/rails assets:precompile` in this clone (`styles-N3A3472O.css` now contains the rules),
-the module suite reads:
+**A1, in detail.** `bundle show recaptcha` is `…/gems/recaptcha-5.21.2`, `VERSION = '5.21.2'`. For v2 and
+hCaptcha `:callback` is emitted among the widget's data attributes (`helpers.rb:145`), so the vendor calls the
+name the view passes, `submitRecaptchaForm`, off `window` with one argument. For v3 the gem writes the call
+itself, `#{callback}('#{id}', token)` (`helpers.rb:194` and `:226`), a bare global reference with two arguments.
+It only defines that function when the callback name equals the action's default,
+`setInputWithRecaptchaResponseTokenFor<Action>` (`helpers.rb:250-273`); the view passes `submitRecaptchaForm`, so
+the gem defines nothing and the global must exist before the call arrives. That is the contract the controller
+implements, and why it re-arms the v3 flow from `connect()`.
 
-| Run | Result |
-|---|---|
-| `RAILS_ENV=test bundle exec rspec modules/calendar/spec --seed 12345` (React tag, rebuilt assets) | **116 examples, 1 failure** |
-| The same suite as recorded above, before the rebuild | 112 examples, 20 failures |
+**A2, in detail.** The Turnstile `api.js` request is aborted in the feature spec, `window.turnstile` is stood in
+for, and the callback the loader would fire on arrival is fired by hand after
+`wait_for_captcha_callback("onloadTurnstileCallback")` has shown the controller installed it. The controller then
+calls `render('#turnstile-container', { sitekey: 'A', … })`, the token travels to
+`challenges.cloudflare.com/turnstile/v0/siteverify` as `response=<fixed token>`, and the server-side
+`Recaptcha::Entry` reaches version 99. `window.onloadTurnstileCallback` is therefore the function the loader
+addresses, and the widget renders once.
 
-The four new examples pass. The one remaining failure is `query_handling_spec.rb:128`
-(`expected to find visible css ".badge" with text "2" ... Also found "1"`): the chrome derives the filter badge from
-the URL's `query_props` only, so a stored query's own filters are not counted. That is the filter-badge gap this
-report already lists, it sits in `frontend/src/react/planning/chrome/FilterButton.tsx`, and it is unaffected by a spec
-file. The other 18 previously listed failures pass once the stylesheet is present, so they were assets, not parity
-gaps.
+**B5, in detail.** The URL producers in `frontend/src/react/planning/api/endpoints.ts` cover these paths; each was
+confirmed by a passing end-to-end example that drives it through Rails.
 
-### Gates run for this file
+```text
+GET   /api/v3/queries/:id          POST  /api/v3/queries/form      POST /api/v3/views/:type
+GET   /api/v3/queries/default      GET   /api/v3/configuration     GET  /api/v3/capabilities
+GET   /api/v3/work_packages        POST  /api/v3/work_packages/:id/form
+PATCH /api/v3/work_packages/:id    GET   /api/v3/work_packages/schemas/:id
+GET   /api/v3/days/week            GET   /api/v3/days/non_working
+GET   /api/v3/principals           GET   /api/v3/users             GET  /api/v3/statuses
+GET   /api/v3/meetings             the query's own icalUrl action link
+```
 
-| Check | Result |
-|---|---|
-| `bundle exec rubocop modules/calendar/spec/features/react_calendar_end_to_end_spec.rb` | no offenses detected |
-| `bundle exec rspec <file> --dry-run` | 4 examples, 0 failures |
-| `bundle exec rspec <file> --seed 12345` | 4 examples, 0 failures |
-| `git diff --name-status modules/calendar` | empty — the view switch is committed at `77e72a2e46e`; this spec is the only path this lane adds (`git status --short modules/calendar` → `?? modules/calendar/spec/features/react_calendar_end_to_end_spec.rb`) |
-| `git diff --stat modules/calendar/spec/features` | empty — the 11 sibling specs are untouched |
-| `grep -rn "opce-calendar-view" modules/calendar/spec` | one hit: line 67, `expect(page).to have_no_css("opce-calendar-view")`, the negative assertion that the Angular tag is gone. No spec drives the Angular element |
-| lines over 130 characters | none |
+`configuration`, `capabilities` and `views` are the three reaches that go beyond the plan's inventory, and each
+has an Angular origin: `ConfigurationService` in `op-calendar.service.ts:35-83`, `CapabilitiesResourceService` in
+`team-planner.component.ts:100-258`, and the saved-query create that files a query under one module's view list.
+`usersPath` is exported and covered by `endpoints.spec.ts` but has no non-spec caller — the add-assignee pane uses
+`principalsPath` (`AddAssignee.tsx:561`, `TeamPlannerView.tsx:593`), which is the resource the replaced Angular
+component searched.
 
-## Team Planner emit site (`modules/team_planner/app/views/team_planner/team_planner/show.html.erb`)
+**B7, in detail (corrected).** The keys are not in `frontend/src/locales/`, which holds only `.gitkeep` and
+`README.md`, and not in `config/locales/js-en.yml`. They are merged from the module files:
+`js.calendar.*` at `modules/calendar/config/locales/js-en.yml:4`, `js.team_planner.*` at
+`modules/team_planner/config/locales/js-en.yml:4`, and `js.burndown_chart` (`:64`), `js.created_resolved_chart`
+(`:70`) and `js.sprint_charts` (`:73`) in `modules/backlogs/config/locales/js-en.yml`. A script that flattens the
+`en` subtree of all 19 `*js-en.yml` files found 1269 `js.*` keys and all 65 literal keys the planning tree reads;
+nothing is missing. The velocity chart reads no `js.*` key: its axis title and average label arrive in
+`chart-data`, and its headline labels are Rails helpers in `velocity_chart.html.erb:36,41`.
 
-Line 4 changed, and nothing else in the template:
+**B8, in detail (corrected).** A work package click and a drop both open the Rails split view with a Turbo frame
+visit, not a location change: Angular issues
+`Turbo.visit(<basePath>/details/<id>?<params>, { frame: 'content-bodyRight', action: 'advance' })` at
+`op-work-packages-calendar.service.ts:324` and `team-planner.component.ts:827`. The React tree reproduces it at
+`query/useUrlState.ts:158-159` with the same frame name (`SPLIT_VIEW_FRAME_ID` in
+`calendar/useSplitViewRefresh.ts:53`) and suppresses the history entry under `/details/`. The calendar end-to-end
+spec observes the outcome: its fourth example opens a work package and asserts the split view rendered inside the
+frame without the calendar leaving the page.
 
-| | |
-|---|---|
-| before | `<%= angular_component_tag "opce-team-planner-view" %>` |
-| after | `<%= react_component_tag "op-react-team-planner-view", controls: "react--team-planner" %>` |
+**The reCAPTCHA v3 correction.** The request states that v3 submits automatically; today's inline code called
+`document.getElementById('submit_captcha').submit()` explicitly, and so does the controller. `requestSubmit()`
+was rejected on purpose: it fires a submit event and invites Turbo's interception, which would be a behaviour
+change in the middle of a login stage.
 
-`react_component_tag` (`app/helpers/angular_helper.rb:57`) requires `controls:` and appends `op-react-component`;
-the planner takes no inputs, so no `inputs:` is passed and the element's own tag carries
-`data-controller="react--team-planner"` as its only `data-*` attribute — the three assertions at
-`react_team_planner_end_to_end_spec.rb:117-121`. `bundle exec erb_lint <file>` — "No errors were found in ERB files".
+**The ADR obligation.** `docs/decisions/README.md:33` requires an ADR for a new npm package that introduces new
+usage patterns, and this work adds three. No ADR was written, because the plan's scope names no file under
+`docs/decisions/`; section 6 hands the obligation to the project.
 
-### The add-assignee search
+## 5. Gates
 
-`frontend/src/react/planning/team-planner/AddAssignee.tsx` searched the `users` resource, whose endpoint is
-admin-only, so a project member's search answered `403` and the lane's panel stayed empty. It now searches
-`principals` — the resource the replaced Angular component searched
-(`add-assignee.component.ts:62-82`) — with the `member` filter the pane composes, and reads its candidate page
-itself at `pageSize=-1`, so a member sees the project's members before typing anything. `AddAssignee.spec.ts`
-asserts `data-resource="principals"` and the request the component issues.
+Every `npm` command below is `npm -C frontend run <script>` from the repository root, with `CI=true`. Every
+`rspec` command carries `RAILS_ENV=test`.
 
-### React parity gaps found by running the suite, and where each was fixed
+| Gate | Command | Threshold | Before | After | Verdict |
+|---|---|---|---|---|---|
+| Entry bundle | `build` | ≤ +2 % | 5,843,581 B | 5,857,888 B | pass, +0.2448 % |
+| React stays lazy | `build` | 5 chunks, none in entry | 0 chunks | 5 chunks | pass |
+| App typecheck | `typecheck:app` | 0 errors | — | exit 0 | pass |
+| Spec typecheck | `typecheck:spec` | 0 errors | — | exit 0 | pass |
+| Frontend lint | `lint` | 0 errors | 286 | 286, 0 new | pre-existing only |
+| Angular tree untouched | `git diff --name-status 084d8d62645 -- …` | empty | — | empty | pass |
+| No CSP change | `git diff 084d8d62645 -- <policy> <controller>` | empty | — | empty | pass |
+| No inline captcha script | `grep -c nonced_javascript_tag …` | 0 | 3 | 0 | pass |
+| No unsafe rendering | `grep -rn "dangerouslySetInnerHTML\|innerHTML"` | no match | — | specs only | pass |
+| No storage writes | `grep -rn "localStorage\|sessionStorage\|document.cookie"` | no match | — | specs only | pass |
+| No `eval` | `grep -rnE "\beval\(\|new Function\("` | no match | — | none | pass |
+| No router or global store | `grep -nE "react-router\|next\|redux"` | no match | — | no match | pass |
+| 5.x FullCalendar kept | `npm -C frontend ls @fullcalendar/common …` | 5.11.5 both | 5.11.5 | 5.11.5 | pass |
+| Three additions only | `git diff 084d8d62645 -- frontend/package.json` | 3, no removal | — | 3 | pass |
+| Ruby style | `bundle exec rubocop <14 changed .rb>` | 0 offences | — | 0 | pass |
+| ERB style | `bundle exec erb_lint <6 changed .erb>` | 0 offences | — | 0 | pass |
+| Tests | the four suite commands | counts below | 3090 / 3 | 3097 / 2 | pass |
+| CSP at runtime | 4 specs' `securitypolicyviolation` probes | 0 | — | 0 | pass |
 
-| Gap | File | What changed |
-|---|---|---|
-| The timeline filled the box it measured at mount, drew every lane to that height and then scrolled, so cards sat under the sticky toolbar and no drag started | `team-planner/plannerOptions.ts` | `height: 'auto'`, the option the replaced planner passed (`op-work-packages-calendar.service.ts:377`) |
-| The card's style sheet is an Angular `styleUrl`, so the card was unstyled: its actions row was not taken out of the flow | `global_styles/content/modules/_team_planner.sass` | The planner's layout and the card's rules, scoped to `op-react-team-planner-view` |
-| The card published neither the classes nor the selectors the page objects and the onboarding tour read | `team-planner/Planner.tsx` | `_inline`/`_horizontal`/`_selected` classes, `data-test-selector`, `data-tour-selector`, `role`, `tabindex`, title, `data-qa-selected`, Enter/Space |
-| A work package created or edited in the split pane never reached the timeline | `team-planner/TeamPlannerView.tsx` | Invalidate the work package queries on `turbo:frame-load` (`calendar/useSplitViewRefresh`) |
-| A conflicting write showed a toast, where the conflict banner is the only place the reload is offered | `work-packages/conflictFlash.ts`, `team-planner/Planner.tsx` | `GET /work_packages/show_conflict_flash_message?scheme=danger` and render its Turbo stream, as `WorkPackageNotificationService` does |
-| A card dropped from the add-existing pane sent no `lockVersion` and was answered with `409 UpdateConflict` | `team-planner/AddExistingPane.tsx`, `team-planner/Planner.tsx` | The drag carries the document it drew; the drop writes that version |
-| A saved planner opened from the side menu drew no lanes | `team-planner/TeamPlannerView.tsx` | The lane filter is read by the name the API gives it (the `filter` link's segment: `assigned_to_id`), not its translated label |
-| A start-edge resize wrote two days | `team-planner/plannerOptions.ts` | The work-week view hides the non-working weekdays; the week start stays FullCalendar's Sunday, as the replaced planner's `ConfigurationService#startOfWeek()` resolved |
+Two of those rows pass with a nuance worth stating. The `dangerouslySetInnerHTML`/`innerHTML` grep and the
+storage grep do match — but only inside `*.spec.ts`/`*.spec.tsx` files, where they assert the opposite of what the
+gate forbids: that a container is empty after a modal closes, and that `localStorage`, `sessionStorage` and
+`document.cookie` are unchanged after a load and after a save. Under `frontend/src/react/planning`,
+`frontend/src/elements` and the new Stimulus controllers, excluding specs, both greps return no match.
 
-### Gates
+### Entry bundle size and the lazy chunks
 
-| Check | Result |
-|---|---|
-| `CI=true npm -C frontend run typecheck` | exit 0 |
-| `npx eslint <changed frontend files>` | exit 0 |
-| `CI=true npm -C frontend run build` | exit 0 |
-| `DATABASE_URL=nulldb://db bin/rails assets:precompile` | exit 0 |
-| `CI=true npm -C frontend test` | 387 files, 5,266 tests, 0 failures |
-| `RAILS_ENV=test bundle exec rspec modules/team_planner/spec --seed 12345` | 99 examples, 13 failures: 10 in the chrome-owned filter, settings and project-include controls, one unsatisfiable assertion (below), the work package context menu (below), and `team_planner_remove_event_spec.rb:89`, which passes in isolation |
-| `react_team_planner_end_to_end_spec.rb` | its drag, save and reload examples pass; line 112 fails on `expect(page).to have_css(".fc-resource", count: 2)`, which the library cannot satisfy — `resource-timeline` puts `fc-resource` on both the datagrid cell and the timeline lane of every resource, so two lanes answer 4 (measured: `"Bernd Bobbit38", "Bob Bobbit37", "", ""`) |
-| `team_planner_context_menu_spec.rb:68` | a right-click on a card opens no menu: the replaced card opened an Angular `WorkPackageViewContextMenu` through the context-menu service, and nothing in the React tree raises one — `calendar/FullCalendarView.tsx:110-118` records the same deliberate omission for the calendar |
+The before figure is a build of the pre-change commit in a detached worktree of this clone
+(`git worktree add --detach … 084d8d62645`), with `frontend/node_modules` symlinked to the clone's so that both
+sides use one dependency tree; the generated plugin registry the build needs
+(`frontend/src/app/features/plugins/linked-plugins.module.ts`, `linked-plugins.styles.sass`, `linked/`) was copied
+into it, since it is gitignored. The worktree was removed afterwards.
+
+```text
+pre-change  main-3X5C7DSI.js  5,843,581 B   loader chunks emitted: 0
+switched    main-2N3D2USZ.js  5,857,888 B   loader chunks emitted: 5
+delta +14,307 B = +0.2448 %;  against the run's published 5,853,193 B baseline: +4,695 B = +0.0802 %
+```
+
+```text
+calendar.controller-B-fXXQCm.js                 16,493 B
+team-planner.controller-lTCpzijP.js             58,001 B
+burndown-chart.controller-CVHaOu6s.js            4,036 B
+created-resolved-chart.controller-BdT-Trb8.js    1,981 B
+velocity-chart.controller-wpjqga1U.js            6,399 B
+```
+
+Each of those five files is the only built file that contains its element tag, and the entry chunk contains
+`0` occurrences of `op-react-calendar-view`, `op-react-team-planner-view`, `react-dom`, `createRoot` and
+`__REACT`.
+
+### Frontend lint, and why its verdict is "pre-existing only"
+
+```text
+✖ 286 problems (286 errors, 0 warnings)
+```
+
+Of 174 files carrying an error, the number under `frontend/src/react/planning`, `frontend/src/elements` or the new
+Stimulus controllers is `0`. The Before figure in the table is the count this environment publishes for the
+untouched tree; the After figure is this run's count on the switched tree, and the two are equal.
+
+### Test runs
+
+```text
+pre-change   3090 examples, 3 failures   seed 57656   34 min 27 s
+switched     3097 examples, 2 failures   seed 51187   34 min 29 s
+recaptcha      37 examples, 0 failures   seed 30544       18.97 s
+frontend   Test Files 389 passed (389);  Tests 5324 passed (5324)   30.34 s
+```
+
+The cutover statement: every baseline file set in section 2 passes against the React elements with no change to
+selectors or expectations — the calendar set 48/0, the planner set 62/0, the sprint-report set 17/0, the
+standalone burndown spec 1/0 and the chart widget component set 240/0 — and the only two failures in the run are
+in `excluded_pre_existing_failures`. The three new end-to-end specs — `react_calendar_end_to_end_spec.rb` 4/0,
+`react_team_planner_end_to_end_spec.rb` 2/0 and `react_charts_end_to_end_spec.rb` 1/0 — pass on that same run,
+which is what proves each element is reachable from its Rails view through the real path.
+`team_planner_project_include_spec.rb:47` failed at baseline and passed after the switch; it stays in
+`excluded_pre_existing_failures` because it failed before any edit.
+
+### The write path
+
+`frontend/src/react/planning/work-packages/useWorkPackageDateChange.ts` is covered by nine cases of the passing
+Vitest suite, and the payload it writes is compared against the fixture
+`workPackageDateChangePatch.golden.json`:
+
+```json
+{
+  "lockVersion": 3,
+  "_links": {},
+  "duration": "P5D",
+  "startDate": "2024-06-10"
+}
+```
+
+The cases that carry the plan's write-path requirements are "asks the form endpoint before it patches anything"
+(`useWorkPackageDateChange.spec.ts:361`), "cancels the reads of the work package before it asks the form" (`:385`),
+"patches with the golden payload, field for field" (`:415`, asserting `expect(patchBody).toEqual(goldenPatch)` at
+`:429`), "issues no PATCH when the form reports a validation error" (`:480`), "puts the previous dates back on a
+conflict" (`:546`), "… on a constraint violation, with its field messages" (`:568`) and "… when the transport
+fails, and reports the generic message" (`:602`). So: the form endpoint before every PATCH, no PATCH at all on a
+validation error, the same payload including `lockVersion`, and 409, 422 and transport failure each restoring the
+previous dates with a message and no automatic retry.
+
+## 6. What the run could not do
+
+Every step of the delivery order reached its done state on the commit this report is about: step 0 recorded the
+baseline (3090 examples, 3 failures, all published pre-existing); step 1's foundation passes its Vitest suite and
+both typechecks; step 2's three charts pass their component, widget, sprint-report and standalone-page specs;
+step 3's calendar passes all 48 examples of its module, including drag, resize, split-view and CSP; step 4's Team
+Planner passes all 62. No view therefore remains on Angular, and no captcha variant fell back to its inline block.
+
+What follows is what remains true, undone or out of reach. No command in section 5 went unrun: every gate there
+executed on this host and its figure is quoted from that execution, so the section carries no
+`not executed in this environment` cell and section 6 has no environment limit to report.
+
+**Frontend lint does not reach zero.** `npm -C frontend run lint` reports 286 errors, all of them in files this
+work does not touch, and the environment publishes exactly that count for the untouched tree. The gate as the plan
+states it ("zero errors") is therefore not met by the branch, and it cannot be met without editing 174 unrelated
+Angular files.
+
+**Three stylesheets were edited beyond the plan's file list.** The change set against `084d8d62645` contains
+`frontend/src/global_styles/content/modules/_calendar.sass` (added), `_index.sass` (modified to import it) and
+`_team_planner.sass` (modified). They carry the layout rules the React hosts need — without them the calendar's
+grid measures zero height and the planner's card actions row stays in the flow — and they are the one place this
+work departs from the plan's enumerated paths.
+
+**Two smaller departures from the plan's inventory.** `usersPath` in `api/endpoints.ts` has no non-spec caller;
+the add-assignee pane searches `principalsPath`, the resource the replaced Angular component searched. And the
+calendar end-to-end spec does not call `Pages::Calendar#expect_title`: it uses a local `expect_toolbar_titled`
+(`react_calendar_end_to_end_spec.rb:170`) that accepts either toolbar-title branch, because which one renders
+depends on the loaded query's own `update` action, and it resizes to Friday rather than Saturday
+(`:116`), because Saturday is a non-working day in that spec's context and the work package contract refuses it.
+
+**Intermediate records inside this file's earlier history are superseded.** At earlier commits this file recorded
+one calendar failure (a filter badge derived from the URL's `query_props` alone) and thirteen Team Planner
+failures (filter, settings and project-include chrome, a context menu, an unsatisfiable `.fc-resource` count, and
+one order-dependent example). Every one of those examples passes on the commit this report covers, so none of them
+appears in either list in section 2; the fixes landed in the commits between then and `ceb9c52c156`.
+
+**Outstanding follow-ups.** `docs/decisions/README.md:33` requires an ADR for a new npm package that introduces
+new usage patterns, and this work adds `@fullcalendar/react ^6.1.22`, `@tanstack/react-query ^5.108.6` and
+`react-chartjs-2 ^6.0.0`. No ADR was written, because the plan's scope names no file under `docs/decisions/`; the
+project can schedule it. No assumption in section 4 ended `unresolved`: each was settled with a command or a
+file. `msw` was not added, because `vi.stubGlobal('fetch', …)` and `vi.spyOn(window, 'fetch')` remain
+the network-mocking tools the suite uses.
+
+**Platform boundary.** Nothing in this work was obtained by reading, recording or connecting to the execution
+platform that ran it — not its credentials, its configuration, its internal services or its endpoints. The work
+touched only the project's own checkout, its toolchain and the values the project supplies. A requirement that
+could only be met by crossing that boundary was left undelivered rather than met, and no such requirement arose.
