@@ -35,4 +35,7 @@
 Rails.application.config.filter_parameters += %i[
   passw mail secret token _key crypt salt certificate otp ssn cvv cvc push_endpoint
 ]
+# The captcha response fields carry the vendor's token. They are hyphenated vendor
+# names, so none of the partial matches above catches them.
+Rails.application.config.filter_parameters += %i[g-recaptcha-response turnstile-response]
 Rails.application.config.filter_parameters += [/\Akey\z/]
