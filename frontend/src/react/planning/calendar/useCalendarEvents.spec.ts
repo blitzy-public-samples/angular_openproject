@@ -40,11 +40,12 @@ import { queryParamsFromProps } from '../query/useQueryProps';
 import type { QueryProps } from '../query/useQueryProps';
 import { QueryProvider, createQueryClient } from '../state/QueryProvider';
 import type { QueryClient } from '../state/QueryProvider';
-import { BACKGROUND_EVENT_SOURCE } from './calendarOptions';
+import { BACKGROUND_EVENT_SOURCE, isNonWorkingDayDate } from './calendarOptions';
 import {
   MEETING_EVENT_CLASS,
   addNonWorkingDayBackgroundEvents,
   isMilestoneWorkPackage,
+  isNonWorkingDayLocalDate,
   mapMeetingToEvent,
   mapWorkPackageToEvent,
   removeBackgroundEvents,
@@ -123,6 +124,13 @@ const WEEKDAYS = [
 /** One configured non-working day, a Wednesday, so it cannot be a weekend. */
 const NON_WORKING_DAYS = [{ date: '2024-06-12' }];
 
+/**
+ * A work package the user may change, over the dates the calendar draws.
+ *
+ * It states its leaf-ness the way a document does — by naming no child — and leaves
+ * `scheduleManually` unset, so it is the automatic-scheduling leaf the calendar must keep
+ * draggable. A parent is written by giving the fixture a `_links.children` relation.
+ */
 function workPackage(overrides:Partial<WorkPackageLike> = {}):WorkPackageLike {
   return {
     id: '42',
@@ -130,7 +138,6 @@ function workPackage(overrides:Partial<WorkPackageLike> = {}):WorkPackageLike {
     subject: 'Fix the fence',
     startDate: '2024-06-10',
     dueDate: '2024-06-12',
-    isLeaf: true,
     _links: {
       type: { href: '/api/v3/types/3' },
       update: { href: '/api/v3/work_packages/42' },
@@ -218,10 +225,12 @@ const unexpectedRequests:string[] = [];
 function stubApi(options?:{
   workPackages?:unknown;
   meetings?:unknown;
+  nonWorkingDays?:unknown;
   workPackagesStatus?:number;
 }):ApiStub {
   const workPackagesBody = options?.workPackages ?? collection([workPackage()]);
   const meetingsBody = options?.meetings ?? collection([meeting()]);
+  const nonWorkingDaysBody = options?.nonWorkingDays ?? collection(NON_WORKING_DAYS);
   const workPackagesStatus = options?.workPackagesStatus ?? 200;
 
   const fetchMock = vi.fn((input:unknown):Promise<Response> => {
@@ -232,7 +241,7 @@ function stubApi(options?:{
     }
 
     if (url === NON_WORKING_DAYS_URL) {
-      return Promise.resolve(jsonResponse(200, collection(NON_WORKING_DAYS)));
+      return Promise.resolve(jsonResponse(200, nonWorkingDaysBody));
     }
 
     if (url === MEETINGS_URL) {
@@ -341,22 +350,43 @@ describe('mapWorkPackageToEvent', () => {
     expect(event.className).toBe('fc-event-clickable __hl_background __hl_type_3');
   });
 
+  it('keeps a leaf work package in automatic scheduling editable', () => {
+    // The document names no child, so the work package owns its dates, and automatic
+    // scheduling is the default: the calendar must still offer the drag and the resize.
+    const leaf = workPackage({ scheduleManually: false });
+
+    expect(leaf._links?.children).toBeUndefined();
+    expect(workPackageDateEditable(leaf)).toBe(true);
+    expect(mapWorkPackageToEvent(leaf)).toMatchObject({ editable: true, durationEditable: true });
+  });
+
   it('maps a work package that schedules itself as editable', () => {
     const scheduled = workPackage({
-      isLeaf: false,
       scheduleManually: true,
-      _links: { updateImmediately: { href: '/api/v3/work_packages/42' } },
+      _links: {
+        updateImmediately: { href: '/api/v3/work_packages/42' },
+        children: [{ href: '/api/v3/work_packages/43' }],
+      },
     });
 
     expect(workPackageDateEditable(scheduled)).toBe(true);
     expect(mapWorkPackageToEvent(scheduled).editable).toBe(true);
   });
 
-  it('maps a non-leaf work package without manual scheduling as not editable', () => {
-    const container = workPackage({ isLeaf: false });
+  it('maps a work package with children and no manual scheduling as not editable', () => {
+    // The update link is present, so only the child relation can make this one immovable:
+    // a parent takes its dates from its children and is moved through those.
+    const container = workPackage({
+      _links: {
+        type: { href: '/api/v3/types/3' },
+        update: { href: '/api/v3/work_packages/42' },
+        children: [{ href: '/api/v3/work_packages/43' }],
+      },
+    });
 
     expect(workPackageDateEditable(container)).toBe(false);
     expect(workPackageDurationEditable(container)).toBe(false);
+    expect(mapWorkPackageToEvent(container)).toMatchObject({ editable: false, durationEditable: false });
   });
 
   it('falls back to the plain clickable class without a type href', () => {
@@ -445,6 +475,61 @@ describe('mapMeetingToEvent', () => {
 
     // Never "undefined: Daily" — a missing name contributes no prefix.
     expect(event.title).toBe('Daily');
+  });
+});
+
+describe('isNonWorkingDayLocalDate', () => {
+  /*
+   * Every date here is built from local fields, so the day it names is the same on every
+   * machine: the predicate reads the viewer's own zone, and its answer must not depend on
+   * where the spec runs. The configured day is a Wednesday and the control day a Thursday,
+   * so neither can be a weekend.
+   */
+  const WEDNESDAY = new Date(2024, 5, 12);
+  const THURSDAY = new Date(2024, 5, 13);
+
+  it('reads a configured non-working day by the local day key', () => {
+    expect(isNonWorkingDayLocalDate(WEDNESDAY, [], NON_WORKING_DAYS)).toBe(true);
+    expect(isNonWorkingDayLocalDate(THURSDAY, [], NON_WORKING_DAYS)).toBe(false);
+  });
+
+  it.each<[string, Date]>([
+    ['a Saturday', new Date(2024, 5, 15)],
+    ['a Sunday', new Date(2024, 5, 16)],
+  ])('reads %s from the configured weekdays', (_label, date) => {
+    expect(isNonWorkingDayLocalDate(date, WEEKDAYS, [])).toBe(true);
+  });
+
+  it('numbers a Sunday as ISO weekday 7, which is how the week is configured', () => {
+    const sunday = new Date(2024, 5, 16);
+
+    expect(isNonWorkingDayLocalDate(sunday, [{ day: 7, working: false }], [])).toBe(true);
+    expect(isNonWorkingDayLocalDate(sunday, [{ day: 6, working: false }], [])).toBe(false);
+  });
+
+  it('reads every day as worked while both day lists are empty', () => {
+    // Nothing loaded yet is no non-working day at all, and reading it does not throw.
+    const week = [10, 11, 12, 13, 14, 15, 16].map((day) => new Date(2024, 5, day));
+
+    expect(week.map((day) => isNonWorkingDayLocalDate(day, [], [])))
+      .toEqual([false, false, false, false, false, false, false]);
+  });
+
+  it('rejects a configured day keyed to the previous local day', () => {
+    // A local midnight on the 12th, with the only configured day keyed to the 11th: the
+    // band keys a day by the local date it shows, so that entry says nothing about the 12th.
+    expect(isNonWorkingDayLocalDate(WEDNESDAY, [], [{ date: '2024-06-11' }])).toBe(false);
+
+    // East of Greenwich the UTC read the day cells keep would key this same local midnight to
+    // the 11th and shade the wrong day, while at or west of it the two reads agree. Asserted as
+    // that relationship rather than as one zone's outcome, so the case states the difference it
+    // exists for without depending on where it runs.
+    const eastOfUtc = WEDNESDAY.getTimezoneOffset() < 0;
+    expect(isNonWorkingDayDate(WEDNESDAY, [], [{ date: '2024-06-11' }])).toBe(eastOfUtc);
+  });
+
+  it('matches nothing for a date that is not a real date', () => {
+    expect(isNonWorkingDayLocalDate(new Date(Number.NaN), WEEKDAYS, NON_WORKING_DAYS)).toBe(false);
   });
 });
 
@@ -642,6 +727,43 @@ describe('calendar event hooks', () => {
     // The configured day resource, which is a Wednesday.
     expect(result.current.isNonWorkingDay('2024-06-12')).toBe(true);
     expect(result.current.isNonWorkingDay('2024-06-13')).toBe(false);
+  });
+
+  it('exposes the band predicate beside the day-cell one', async () => {
+    stubApi();
+
+    const { result } = renderHook(() => useCalendarEvents({
+      projectId: PROJECT_ID,
+      startDate: WINDOW_START,
+      endDate: WINDOW_END,
+    }), { wrapper: Wrapper });
+
+    await waitFor(() => expect(result.current.weekdays).toHaveLength(2));
+    await waitFor(() => expect(result.current.nonWorkingDays).toHaveLength(1));
+
+    // Built from local fields, so each names the same day in every zone: the configured
+    // Wednesday, a Saturday from the weekday list, and a Thursday that is neither.
+    expect(result.current.isNonWorkingDayLocal(new Date(2024, 5, 12))).toBe(true);
+    expect(result.current.isNonWorkingDayLocal(new Date(2024, 5, 15))).toBe(true);
+    expect(result.current.isNonWorkingDayLocal(new Date(2024, 5, 13))).toBe(false);
+  });
+
+  it('does not shade a day the reported days key to the day before it', async () => {
+    stubApi({ nonWorkingDays: collection([{ date: '2024-06-11' }]) });
+
+    const { result } = renderHook(() => useCalendarEvents({
+      projectId: PROJECT_ID,
+      startDate: WINDOW_START,
+      endDate: WINDOW_END,
+    }), { wrapper: Wrapper });
+
+    await waitFor(() => expect(result.current.nonWorkingDays).toHaveLength(1));
+
+    // The band keys the 12th by the local date it shows, so a day keyed to the 11th shades
+    // the 11th and leaves the 12th worked — the read a UTC key gets wrong east of Greenwich,
+    // where this local midnight keys to the 11th as well.
+    expect(result.current.isNonWorkingDayLocal(new Date(2024, 5, 12))).toBe(false);
+    expect(result.current.isNonWorkingDayLocal(new Date(2024, 5, 11))).toBe(true);
   });
 
   it('reports how many results the calendar did not show', async () => {

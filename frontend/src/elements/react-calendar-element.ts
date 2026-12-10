@@ -27,6 +27,8 @@
 
 import { createElement } from 'react';
 import { CalendarView } from '../react/planning/calendar/CalendarView';
+import { CALENDAR_LAYOUT_CSS, CALENDAR_LAYOUT_STYLE_ID } from '../react/planning/calendar/calendarLayoutStyles';
+import { PAGE_CHROME_CSS, PAGE_CHROME_STYLE_ID } from '../react/planning/chrome/chromeStyles';
 import { defineReactElement, readJsonStringAttribute } from './react-element-base';
 
 interface CalendarElementProps {
@@ -49,6 +51,14 @@ interface CalendarElementProps {
 // managed here: the base adds it on connect, removes it on disconnect, and counts owners so two calendars on
 // one page cannot remove it from under each other.
 //
+// The page layout the Angular component's scoped sheet used to supply is installed by this host instead: the
+// layout rules that sheet held are declared with the page class below, and the base puts them in the document
+// before the first render, so the calendar has a height to measure itself against.
+//
+// The chrome's shared sheet is installed here for the same reason: the breadcrumb's rules are an Angular
+// component's `styleUrls` and reach no React mount, so the host installs them, once per document for both
+// planning views.
+//
 // No provider and no toast wraps the view: the base already supplies the error boundary, the mount's own
 // query client and the page context, and the view renders its own toast inside. No `calendar` prop is
 // passed either -- production always renders the real calendar, and that knob exists for the chrome's own
@@ -56,6 +66,10 @@ interface CalendarElementProps {
 defineReactElement<CalendarElementProps>({
   tag: 'op-react-calendar-view',
   bodyClasses: ['router--calendar'],
+  styleSheets: [
+    { id: CALENDAR_LAYOUT_STYLE_ID, css: CALENDAR_LAYOUT_CSS },
+    { id: PAGE_CHROME_STYLE_ID, css: PAGE_CHROME_CSS },
+  ],
   readProps: (element) => ({ queryId: readJsonStringAttribute(element, 'data-query-id') }),
   render: (props) => createElement(CalendarView, { queryId: props.queryId }),
 });

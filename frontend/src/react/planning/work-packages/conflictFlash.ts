@@ -26,6 +26,7 @@
 //++
 
 import { renderStreamMessage } from '@hotwired/turbo';
+import { conflictFlashPath } from '../api/endpoints';
 import { isHalApiError } from '../api/errors';
 
 /*
@@ -42,9 +43,6 @@ import { isHalApiError } from '../api/errors';
 
 /** The error identifier the API answers a write refused for a conflicting modification with. */
 export const UPDATE_CONFLICT_IDENTIFIER = 'urn:openproject-org:api:v3:errors:UpdateConflict';
-
-/** The action that renders the conflict banner, as `config/routes.rb` declares it. */
-export const CONFLICT_FLASH_PATH = '/work_packages/show_conflict_flash_message';
 
 /** Whether a failure is the API refusing the write because the document changed under it. */
 export function isUpdateConflict(error:unknown):boolean {
@@ -64,7 +62,7 @@ export async function showConflictFlash():Promise<boolean> {
   const base = window.appBasePath ?? '';
 
   try {
-    const response = await fetch(`${base}${CONFLICT_FLASH_PATH}?scheme=danger`, {
+    const response = await fetch(`${base}${conflictFlashPath()}?scheme=danger`, {
       headers: { Accept: 'text/vnd.turbo-stream.html' },
       credentials: 'same-origin',
     });

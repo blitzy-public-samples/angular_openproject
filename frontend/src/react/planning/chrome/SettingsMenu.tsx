@@ -28,7 +28,7 @@
 import {
   useCallback, useEffect, useRef, useState,
 } from 'react';
-import type { CSSProperties, ReactElement } from 'react';
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactElement } from 'react';
 import { apiFetch } from '../api/client';
 import { queryPath } from '../api/endpoints';
 import { findLink } from '../api/hal';
@@ -205,8 +205,12 @@ export function SettingsMenu({
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [sharingDialogOpen, setSharingDialogOpen] = useState(false);
 
+  /** The entry the keyboard is on: the one carrying `tabIndex` 0, and the one an arrow key moves from. */
+  const [activeIndex, setActiveIndex] = useState(0);
+
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const entryRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const abortRef = useRef<AbortController | null>(null);
 
   /** Whether a write this menu started is still running, so a second press cannot start another one. */
@@ -227,6 +231,30 @@ export function SettingsMenu({
       triggerRef.current?.focus();
     }
   }, []);
+
+  /**
+   * Move the keyboard to the entry at `index`, wrapping at either end of the menu.
+   *
+   * The roving `tabIndex` below is read from the same index, so the entry the keyboard landed on is the
+   * only one the menu keeps in the page's tab order, and the one Tab reaches next time the menu opens.
+   */
+  const focusEntry = useCallback((index:number, count:number):void => {
+    const next = (index + count) % count;
+
+    setActiveIndex(next);
+    entryRefs.current[next]?.focus();
+  }, []);
+
+  // Opening the menu moves focus onto its first entry, so a keyboard user lands on the actions instead of
+  // having to tab through a list they cannot see. Escape then hands focus back to the trigger.
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+
+    setActiveIndex(0);
+    entryRefs.current[0]?.focus();
+  }, [open]);
 
   // A menu closes on a press outside it and on Escape, and Escape hands focus back to the trigger.
   useEffect(() => {
@@ -405,6 +433,76 @@ export function SettingsMenu({
     setSharingDialogOpen(true);
   };
 
+  /**
+   * Press an entry: the one action a click and the key that presses it share.
+   *
+   * An entry closed to this user is still pressable, and pressing it reports that the action is closed
+   * rather than removing the entry or disabling the press: the recorded spec clicks the `inactive` entry
+   * and expects no dialog afterwards.
+   */
+  const press = (entry:MenuEntry):void => {
+    if (entry.inactive) {
+      return;
+    }
+
+    entry.activate();
+  };
+
+  /**
+   * The keyboard the menu's roles promise: the arrows walk the entries and wrap at either end, Home and End
+   * jump to the ends, and Tab closes the menu so the tab order continues on the page it was opened from.
+   *
+   * These keys belong to the open menu, so the view behind it must not react to the same press — the reason
+   * Escape is stopped in the document listener below. Escape itself is left to that listener, which closes
+   * the menu and hands focus back to the trigger.
+   */
+  const handleMenuKeyDown = (event:ReactKeyboardEvent<HTMLUListElement>, count:number):void => {
+    switch (event.key) {
+      case 'ArrowDown':
+        event.preventDefault();
+        event.stopPropagation();
+        focusEntry(activeIndex + 1, count);
+        break;
+      case 'ArrowUp':
+        event.preventDefault();
+        event.stopPropagation();
+        focusEntry(activeIndex - 1, count);
+        break;
+      case 'Home':
+        event.preventDefault();
+        event.stopPropagation();
+        focusEntry(0, count);
+        break;
+      case 'End':
+        event.preventDefault();
+        event.stopPropagation();
+        focusEntry(count - 1, count);
+        break;
+      case 'Tab':
+        closeMenu();
+        break;
+      default:
+        break;
+    }
+  };
+
+  /**
+   * Press the focused entry with the keys a button answers.
+   *
+   * A button raises a click of its own on Enter and Space, so the press is answered here and the event's
+   * default prevented: the entry is activated exactly once and through the same guard a click runs, which
+   * is what lets a keyboard user land on an `inactive` entry and have nothing happen.
+   */
+  const handleEntryKeyDown = (event:ReactKeyboardEvent<HTMLButtonElement>, entry:MenuEntry):void => {
+    if (event.key !== 'Enter' && event.key !== ' ') {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    press(entry);
+  };
+
   // Nothing at all for a user who may not change the view: the planner shows no settings button without
   // the update permission, and a placeholder would put a dead control on the page instead.
   if (!canUpdateQuery) {
@@ -431,7 +529,10 @@ export function SettingsMenu({
       key: 'save-as', label: t(SAVE_AS_KEY), icon: 'icon-save', inactive: false, activate: openSaveDialog,
     },
     {
-      key: 'rename', label: t(RENAME_KEY), icon: 'icon-edit', inactive: false, activate: rename,
+      // Renaming writes the new name to the stored query, so an entry without one is closed — the state the
+      // replaced menu's own `!query.id` test produced. The permission half of that test has already removed
+      // the whole button, which is why only the query itself is left to read here.
+      key: 'rename', label: t(RENAME_KEY), icon: 'icon-edit', inactive: !isPersistedQuery(query), activate: rename,
     },
     {
       key: 'delete', label: t(DELETE_KEY), icon: 'icon-delete', inactive: !deleteAllowed, activate: remove,
@@ -447,6 +548,10 @@ export function SettingsMenu({
       activate: share,
     });
   }
+
+  // Exactly one entry is in the page's tab order: the one the keyboard is on, or the first entry while the
+  // index the menu remembers is past the end of a list that has since grown shorter.
+  const rovingIndex = activeIndex < entries.length ? activeIndex : 0;
 
   return (
     <>
@@ -466,24 +571,29 @@ export function SettingsMenu({
 
       {open && (
         <div ref={menuRef} id={MENU_ID} className={MENU_CLASSES} style={MENU_STYLE}>
-          <ul className={MENU_LIST_CLASSES} role="menu" aria-label={t(MORE_ACTIONS_KEY)}>
-            {entries.map((entry) => (
+          <ul
+            className={MENU_LIST_CLASSES}
+            role="menu"
+            aria-label={t(MORE_ACTIONS_KEY)}
+            onKeyDown={(event) => handleMenuKeyDown(event, entries.length)}
+          >
+            {/* An entry is the element the replaced context menu renders for an item with no address — a
+                `button` — which is what `op-context-menu.html` produces whenever an item carries no `href`
+                and what the sharing spec presses (`click_button "Subscribe to calendar"`). The `.menu-item`
+                class the settings-menu page object's `choose` reads, the dropdown classes both
+                implementations share and the menu's own keyboard contract are unchanged. */}
+            {entries.map((entry, index) => (
               <li key={entry.key} role="none">
                 <button
+                  ref={(node) => { entryRefs.current[index] = node; }}
                   type="button"
                   role="menuitem"
                   className={entry.inactive ? MENU_ITEM_INACTIVE_CLASSES : MENU_ITEM_CLASSES}
                   aria-disabled={entry.inactive}
-                  onClick={() => {
-                    // An entry closed to this user is still pressable, and pressing it reports that the
-                    // action is closed rather than removing the entry or disabling the press: the recorded
-                    // spec clicks the `inactive` entry and expects no dialog afterwards.
-                    if (entry.inactive) {
-                      return;
-                    }
-
-                    entry.activate();
-                  }}
+                  tabIndex={index === rovingIndex ? 0 : -1}
+                  onClick={() => press(entry)}
+                  onFocus={() => setActiveIndex(index)}
+                  onKeyDown={(event) => handleEntryKeyDown(event, entry)}
                 >
                   <span className={`${MENU_ITEM_ICON_CLASSES} ${entry.icon}`} aria-hidden="true" />
                   {/* The label is a text child, so a translated title is never parsed as markup. */}

@@ -52,9 +52,26 @@ export interface ReactElementHostContext {
 }
 
 /**
+ * One stylesheet a definition needs in the document, identified by the id its
+ * `<style>` element carries.
+ */
+export interface StyleSheetDefinition {
+  /**
+   * The document id of the `<style>` element, e.g. `op-react-calendar-view-layout`.
+   * It is what makes installing the sheet idempotent.
+   */
+  readonly id:string;
+
+  /**
+   * The rules, as CSS text.
+   */
+  readonly css:string;
+}
+
+/**
  * Everything one custom element host needs: the tag it is registered under, the
- * body classes its predecessor added, and the two per-view steps of parsing the
- * element's attributes and rendering the view.
+ * body classes and stylesheets its predecessor's page needed, and the two
+ * per-view steps of parsing the element's attributes and rendering the view.
  */
 export interface ReactElementDefinition<Props> {
   /**
@@ -68,6 +85,16 @@ export interface ReactElementDefinition<Props> {
    * class stays until the last mounted element that added it disconnects.
    */
   readonly bodyClasses?:readonly string[];
+
+  /**
+   * Stylesheets the view cannot render without, installed on the first connect.
+   *
+   * A sheet is installed once per document and stays for the page's lifetime: it
+   * replaces rules that used to arrive in the page's global stylesheet bundle, so
+   * it is page state rather than mount state, and a Turbo visit back to the view
+   * reuses the sheet already in the document instead of parsing it again.
+   */
+  readonly styleSheets?:readonly StyleSheetDefinition[];
 
   /**
    * Turn the element's attributes into the view's props. Called once per mount.
@@ -132,6 +159,30 @@ function removeBodyClass(bodyClass:string):void {
 
   bodyClassOwners.delete(bodyClass);
   document.body.classList.remove(bodyClass);
+}
+
+/**
+ * Install one stylesheet in the document, unless it is already there.
+ *
+ * The sheet is recognised by its id, so a second element of the same tag, a
+ * second module evaluation or a later Turbo visit all find the element present
+ * and leave it alone. It goes in `document.head` rather than in the element
+ * because the rules it carries lay out the page the view lives in, and it is
+ * never removed on disconnect: it holds what the page-wide bundle used to hold,
+ * so it belongs to the document, not to one mount. A `<style>` element is an
+ * inline style, which `style-src` already permits, so it needs no nonce and no
+ * policy source of its own.
+ */
+function installStyleSheet(styleSheet:StyleSheetDefinition):void {
+  if (document.getElementById(styleSheet.id)) {
+    return;
+  }
+
+  const style = document.createElement('style');
+
+  style.id = styleSheet.id;
+  style.textContent = styleSheet.css;
+  document.head.appendChild(style);
 }
 
 /**
@@ -213,10 +264,15 @@ export function queryClientOf(element:Element):QueryClient|undefined {
  * existing sass classes, Primer markup and FullCalendar's injected styles have to
  * reach it, and the Rails call site's own classes on the element must keep
  * applying.
+ *
+ * A definition that names stylesheets gets them installed in `document.head`
+ * before the first render, which is how a view receives the page-layout rules its
+ * Angular predecessor's component-scoped sheet supplied.
  */
 export function defineReactElement<Props>(definition:ReactElementDefinition<Props>):void {
   const { tag } = definition;
   const bodyClasses = definition.bodyClasses ?? [];
+  const styleSheets = definition.styleSheets ?? [];
 
   if (customElements.get(tag)) {
     return;
@@ -237,6 +293,10 @@ export function defineReactElement<Props>(definition:ReactElementDefinition<Prop
       }
 
       const mountNode = this.mountNode ?? this.appendMountNode();
+
+      // Before the first render, so the rules the view lays itself out with are in
+      // the document by the time it measures the page.
+      styleSheets.forEach((styleSheet) => installStyleSheet(styleSheet));
 
       bodyClasses.forEach((bodyClass) => addBodyClass(bodyClass));
 

@@ -35,6 +35,7 @@ import {
 import type { Mock } from 'vitest';
 
 import { ToastProvider } from '../components/Toast';
+import { duplicatePath, moveToProjectPath, timeEntryDialogPath } from '../api/endpoints';
 import type { PlannerCalendarWorkPackage } from './Planner';
 import {
   ARE_YOU_SURE_KEY,
@@ -49,9 +50,6 @@ import {
   MOVE_TO_PROJECT_KEY,
   OPEN_DETAILS_KEY,
   WorkPackageContextMenu,
-  duplicatePath,
-  moveToProjectPath,
-  timeEntryDialogPath,
 } from './WorkPackageContextMenu';
 import type { ContextMenuServices } from './WorkPackageContextMenu';
 import type { TurboVisitOptions } from '../query/useUrlState';

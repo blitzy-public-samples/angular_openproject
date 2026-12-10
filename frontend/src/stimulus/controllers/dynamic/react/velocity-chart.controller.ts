@@ -26,6 +26,22 @@
 //++
 
 import { Controller } from '@hotwired/stimulus';
-import 'core-elements/react-velocity-chart-element';
+import { loadElementModule } from './load-element-module';
 
-export default Controller;
+/** The tag the element module registers, and the key its request is remembered under. */
+const elementTag = 'op-react-velocity-chart';
+
+/**
+ * Loads the velocity chart element on demand.
+ *
+ * The sprint report's widget names this controller on the element tag, and Stimulus loads the controller
+ * itself through its dynamic loader when the widget first names it. The chart therefore stays out of the
+ * initial bundle, and a chart page requests the chart's own chunk and nothing else.
+ */
+export default class VelocityChartElementLoader extends Controller {
+  connect():void {
+    // The specifier is a literal so the bundler keeps the element, and the view graph it pulls in, in a
+    // chunk of its own.
+    loadElementModule(elementTag, () => import('core-elements/react-velocity-chart-element'));
+  }
+}

@@ -45,6 +45,7 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import type { MockInstance } from 'vitest';
+import { PAGE_CHROME_CSS, PAGE_CHROME_STYLE_ID } from '../react/planning/chrome/chromeStyles';
 import { queryClientOf } from './react-element-base';
 import './react-team-planner-element';
 
@@ -219,11 +220,6 @@ beforeEach(() => {
   vi.stubGlobal('I18n', { locale: LOCALE, t: (key:string) => key });
 
   consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-
-  // Spec files share one browser page, so the stores the storage case asserts over are emptied here
-  // rather than trusted to arrive empty.
-  localStorage.clear();
-  sessionStorage.clear();
 });
 
 afterEach(async () => {
@@ -237,8 +233,6 @@ afterEach(async () => {
   document.body.className = '';
   window.history.replaceState({}, '', hrefBefore);
   csrfMeta.remove();
-  localStorage.clear();
-  sessionStorage.clear();
 
   consoleErrorSpy.mockRestore();
   vi.unstubAllGlobals();
@@ -371,6 +365,43 @@ describe('the class the page hangs off', () => {
   });
 });
 
+describe('the chrome stylesheet the page needs', () => {
+  // One sheet is installed per document and never removed, so a case reading the install starts from a
+  // document without it: the cases above have mounted this element already.
+  beforeEach(() => {
+    document.querySelectorAll(`#${PAGE_CHROME_STYLE_ID}`).forEach((style) => style.remove());
+  });
+
+  it('installs it once, in the head, with the breadcrumb rules scoped to this element', async () => {
+    stubNetwork();
+
+    const first = createHost();
+    const second = createHost();
+
+    connect(first);
+
+    const installed = document.getElementById(PAGE_CHROME_STYLE_ID);
+
+    expect(installed).toBeInstanceOf(HTMLStyleElement);
+    expect(installed?.parentElement).toBe(document.head);
+    expect(installed?.textContent).toBe(PAGE_CHROME_CSS);
+    // The rules the Angular breadcrumb component's scoped stylesheet held and a React mount never
+    // receives: without them the crumbs keep the user agent's markers and stack instead of running inline.
+    expect(installed?.textContent).toContain(`${TAG} .op-breadcrumbs .op-breadcrumbs--item {`);
+    expect(installed?.textContent).toContain(`${TAG} .op-breadcrumbs .op-breadcrumbs--item:after {`);
+
+    connect(second);
+
+    // A second planner on the page finds the sheet already there and adds no other.
+    expect(document.querySelectorAll(`#${PAGE_CHROME_STYLE_ID}`)).toHaveLength(1);
+
+    await disconnect(first, second);
+
+    // The rules are page state rather than mount state, so a disconnect leaves them in place.
+    expect(document.getElementById(PAGE_CHROME_STYLE_ID)).toBe(installed);
+  });
+});
+
 describe('disconnecting', () => {
   it('unmounts the view and releases the client the mount owned', async () => {
     stubNetwork();
@@ -457,7 +488,10 @@ describe('two planners on one page', () => {
 describe('the browser state it leaves', () => {
   it('writes nothing into local or session storage', async () => {
     stubNetwork();
-
+    // Spec files share one browser page, so the assertion is that one mount and its teardown add
+    // nothing to either store, not that an earlier file left no entry behind.
+    const localBefore = localStorage.length;
+    const sessionBefore = sessionStorage.length;
     const element = createHost();
 
     connect(element);
@@ -466,10 +500,10 @@ describe('the browser state it leaves', () => {
 
     await disconnect(element);
 
-    // Neither store holds a credential, a cached resource or a page state: what the view needs it reads
+    // Neither store gains a credential, a cached resource or a page state: what the view needs it reads
     // from the page and from the API, freshly, on every mount.
-    expect(localStorage.length).toBe(0);
-    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(localBefore);
+    expect(sessionStorage.length).toBe(sessionBefore);
   });
 });
 

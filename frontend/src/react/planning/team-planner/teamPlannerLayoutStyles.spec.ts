@@ -1,0 +1,216 @@
+//-- copyright
+// OpenProject is an open source project management software.
+// Copyright (C) the OpenProject GmbH
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License version 3.
+//
+// OpenProject is a fork of ChiliProject, which is a fork of Redmine. The copyright follows:
+// Copyright (C) 2006-2013 Jean-Philippe Lang
+// Copyright (C) 2010-2013 the ChiliProject Team
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+// See COPYRIGHT and LICENSE files for more details.
+//++
+
+import { describe, expect, it } from 'vitest';
+import { TEAM_PLANNER_LAYOUT_CSS, TEAM_PLANNER_LAYOUT_STYLE_ID } from './teamPlannerLayoutStyles';
+
+// The sheet the Team Planner host installs stands in for the Angular component's scoped sheet and the
+// work package card sheet it carried, and the scoping it carries is what makes that trade safe: every
+// rule reaches the React element and nothing reaches the Angular `opce-team-planner-view` element, which
+// stays registered so the page can be moved back by one tag edit. Most cases read the exported text,
+// because the text is the artefact that was copied and the two properties that matter -- its scope and
+// its load-bearing declarations -- are properties of that text. The last one mounts the element instead,
+// so the sheet is shown to reach the browser and not only to say the right thing.
+
+const HOST_TAG = 'op-react-team-planner-view';
+const ANGULAR_TAG = 'opce-team-planner-view';
+
+interface StyleRule {
+  readonly selector:string;
+  readonly declarations:string;
+  readonly inMediaBlock:boolean;
+}
+
+/**
+ * The index of the brace that closes the block opened at `openIndex`.
+ */
+function matchingBraceIndex(css:string, openIndex:number):number {
+  let depth = 0;
+
+  for (let index = openIndex; index < css.length; index += 1) {
+    if (css[index] === '{') {
+      depth += 1;
+    } else if (css[index] === '}') {
+      depth -= 1;
+
+      if (depth === 0) {
+        return index;
+      }
+    }
+  }
+
+  throw new Error(`The rule opened at ${openIndex} is never closed.`);
+}
+
+/**
+ * Every rule of a stylesheet, with the rules of a media block reported as such.
+ *
+ * The compiled sheet nests no rule inside another, so each `{` opens either a media block or a rule and
+ * the prelude in front of it says which. A media block is recursed into, because what its rules have to
+ * satisfy is the same scope requirement as the top-level ones.
+ */
+function styleRules(css:string, inMediaBlock = false):StyleRule[] {
+  const rules:StyleRule[] = [];
+  let index = 0;
+
+  while (index < css.length) {
+    const openIndex = css.indexOf('{', index);
+
+    if (openIndex === -1) {
+      break;
+    }
+
+    const prelude = css.slice(index, openIndex).trim();
+    const closeIndex = matchingBraceIndex(css, openIndex);
+    const body = css.slice(openIndex + 1, closeIndex);
+
+    if (prelude.startsWith('@')) {
+      rules.push(...styleRules(body, true));
+    } else {
+      prelude.split(',').forEach((selector) => {
+        rules.push({ selector: selector.trim(), declarations: body, inMediaBlock });
+      });
+    }
+
+    index = closeIndex + 1;
+  }
+
+  return rules;
+}
+
+const rules = styleRules(TEAM_PLANNER_LAYOUT_CSS);
+
+/**
+ * The declared properties of one rule, as the sheet writes them.
+ */
+function declarationsFor(selector:string):string {
+  const rule = rules.find((candidate) => candidate.selector === selector);
+
+  expect(rule, `the sheet declares no rule for "${selector}"`).toBeDefined();
+
+  return rule?.declarations ?? '';
+}
+
+/**
+ * The selectors of a set of rules that do not reach the React element.
+ */
+function unscopedSelectorsOf(subset:StyleRule[]):string[] {
+  return subset
+    .map((rule) => rule.selector)
+    .filter((selector) => !selector.startsWith(HOST_TAG));
+}
+
+describe('team planner layout stylesheet', () => {
+  it('is installed under the documented element id', () => {
+    expect(TEAM_PLANNER_LAYOUT_STYLE_ID).toBe('op-react-team-planner-view-layout');
+  });
+
+  it('scopes every rule to the React team planner element', () => {
+    expect(rules.length).toBe(55);
+    expect(unscopedSelectorsOf(rules)).toEqual([]);
+  });
+
+  it('carries no media block, as the component sheet it replaces carried none', () => {
+    expect(rules.filter((rule) => rule.inMediaBlock)).toEqual([]);
+    expect(TEAM_PLANNER_LAYOUT_CSS).not.toContain('@media');
+  });
+
+  it('names neither the Angular team planner element nor any other opce- element', () => {
+    expect(TEAM_PLANNER_LAYOUT_CSS).not.toContain(ANGULAR_TAG);
+    expect(rules.map((rule) => rule.selector).filter((selector) => selector.includes('opce-'))).toEqual([]);
+  });
+
+  it('gives the host element and its mount node the height of the page area', () => {
+    const host = declarationsFor(HOST_TAG);
+    const mountNode = declarationsFor(`${HOST_TAG} > div`);
+
+    // An element no user-agent sheet knows is `display: inline` and has no box of its own.
+    expect(host).toMatch(/display:\s*block/);
+    expect(host).toMatch(/height:\s*100%/);
+    expect(mountNode).toMatch(/height:\s*100%/);
+  });
+
+  it('lays the planner out in the grid its component sheet declared', () => {
+    const planner = declarationsFor(`${HOST_TAG} .op-team-planner`);
+
+    expect(planner).toMatch(/display:\s*grid/);
+    expect(planner).toMatch(/grid-template-columns:\s*auto 1fr/);
+    expect(planner).toMatch(/grid-template-rows:\s*55px 1fr/);
+    expect(planner).toMatch(/height:\s*100%/);
+    expect(planner).toMatch(/overflow:\s*hidden/);
+  });
+
+  it('keeps an assignee lane tall enough to hold its cards', () => {
+    expect(declarationsFor(`${HOST_TAG} .fc-timeline-lane-frame`)).toMatch(/min-height:\s*88px/);
+  });
+
+  it('carries the work package card block the planner draws its cards with', () => {
+    const card = declarationsFor(`${HOST_TAG} .op-wp-single-card`);
+
+    expect(card).toMatch(/display:\s*flex/);
+    expect(card).toMatch(/background:\s*var\(--op-wp-single-card-bg-color\)/);
+  });
+
+  it('applies those declarations to a mounted element in this browser', () => {
+    // The point of installing the sheet rather than shipping it globally is that the rules reach a
+    // custom element the browser knows nothing about, so the last case of this file measures the
+    // element instead of reading the text.
+    const style = document.createElement('style');
+    const host = document.createElement(HOST_TAG);
+    const mountNode = document.createElement('div');
+    const planner = document.createElement('div');
+    const lane = document.createElement('div');
+
+    style.id = TEAM_PLANNER_LAYOUT_STYLE_ID;
+    style.textContent = TEAM_PLANNER_LAYOUT_CSS;
+    planner.className = 'op-team-planner';
+    lane.className = 'fc-timeline-lane-frame';
+    mountNode.append(planner);
+    planner.append(lane);
+    host.append(mountNode);
+
+    document.head.append(style);
+    document.body.append(host);
+
+    try {
+      expect(getComputedStyle(host).display).toBe('block');
+      expect(getComputedStyle(planner).display).toBe('grid');
+
+      // The header row the sheet declares, above the timeline row the page's height fills.
+      const gridRows = getComputedStyle(planner).gridTemplateRows.split(' ');
+
+      expect(gridRows).toHaveLength(2);
+      expect(gridRows[0]).toBe('55px');
+
+      // The state the missing rules produced: a card lane collapsed onto its own content.
+      expect(getComputedStyle(lane).minHeight).toBe('88px');
+    } finally {
+      host.remove();
+      style.remove();
+    }
+  });
+});

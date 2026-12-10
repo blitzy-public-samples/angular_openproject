@@ -236,7 +236,7 @@ the baseline and the post-switch run in section 5.
 | B2 | `resource-timeline` licence | `npm view`; `plannerOptions.ts:395` | `SEE LICENSE…`; GPL key |
 | B3 | 5.11.5 beside 6.1.22 plugins | `npm ls`; grep over `react/planning` | both 5.11.5; 0 references |
 | B4 | React 19 inside peers | `npm view … peerDependencies` | `^19.0.0`, and `^18 \|\| ^19` |
-| B5 | the endpoint paths | `api/endpoints.ts`; 3 e2e specs | 22 builders, all driven live |
+| B5 | the endpoint paths | `api/endpoints.ts`; 3 e2e specs | 21 builders, each with its Angular origin; inventory below |
 | B6 | no Angular route | `grep -n 'RouterModule\|Routes'` | no match (exit 1) |
 | B7 | locale keys, inferred, corrected | 19 `*js-en.yml`; flatten script | 65 of 65 defined |
 | B8 | opening a work package, inferred, corrected | `useUrlState.ts:158`; Angular `:324` | the same Turbo frame visit |
@@ -264,25 +264,70 @@ calls `render('#turnstile-container', { sitekey: 'A', … })`, the token travels
 `Recaptcha::Entry` reaches version 99. `window.onloadTurnstileCallback` is therefore the function the loader
 addresses, and the widget renders once.
 
-**B5, in detail.** The URL producers in `frontend/src/react/planning/api/endpoints.ts` cover these paths; each was
-confirmed by a passing end-to-end example that drives it through Rails.
+**B5, in detail.** `frontend/src/react/planning/api/endpoints.ts` is the only producer of URLs in the React
+planning tree, and the list below is the whole of it: one row per exported builder, with the method its caller uses,
+the address it produces and the Angular origin that address is traced from. `endpoints.spec.ts` pins the runtime
+export set in `EXPORTED_NAMES` and every address in `API_PATH_CASES`/`PAGE_PATH_CASES`, so a builder added, renamed,
+removed or re-encoded fails the suite. The table restates those rows for a reader rather than being read by the spec,
+so a row whose builder is gone cannot survive a green run. `urlClosure.spec.ts` is the second, static half of the
+closure §0.10.2 step 2 asks for: it walks every shipped module from the five element hosts and fails on any module
+other than `api/endpoints.ts` that composes a URL — a literal at the API root, an app-relative path of two or more
+segments, or any use of the module's exported `API_V3_BASE`. Every address is rooted at `/api/v3` except the four
+Rails page routes, which are app-relative: a caller prefixes `window.appBasePath` itself.
 
-```text
-GET   /api/v3/queries/:id          POST  /api/v3/queries/form      POST /api/v3/views/:type
-GET   /api/v3/queries/default      GET   /api/v3/configuration     GET  /api/v3/capabilities
-GET   /api/v3/work_packages        POST  /api/v3/work_packages/:id/form
-PATCH /api/v3/work_packages/:id    GET   /api/v3/work_packages/schemas/:id
-GET   /api/v3/days/week            GET   /api/v3/days/non_working
-GET   /api/v3/principals           GET   /api/v3/users             GET  /api/v3/statuses
-GET   /api/v3/meetings             the query's own icalUrl action link
-```
+| Builder | Method | Address | Angular origin |
+|---|---|---|---|
+| `queryPath()` | GET (query load), DELETE (settings menu) | `/api/v3/queries/:id` | `apiV3Service.queries.find({pageSize:0}, queryId)`, `op-work-packages-calendar.service.ts:214` |
+| `defaultQueryPath()` | GET | `/api/v3/queries/default`, or `/api/v3/projects/:identifier/queries/default` | the same service's initial-query branch |
+| `queryFormPath()` | POST | `/api/v3/queries/form` | the saved-query form the Angular settings menu opens and posts (`apiv3-query-paths.ts`) |
+| `queryFiltersPath()` | GET | `/api/v3/queries/filters/:id` only — the API publishes no collection of filter instances, one instance per id | the filter-instance hrefs the API publishes in the query form's `filtersSchemas` and in each filter's `_links.filter`, read by `QueryFilterInstanceResource` |
+| `queryOperatorsPath()` | GET | `/api/v3/queries/operators/:operator` only — the API publishes no collection of operators, one operator per id | the operator hrefs in a filter instance's `_links.operator` and in its schema's operator dependencies |
+| `viewsPath()` | POST | `/api/v3/views/:type` | `WorkPackagesQueryViewService#create` → `apiV3Service.views.post` (`wp-query-view.service.ts:39-63`, `apiv3-views-paths.ts:45-60`) |
+| `projectsPath()` | GET | `/api/v3/projects` | `SearchableProjectListService#fetchProjects` over `apiV3Service.projects.path` (`searchable-project-list.service.ts:369`, `api-v3.service.ts:153-154`) |
+| `workPackagesPath()` | GET | `/api/v3/work_packages`, or `/api/v3/projects/:id/work_packages` | the calendar query load and the planner's add-existing search (`op-work-packages-calendar.service.ts`, `add-existing-pane.component.ts`) |
+| `workPackageFormPath()` | POST | `/api/v3/work_packages/:id/form` | `updateForm()` through `$links.update` (`resource-changeset.ts:181-207`) |
+| `workPackagePath()` | PATCH (date change), DELETE (context menu) | `/api/v3/work_packages/:id` | the changeset save path; the work package delete action `WorkPackageViewContextMenu` performed |
+| `workPackageSchemaPath()` | GET | `/api/v3/work_packages/schemas/:id` | the changeset's schema loading |
+| `weekDaysPath()` | GET | `/api/v3/days/week` | the weekday service |
+| `nonWorkingDaysPath()` | GET | `/api/v3/days/non_working` | the day resource service, `op-calendar.service.ts:applyNonWorkingDay` |
+| `capabilitiesPath()` | GET | `/api/v3/capabilities` | `CapabilitiesResourceService#fetchCapabilities`, `team-planner.component.ts:100-258` |
+| `principalsPath()` | GET | `/api/v3/principals` | the assignee autocompleter the planner hosts (`add-assignee.component.*`) |
+| `meetingsPath()` | GET | `/api/v3/meetings` | `wp-calendar.component.ts:193-206` |
+| `icalUrlRequest()` | POST | the query's published `icalUrl` href | `apiv3-queries-paths.ts:144-146`, `query-get-ical-url.modal.ts:116-132` |
+| `timeEntryDialogPath()` | GET, `text/vnd.turbo-stream.html` | `/work_packages/:id/time_entries/dialog` | the work package's `logTime` action in `WorkPackageViewContextMenu`; Rails route `modules/costs/config/routes.rb` |
+| `moveToProjectPath()` | GET, full page load | `/work_packages/:id/move/new` | the same menu's move item; the member `resource :move` of `config/routes.rb` |
+| `duplicatePath()` | GET, full page load | `/work_packages/:id/copy` | the same menu's duplicate item, `pathHelper.workPackageCopyPath`; the member `"/copy"` of `config/routes.rb` |
+| `conflictFlashPath()` | GET, `text/vnd.turbo-stream.html` | `/work_packages/show_conflict_flash_message` | `work-package-notification.service.ts:56`; the collection action of `config/routes.rb` |
 
-`configuration`, `capabilities` and `views` are the three reaches that go beyond the plan's inventory, and each
-has an Angular origin: `ConfigurationService` in `op-calendar.service.ts:35-83`, `CapabilitiesResourceService` in
-`team-planner.component.ts:100-258`, and the saved-query create that files a query under one module's view list.
-`usersPath` is exported and covered by `endpoints.spec.ts` but has no non-spec caller — the add-assignee pane uses
-`principalsPath` (`AddAssignee.tsx:561`, `TeamPlannerView.tsx:593`), which is the resource the replaced Angular
-component searched.
+Four reaches are absent from that table because the module does not compose them: the API publishes their addresses
+in the documents the tree already reads. They are the query form's own `update`/create link that a save posts to, the
+query's `icalUrl` action (which `icalUrlRequest()` hands back unchanged, expanding a template only when one arrives),
+`GET /api/v3/queries/filter_instance_schemas/:id` and the `priorities` collection an allowed-values link points at.
+Each arrives as a published href and `sameOriginHref()` validates it before it is followed, so a request cannot travel
+to an address off this origin and no literal is needed for any of them.
+
+**(a) The two form endpoints are POST, not GET.** `queryFormPath()` and `workPackageFormPath()` are POSTed, where
+§0.14.2 rows 3 and 6 say `GET`, because the Rails routes answer `post` only and a GET answers 405
+(`create_form_api`/`update_form_api`, `UpdateFormAPI`). The code follows the server: the rows and the code cannot both
+hold, and a GET would break both write paths.
+
+**(b) Eleven addresses beyond the plan's fourteen rows, each with an Angular origin.** Seven API families —
+`projects`, `capabilities`, `views`, `queries/filters`, `queries/operators`, `queries/filter_instance_schemas` and
+`priorities` — and the four Rails page routes above. Five of the seven are now produced by the module
+(`projectsPath()`, `queryFiltersPath()`, `queryOperatorsPath()` beside the `viewsPath()` and `capabilitiesPath()` it
+already produced), two are followed from published hrefs, and all four page routes are produced by it. The closure
+therefore holds against the module, and this record grows with it rather than the module being cut back to the
+plan's fourteen rows, which is what §0.10.1 constraint 6 asks for: it forbids an endpoint the Angular views did not
+already call, and every row above names the Angular call it comes from.
+
+**(c) Three builders are removed.** `configurationPath()`, `usersPath()` and `statusesPath()` had no shipped caller.
+Nothing reads `/api/v3/configuration`: `timeZone`, `dayHeaderContent` and `firstDay` are optional inputs no caller
+supplies, so the calendar keeps FullCalendar's own zone and header text, the planner the locale pack's first day and
+the charts the locale's `L`/`L LT` spellings — and the four doc comments that claimed the views read
+`configurationPath()` now say so. The add-assignee pane searches `principalsPath()` (`AddAssignee.tsx:561`,
+`TeamPlannerView.tsx:593`), not `/api/v3/users`. The planner reads a work package's status off the embedded document
+(`Planner.tsx:1045`), not the `/api/v3/statuses` collection the Angular planner resolved
+(`team-planner.component.ts:743`), so §0.14.2 row 12 has no reach and its premise is recorded here instead.
 
 **B7, in detail (corrected).** The keys are not in `frontend/src/locales/`, which holds only `.gitkeep` and
 `README.md`, and not in `config/locales/js-en.yml`. They are merged from the module files:
@@ -438,15 +483,22 @@ work does not touch, and the environment publishes exactly that count for the un
 states it ("zero errors") is therefore not met by the branch, and it cannot be met without editing 174 unrelated
 Angular files.
 
-**Three stylesheets were edited beyond the plan's file list.** The change set against `084d8d62645` contains
-`frontend/src/global_styles/content/modules/_calendar.sass` (added), `_index.sass` (modified to import it) and
-`_team_planner.sass` (modified). They carry the layout rules the React hosts need — without them the calendar's
-grid measures zero height and the planner's card actions row stays in the flow — and they are the one place this
-work departs from the plan's enumerated paths.
+**The layout rules moved off the plan's unlisted stylesheets.** `_calendar.sass` is deleted again, and
+`frontend/src/global_styles/content/modules/_index.sass` and `_team_planner.sass` are back to their pre-change
+text, because none of those three paths is in the plan's file list. What they carried is kept — without it the
+calendar's grid measures zero height and the planner's card actions row stays in the flow — as
+`frontend/src/react/planning/calendar/calendarLayoutStyles.ts` and
+`frontend/src/react/planning/team-planner/teamPlannerLayoutStyles.ts`, inside the plan's enumerated
+`frontend/src/react/planning/**` pattern, which the two element hosts install in the document before their first
+render. The change set therefore names no path outside the plan's enumerated paths.
 
-**Two smaller departures from the plan's inventory.** `usersPath` in `api/endpoints.ts` has no non-spec caller;
-the add-assignee pane searches `principalsPath`, the resource the replaced Angular component searched. And the
-calendar end-to-end spec does not call `Pages::Calendar#expect_title`: it uses a local `expect_toolbar_titled`
+**Three builders no shipped code called are removed from the inventory.** `usersPath` (the add-assignee pane
+searches `principalsPath`, the resource the replaced Angular component searched), `statusesPath` (the planner reads
+the status off the embedded document) and `configurationPath` (nothing reads the application configuration) are gone
+from `api/endpoints.ts` and recorded in section 4's inventory instead.
+
+**The calendar end-to-end spec asserts the toolbar title itself.** It does not call
+`Pages::Calendar#expect_title`: it uses a local `expect_toolbar_titled`
 (`react_calendar_end_to_end_spec.rb:170`) that accepts either toolbar-title branch, because which one renders
 depends on the loaded query's own `update` action, and it resizes to Friday rather than Saturday
 (`:116`), because Saturday is a non-working day in that spec's context and the work package contract refuses it.

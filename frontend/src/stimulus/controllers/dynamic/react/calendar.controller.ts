@@ -26,6 +26,22 @@
 //++
 
 import { Controller } from '@hotwired/stimulus';
-import 'core-elements/react-calendar-element';
+import { loadElementModule } from './load-element-module';
 
-export default Controller;
+/** The tag the element module registers, and the key its request is remembered under. */
+const elementTag = 'op-react-calendar-view';
+
+/**
+ * Loads the calendar element on demand.
+ *
+ * The Rails view names this controller on the element tag, and Stimulus loads the controller itself through
+ * its dynamic loader when the view first names it. Everything the calendar needs -- the element module and
+ * the React tree behind it -- therefore stays out of the initial bundle until a calendar page is opened.
+ */
+export default class CalendarElementLoader extends Controller {
+  connect():void {
+    // The specifier is a literal so the bundler keeps the element, and the view graph it pulls in, in a
+    // chunk of its own.
+    loadElementModule(elementTag, () => import('core-elements/react-calendar-element'));
+  }
+}

@@ -27,6 +27,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, ReactElement } from 'react';
+import { createPortal } from 'react-dom';
 import { apiPatch, apiPost } from '../api/client';
 import { buildQueryString, queryFormPath, sameOriginHref } from '../api/endpoints';
 import { HalApiError, HalLinkError, messageFor } from '../api/errors';
@@ -39,6 +40,7 @@ import { useMutation, useQueryClient } from '../state/QueryProvider';
 import { queryKeys } from '../state/keys';
 import { useI18n } from '../i18n/useI18n';
 import { useToast } from '../components/Toast';
+import { DIALOG_OVERLAY_CLASSES, useQueryDialogFocus } from './queryDialog';
 
 /*
  * The one write path of a saved query, and the dialog that names a new one: the
@@ -424,6 +426,10 @@ export function SaveQueryModal({
   const requestId = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
+  /** The name field, which takes focus as the dialog opens, as the replaced dialog's `onOpen` did. */
+  const nameFieldRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useQueryDialogFocus({ open, initialFocusRef: nameFieldRef });
+
   // Closing ends the dialog's lifetime: nothing typed, reported or still in flight survives it.
   useEffect(() => {
     if (open) {
@@ -448,7 +454,10 @@ export function SaveQueryModal({
   }
 
   const submit = async():Promise<void> => {
-    if (isSaving) {
+    // A blank name is not a save, and a save already running is not a second one: the replaced dialog
+    // refused both in its handler as well as on its button, so neither a stray press nor an implicit
+    // form submission can reach the API.
+    if (isSaving || name === '') {
       return;
     }
 
@@ -502,76 +511,86 @@ export function SaveQueryModal({
     }
   };
 
-  return (
-    <form
-      className="spot-modal loading-indicator--location"
-      name="modalSaveForm"
-      data-indicator-name="modal"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={MODAL_TITLE_ID}
-      aria-busy={isSaving}
-      // The server owns the validation messages: the browser must not answer an empty
-      // name with a bubble of its own before the API's own message can be shown.
-      noValidate
-      onSubmit={handleSubmit}
-      onKeyDown={handleKeyDown}
-    >
-      <h1 id={MODAL_TITLE_ID} className="spot-modal--header">{t(TITLE_KEY)}</h1>
+  // The dialog is teleported into the page-wide overlay rather than rendered where the settings menu
+  // sits: the replaced dialogs are portalled by `OpModalService` the same way, and the overlay — not
+  // the toolbar item that opens the dialog — is what carries the backdrop, the centring and the
+  // scroll containment, and keeps the dialog on screen where the toolbar item is hidden.
+  return createPortal(
+    <div className={DIALOG_OVERLAY_CLASSES}>
+      <form
+        ref={dialogRef}
+        className="spot-modal loading-indicator--location"
+        name="modalSaveForm"
+        data-indicator-name="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={MODAL_TITLE_ID}
+        aria-busy={isSaving}
+        // The server owns the validation messages: the browser must not answer an empty
+        // name with a bubble of its own before the API's own message can be shown.
+        noValidate
+        onSubmit={handleSubmit}
+        onKeyDown={handleKeyDown}
+      >
+        <h1 id={MODAL_TITLE_ID} className="spot-modal--header">{t(TITLE_KEY)}</h1>
 
-      <div className="spot-divider" />
+        <div className="spot-divider" />
 
-      <div className="spot-modal--body spot-container">
-        <div className="form--field -required">
-          <label className="form--label -bold" htmlFor={NAME_INPUT_ID}>
-            {t(NAME_LABEL_KEY)}
-          </label>
-          <div className="form--field-container">
-            <div className="form--text-field-container">
-              <input
-                id={NAME_INPUT_ID}
-                className="form--text-field"
-                type="text"
-                name={NAME_INPUT_ID}
-                value={name}
-                autoComplete="off"
-                autoFocus
-                aria-invalid={fieldError !== null}
-                aria-describedby={fieldError === null ? undefined : NAME_ERROR_ID}
-                onChange={(event) => setName(event.target.value)}
-              />
-            </div>
-          </div>
-          {fieldError === null
-            ? null
-            : (
-              <div className="form--field-errors" id={NAME_ERROR_ID}>
-                <span className="form--validation-error">{fieldError}</span>
+        <div className="spot-modal--body spot-container">
+          <div className="form--field -required">
+            <label className="form--label -bold" htmlFor={NAME_INPUT_ID}>
+              {t(NAME_LABEL_KEY)}
+            </label>
+            <div className="form--field-container">
+              <div className="form--text-field-container">
+                <input
+                  ref={nameFieldRef}
+                  id={NAME_INPUT_ID}
+                  className="form--text-field"
+                  type="text"
+                  name={NAME_INPUT_ID}
+                  value={name}
+                  autoComplete="off"
+                  autoFocus
+                  aria-invalid={fieldError !== null}
+                  aria-describedby={fieldError === null ? undefined : NAME_ERROR_ID}
+                  onChange={(event) => setName(event.target.value)}
+                />
               </div>
-            )}
+            </div>
+            {fieldError === null
+              ? null
+              : (
+                <div className="form--field-errors" id={NAME_ERROR_ID}>
+                  <span className="form--validation-error">{fieldError}</span>
+                </div>
+              )}
+          </div>
         </div>
-      </div>
 
-      <div className="spot-action-bar">
-        <div className="spot-action-bar--right">
-          <button
-            type="button"
-            className="button button_no-margin spot-modal--cancel-button spot-action-bar--action"
-            onClick={onClose}
-          >
-            {t(CANCEL_KEY)}
-          </button>
-          {/* Disabled only while a save is in flight: an empty name must reach the server so
-              that its own "Name is blank" is what the user reads. */}
-          <button
-            type="submit"
-            className="button button_no-margin -primary -with-icon icon-save spot-action-bar--action"
-            disabled={isSaving}
-          >
-            {t(SAVE_KEY)}
-          </button>
+        <div className="spot-action-bar">
+          <div className="spot-action-bar--right">
+            <button
+              type="button"
+              className="button button_no-margin spot-modal--cancel-button spot-action-bar--action"
+              onClick={onClose}
+            >
+              {t(CANCEL_KEY)}
+            </button>
+            {/* Disabled on a blank name as well as while a save runs, as the replaced dialog was
+                (`isBusy || !queryName`). A name the API refuses for another reason still reaches the
+                server, so its own message is what the user reads. */}
+            <button
+              type="submit"
+              className="button button_no-margin -primary -with-icon icon-save spot-action-bar--action"
+              disabled={isSaving || name === ''}
+            >
+              {t(SAVE_KEY)}
+            </button>
+          </div>
         </div>
-      </div>
-    </form>
+      </form>
+    </div>,
+    document.body,
   );
 }

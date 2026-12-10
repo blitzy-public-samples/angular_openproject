@@ -33,6 +33,11 @@ import type { HalLink } from './hal';
  * The only URL producer of the React planning views: every address a request
  * travels to is built here, and the endpoint list this module covers is closed.
  * A resource with no builder below is not reachable from that tree.
+ *
+ * The list is the one recorded in section 4 (assumption B5) of
+ * `docs/development/react-planning-migration-run-report.md`, one row per builder with
+ * the method the caller uses, the address and the Angular origin, so the closure can be
+ * checked against a record rather than against this file alone.
  */
 
 export const API_V3_BASE = '/api/v3';
@@ -152,6 +157,39 @@ export function queryFormPath():string {
 }
 
 /**
+ * `GET /api/v3/queries/filters/:id` — one query filter instance.
+ *
+ * Those addresses are the API's own: each filter instance a query carries names itself in `_links.filter`, and
+ * the query form renders one schema per filter with the same href
+ * (`_embedded.schema._embedded.filtersSchemas[]._links.filter`), which is what the replaced filter panel followed
+ * through `QueryFilterInstanceResource`. The React filter row builds the same address for a filter the query does
+ * not carry yet, so that row renders before the reload that hands it a document of its own.
+ *
+ * Only this per-id form exists: the API publishes no collection of filter instances, so no address below the one
+ * instance is produced by this module. The filter name is passed raw — `status`, `assigned_to_id` — and encoded
+ * here as one segment, so a caller never encodes an id that this function encodes again.
+ */
+export function queryFiltersPath(filterId:string):string {
+  return `${API_V3_BASE}/queries/filters/${encodeURIComponent(filterId)}`;
+}
+
+/**
+ * `GET /api/v3/queries/operators/:operator` — one filter operator, keyed by the operator itself, so an operator
+ * such as `<>d` is one encoded segment.
+ *
+ * The addresses come from the same documents as the filter instances: a filter instance names its current operator
+ * in `_links.operator`, and the filter instance schema keys its operator dependencies by these hrefs
+ * (`/api/v3/queries/operators/=`), which is what the replaced filter panel selected an operator from.
+ *
+ * Only this per-id form exists: the API publishes no collection of operators, so no address across the operators is
+ * produced by this module. The operator is passed raw and encoded here, as {@link queryFiltersPath} encodes a filter
+ * name.
+ */
+export function queryOperatorsPath(operator:string):string {
+  return `${API_V3_BASE}/queries/operators/${encodeURIComponent(operator)}`;
+}
+
+/**
  * `POST /api/v3/views/:type` — the record that files a saved query under one module's list of views.
  *
  * A query is only listed by a module's side menu once a view of that module's type points at it
@@ -161,6 +199,21 @@ export function queryFormPath():string {
  */
 export function viewsPath(viewType:string):string {
   return `${API_V3_BASE}/views/${encodeURIComponent(viewType)}`;
+}
+
+/**
+ * `GET /api/v3/projects` — the project collection the "Include projects" control lists.
+ *
+ * Traced from the Angular control this tree replaces: `SearchableProjectListService#fetchProjects` reads
+ * `this.apiV3Service.projects.path` plus a list parameter string
+ * (`frontend/src/app/shared/components/searchable-project-list/searchable-project-list.service.ts`), and
+ * `ApiV3Service#projects` is `apiV3CollectionEndpoint('projects')`
+ * (`frontend/src/app/core/apiv3/api-v3.service.ts`). The caller supplies the parameters the Angular request
+ * carries: the `active` filter, the `select` fields the list renders from, `sortBy` and the page size
+ * (`SearchableProjectListService#preferredPageSize`).
+ */
+export function projectsPath(params?:QueryParams):string {
+  return buildPath(`${API_V3_BASE}/projects`, params);
 }
 
 /**
@@ -243,19 +296,6 @@ export function workPackageSchemaPath(schemaId:string|number):string {
   return `${API_V3_BASE}/work_packages/schemas/${encodeURIComponent(String(schemaId))}`;
 }
 
-/**
- * `GET /api/v3/configuration` — the application configuration the calendar and planner read.
- *
- * The Angular chrome reaches the same resource through `ApiV3Service#configuration`, and the React
- * views take three values from it: the configured date format the calendar renders its day headers
- * with, the user's time zone, and the week start (`startOfWeek`). The option builders receive those
- * values through their inputs, so this builder is the address they are read from and the only place
- * that address is spelled.
- */
-export function configurationPath():string {
-  return `${API_V3_BASE}/configuration`;
-}
-
 /** `GET /api/v3/days/week` — the working week the views shade by. */
 export function weekDaysPath(params?:QueryParams):string {
   return buildPath(`${API_V3_BASE}/days/week`, params);
@@ -289,16 +329,6 @@ export function capabilitiesPath(params?:QueryParams):string {
 /** `GET /api/v3/principals` — the principal autocomplete's results. */
 export function principalsPath(params?:QueryParams):string {
   return buildPath(`${API_V3_BASE}/principals`, params);
-}
-
-/** `GET /api/v3/users` — the user autocomplete's results. */
-export function usersPath(params?:QueryParams):string {
-  return buildPath(`${API_V3_BASE}/users`, params);
-}
-
-/** `GET /api/v3/statuses` — the status list the planner lanes and cards show. */
-export function statusesPath():string {
-  return `${API_V3_BASE}/statuses`;
 }
 
 /** The interval and scope of one meetings request. */
@@ -383,6 +413,62 @@ export function icalUrlRequest(
   }
 
   return { path, method: 'post', body: { token_name: params.token_name } };
+}
+
+/*
+ * The four addresses below are not API v3: they are the Rails page routes the replaced tree reached,
+ * served either as a Turbo stream or as a full page load. They are app-relative, so a caller running under
+ * a deployment base path prefixes `window.appBasePath` itself, and each stays a pure path function that
+ * leaves the method, the request headers and any query parameter to the caller.
+ */
+
+/** The Rails work package page route every app-relative address below is built on. */
+const WORK_PACKAGES_PAGE = '/work_packages';
+
+/**
+ * `GET /work_packages/:id/time_entries/dialog` — the log time dialog of one work package.
+ *
+ * A Rails route (`modules/costs/config/routes.rb`), not an API v3 endpoint, and the caller asks for it as a
+ * Turbo stream: the work package has no time entry index page of its own, so that dialog is served no other
+ * way. The replaced `WorkPackageViewContextMenu` asked for exactly this address, through the work package's own
+ * `logTime` action link.
+ */
+export function timeEntryDialogPath(workPackageId:string|number):string {
+  return `${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/time_entries/dialog`;
+}
+
+/**
+ * `GET /work_packages/:id/move/new` — the page a work package is moved to another project from.
+ *
+ * A Rails route (`config/routes.rb`, the member `resource :move` under `resources :work_packages`), reached as a
+ * full page load by the replaced `WorkPackageViewContextMenu`.
+ */
+export function moveToProjectPath(workPackageId:string|number):string {
+  return `${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/move/new`;
+}
+
+/**
+ * `GET /work_packages/:id/copy` — the page a copy of the work package is made on.
+ *
+ * A Rails route (`config/routes.rb`, `"/copy"` on a member of `resources :work_packages`), reached as a full page
+ * load by the replaced `WorkPackageViewContextMenu`. The card knows its work package's project by API address
+ * alone, and the project-scoped copy route is keyed by the project's *identifier*, which that address does not
+ * carry; this unscoped route renders the same form and resolves the project from the work package itself.
+ */
+export function duplicatePath(workPackageId:string|number):string {
+  return `${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/copy`;
+}
+
+/**
+ * `GET /work_packages/show_conflict_flash_message` — the banner a conflicting write is reported through.
+ *
+ * A Rails route (`config/routes.rb`, a collection action), not an API v3 endpoint, and it names no work package:
+ * the action renders the layout's flash region alone. The replaced work package notification service asked for
+ * exactly this address as a Turbo stream (`work-package-notification.service.ts`). The caller adds the `scheme`
+ * parameter and the base path.
+ */
+export function conflictFlashPath():string {
+  return `${WORK_PACKAGES_PAGE}/show_conflict_flash_message`;
 }
 
 /**

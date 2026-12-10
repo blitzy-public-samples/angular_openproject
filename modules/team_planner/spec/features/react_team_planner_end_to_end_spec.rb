@@ -269,4 +269,26 @@ RSpec.describe "Team planner (React custom element)",
       expect_no_csp_violations
     end
   end
+
+  # The planner's own chrome -- the toolbar, the view select, the add-assignee panel and the lane headers --
+  # is markup this work builds itself, so the page it leaves behind is scanned rather than assumed clean:
+  # axe reads the whole document once both assignees have a lane.
+  #
+  # The `.fc-icon-chevron-left` and `.fc-icon-chevron-right` spans of the header toolbar are excluded rather
+  # than their rule being skipped, so `role-img-alt` keeps guarding everything this work composes: FullCalendar
+  # emits them as `<span role="img">` with no label inside a button that carries its own `title`, and the Angular
+  # planner asks for the same `prev,next` buttons, so the markup is the widget's and predates this migration.
+  it "passes the axe accessibility check" do
+    team_planner.visit!
+    team_planner.wait_for_loaded
+
+    team_planner.add_assignee user.name
+    team_planner.add_assignee other_user.name
+
+    team_planner.expect_assignee user
+    team_planner.expect_assignee other_user
+    expect(page).to have_css(".fc-timeline-lane.fc-resource", count: 2)
+
+    expect(page).to be_axe_clean.excluding(".fc-icon")
+  end
 end

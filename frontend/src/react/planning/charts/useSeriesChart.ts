@@ -104,10 +104,10 @@ function resolvedZone(timeZone:string):string {
 // The two readings of an instant the charts share: the date alone for the axis and for a daily
 // tooltip header, and the date with the time for a payload sampled by the hour.
 //
-// Both are the locale's own defaults ('L' and 'L LT'). OpenProject's configured date format is
-// published by `GET /api/v3/configuration` (see `configurationPath()` in the api module) and this
-// module takes no input for it, so a site that configures a format keeps the locale's spelling here
-// rather than the configured one.
+// Both are the locale's own defaults ('L' and 'L LT'). This module takes no input for a configured
+// date format and no shipped caller reads one — the application configuration is not part of this
+// tree's closed endpoint inventory — so a site that configures a format keeps the locale's spelling
+// here rather than the configured one.
 function instantFormatter(zone:string):InstantFormatter {
   return {
     formattedDatetimeAsDate: (iso) => moment.tz(iso, zone).format('L'),

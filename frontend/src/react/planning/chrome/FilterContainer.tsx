@@ -30,7 +30,7 @@ import {
 } from 'react';
 import type { ChangeEvent, ReactElement } from 'react';
 import { apiPost } from '../api/client';
-import { queryFormPath, sameOriginHref } from '../api/endpoints';
+import { queryFiltersPath, queryFormPath, queryOperatorsPath, sameOriginHref } from '../api/endpoints';
 import { extractCollection, extractEmbedded, findLink } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import { useI18n } from '../i18n/useI18n';
@@ -98,10 +98,6 @@ const ADD_FILTER_ID = 'add_filter_select';
 const ADD_FILTER_CLASS = 'add_filter_select';
 /** The relation the query schema embeds its per-filter schemas under. */
 const FILTER_SCHEMAS_RELATION = 'filtersSchemas';
-/** The collection the API publishes the filter instances under. */
-const FILTERS_HREF = '/api/v3/queries/filters';
-/** The collection the API publishes the operators under. */
-const OPERATORS_HREF = '/api/v3/queries/operators';
 /** The relation the query document names its form by, which is the document the filter schemas come from. */
 const FORM_REL = 'update';
 /** The relation the query form embeds its schema under. */
@@ -994,15 +990,13 @@ function isTemplated(document:HalResourceShape):boolean {
  * handed the filter's own document as soon as the query carries one.
  */
 function standInFilter(filter:QueryPropsFilter, name:string|undefined):StandInFilter {
-  const id = encodeURIComponent(filter.n);
-
   return {
     name: name ?? filter.n,
     values: filterValues(filter),
     _links: {
-      filter: { href: `${FILTERS_HREF}/${id}` },
-      operator: { href: `${OPERATORS_HREF}/${encodeURIComponent(filter.o)}` },
-      schema: { href: `${FILTERS_HREF}/${id}` },
+      filter: { href: queryFiltersPath(filter.n) },
+      operator: { href: queryOperatorsPath(filter.o) },
+      schema: { href: queryFiltersPath(filter.n) },
     },
   };
 }

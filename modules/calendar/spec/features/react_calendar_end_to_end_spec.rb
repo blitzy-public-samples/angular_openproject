@@ -39,6 +39,9 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
   shared_let(:saved_query) { create(:query_with_view_work_packages_calendar, user:, project:, public: false) }
   let(:calendar) { Pages::Calendar.new(project, saved_query) }
 
+  # The registration the document probe installs, kept for the example so the `after` hook can remove it.
+  let(:document_probe) { {} }
+
   # The week containing today, which FullCalendar always draws. A date in a later week is not guaranteed to
   # be rendered -- a month view draws six weeks from the week of the 1st -- so everything this spec drags,
   # resizes or drops stays inside this one.
@@ -56,11 +59,18 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
   end
 
   before do
+    # Registered before the first navigation: the probe has to be in place before the calendar's document
+    # parses and before its lazily loaded chunk runs, because that is when FullCalendar injects its
+    # stylesheet and pulls in its icon font.
+    install_document_probe
     login_as current_user
     week_with_saturday_and_sunday_as_weekend
     calendar.visit!
-    install_csp_probe
     expect_calendar_ready
+  end
+
+  after do
+    remove_document_probe
   end
 
   it "renders the React calendar element for the saved query" do
@@ -86,6 +96,23 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
     expect_no_csp_violation
   end
 
+  # The toolbar, the filter chrome and the day grid wrappers around FullCalendar are markup this work builds
+  # itself, so the page it leaves behind is scanned rather than assumed clean: axe reads the whole document
+  # once the query has answered and the saved query's event is drawn.
+  #
+  # Two node sets FullCalendar renders are excluded rather than the rules they fail being skipped, so that both
+  # rules keep guarding everything this work composes. The day number of a neighbouring month's cell (the
+  # `<a class="fc-daygrid-day-number">` inside the `fc-day-other` cell) measures 1.99:1 because FullCalendar's own
+  # `.fc .fc-day-other .fc-daygrid-day-top { opacity: .3 }` rule fades it, and the `.fc-icon-chevron-left` and
+  # `.fc-icon-chevron-right` spans are `<span role="img">` elements with no label inside a button that carries
+  # its own `title`. The Angular calendar's `buildHeader()` asks FullCalendar for the same `prev,next` buttons, so
+  # neither node set is the hand-built markup this pass guards.
+  it "passes the axe accessibility check" do
+    expect(page).to have_css(".fc-event", text: work_package.subject, wait: 20)
+
+    expect(page).to be_axe_clean.excluding(".fc-day-other", ".fc-icon")
+  end
+
   it "drags a weekend-spanning work package and persists the new dates" do
     current_start = work_package.start_date
     current_due = work_package.due_date
@@ -101,7 +128,50 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
     expect(work_package.due_date - work_package.start_date).to eq(current_due - current_start)
 
     page.refresh
-    install_csp_probe
+    expect_calendar_ready
+
+    expect(page).to have_css(".fc-event", text: work_package.subject, wait: 20)
+    expect(work_package.reload).to have_attributes(start_date: target - 1.day, due_date: target + 1.day)
+
+    expect_no_csp_violation
+  end
+
+  # The sequence the write path exists for, observed in the browser instead of against a stubbed network: a drop
+  # asks the work package form to project the change, and only a projection the API accepted is patched. The log
+  # it reads is one of the lists the document script creates, so it holds that document's requests from its
+  # first byte and nothing from an earlier one.
+  it "asks the form endpoint for the drag and then patches the work package it projected" do
+    target = tuesday
+    duration = work_package.duration.days.iso8601
+    golden = JSON.parse(
+      Rails.root.join("frontend/src/react/planning/work-packages/workPackageDateChangePatch.golden.json").read
+    )
+
+    calendar.drag_event(work_package, target)
+
+    requests = page.evaluate_script("window.__opCalendarRequests")
+    form_calls = requests.select do |call|
+      call["method"] == "POST" && call["url"].end_with?("/work_packages/#{work_package.id}/form")
+    end
+    patches = requests.select do |call|
+      call["method"] == "PATCH" && call["url"].end_with?("/work_packages/#{work_package.id}")
+    end
+
+    expect(form_calls).to be_present
+    expect(patches.size).to eq 1
+    # The projection decides whether the change may be written at all, so it is asked before anything is.
+    expect(requests.index(form_calls.last)).to be < requests.index(patches.first)
+
+    payload = JSON.parse(patches.first["body"])
+    # Compared with the body the Angular view sent, held by the fixture, rather than with a member list restated
+    # here: a member added or dropped is a difference from that record and nothing else.
+    expect(payload.keys).to match_array golden.keys
+    # The middle of the Friday-to-Sunday bar landed on Tuesday, so the bar starts on Monday and keeps the three
+    # days it spans.
+    expect(payload["startDate"]).to eq (target - 1.day).iso8601
+    expect(payload["duration"]).to eq duration
+
+    page.refresh
     expect_calendar_ready
 
     expect(page).to have_css(".fc-event", text: work_package.subject, wait: 20)
@@ -124,7 +194,6 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
     expect(work_package.start_date).to eq current_start
 
     page.refresh
-    install_csp_probe
     expect_calendar_ready
 
     expect(page).to have_css(".fc-event", text: work_package.subject, wait: 20)
@@ -136,6 +205,14 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
   it "opens the Rails split view inside the turbo frame without leaving the calendar" do
     split_view = Pages::PrimerizedSplitWorkPackage.new(work_package, project)
 
+    # The marker is what tells a frame visit from a full page load: the frame's markup is fetched into the
+    # document already on screen, so a value held in its JavaScript context survives, while a full load starts
+    # a new context and drops it. It is needed because `CalendarsController#split_view` renders `:show` for a
+    # request that is not a frame request, so a full load would re-create the element, the path and the split
+    # view every assertion below looks for.
+    document_id = SecureRandom.hex(8)
+    page.execute_script("window.__opCalendarDocumentId = arguments[0]", document_id)
+
     wait_for_turbo_frame(frame: "content-bodyRight", wait: 20) do
       calendar.event(work_package).click
     end
@@ -146,9 +223,10 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
       wait: 20
     )
     split_view.expect_open
-    # Rails still renders the split view into the frame, so the calendar has to survive the visit: a full
-    # page load would have replaced the element along with the rest of the document.
+    # Rails rendered the split view into the frame, and the document that holds the calendar is the one it
+    # was rendered into: the frame load fired and the page did not reload around it.
     expect(page).to have_css("op-react-calendar-view[data-controller='react--calendar']")
+    expect(page.evaluate_script("window.__opCalendarDocumentId")).to eq document_id
 
     expect_no_csp_violation
   end
@@ -166,9 +244,14 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
   # The toolbar titles the page with the stored query's name. The page shows it in one of two ways: the field
   # the view is renamed in, or the plain label it keeps for a caller the query's own update action is withheld
   # from. Both are the same title, so the name is read from whichever the page rendered rather than from one
-  # branch -- which one appears also changes once the query document has answered.
+  # branch -- which one appears also changes once the query document has answered, because the chrome renders
+  # the label only while the view is not editable and the field once it is. That is what makes the title
+  # arrive later than the calendar itself, so it is given the same budget as every assertion around it.
+  #
+  # `Pages::Calendar#expect_title` cannot be the oracle here: it asserts `.editable-toolbar-title--fixed`
+  # alone, so it would fail on the page that renders the field instead.
   def expect_toolbar_titled(name)
-    page.document.synchronize do
+    page.document.synchronize(20) do
       title = page.first(".editable-toolbar-title--fixed, input[name='editable-toolbar-title']", visible: :all)
       raise Capybara::ExpectationNotMet, "The toolbar renders no title" if title.nil?
 
@@ -179,45 +262,84 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
     end
   end
 
-  # Records content security policy violations raised from this point on, together with the console errors
-  # that report them. Registered once per document: a second call after `page.refresh` starts a fresh document
-  # and therefore installs again, while a second call on the same document only clears what was recorded, so
-  # `console.error` is never wrapped twice.
+  # Registers the probes every example reads, as a script the browser runs in each new document before that
+  # document's own scripts do. The timing is the point: a content security policy violation raised while the
+  # page parses, and while the lazily loaded `react--calendar` chunk injects FullCalendar's stylesheet and
+  # pulls in its `data:` icon font, is exactly the risk this probe exists for, and a listener attached from
+  # the page after the navigation would never see it.
   #
-  # A violation raised before this runs is invisible here -- it is covered by comparing the policy response
-  # header before and after the switch, not by this probe.
-  def install_csp_probe
-    page.execute_script(<<~JS)
-      (() => {
-        window.__opCalendarCspViolations = [];
-        window.__opCalendarCspConsoleErrors = [];
+  # The script creates three lists on the window -- the violations raised in the document, the console errors
+  # that report them, and every request the document issued. It runs once per document, so a `page.refresh`
+  # starts all three empty without the example doing anything.
+  def install_document_probe
+    browser = page.driver.browser
+    # The Page domain is enabled explicitly so the registration does not depend on another feature having
+    # enabled it first.
+    browser.execute_cdp("Page.enable")
+    document_probe[:identifier] = browser.execute_cdp("Page.addScriptToEvaluateOnNewDocument",
+                                                      source: document_probe_script)["identifier"]
+  end
 
-        if (window.__opCalendarCspProbeInstalled) { return; }
-        window.__opCalendarCspProbeInstalled = true;
+  # A registration outlives the example on the driver's page, so it is removed rather than left to the next
+  # one: the teardown mirrors the setup.
+  def remove_document_probe
+    return if document_probe[:identifier].nil?
 
-        document.addEventListener("securitypolicyviolation", (event) => {
-          window.__opCalendarCspViolations.push({
-            directive: event.violatedDirective,
-            blockedURI: event.blockedURI
-          });
+    page.driver.browser.execute_cdp("Page.removeScriptToEvaluateOnNewDocument",
+                                    identifier: document_probe[:identifier])
+    document_probe[:identifier] = nil
+  end
+
+  # The console wrapper records the messages that report a policy violation and passes every other call on,
+  # and the request log returns the promise the original `fetch` gave, so the page behaves exactly as it does
+  # without either of them.
+  def document_probe_script
+    <<~JS
+      window.__opCalendarCspViolations = [];
+      window.__opCalendarCspConsoleErrors = [];
+      window.__opCalendarRequests = [];
+
+      document.addEventListener("securitypolicyviolation", (event) => {
+        window.__opCalendarCspViolations.push({
+          directive: event.violatedDirective,
+          blockedURI: event.blockedURI
         });
+      });
 
-        const originalError = console.error;
-        console.error = function (...args) {
-          const message = args.map((arg) => String(arg)).join(" ");
-          if (/content security policy/i.test(message)) {
-            window.__opCalendarCspConsoleErrors.push(message);
-          }
-          return originalError.apply(this, args);
-        };
-      })()
+      const originalConsoleError = console.error;
+      console.error = function (...args) {
+        const message = args.map((arg) => String(arg)).join(" ");
+        if (/content security policy/i.test(message)) {
+          window.__opCalendarCspConsoleErrors.push(message);
+        }
+        return originalConsoleError.apply(this, args);
+      };
+
+      const originalFetch = window.fetch;
+      window.fetch = function (...args) {
+        const [input, init] = args;
+        const request = init || {};
+        window.__opCalendarRequests.push({
+          method: String(request.method || (input && input.method) || "GET").toUpperCase(),
+          url: typeof input === "string" ? input : String((input && input.url) || input),
+          body: typeof request.body === "string" ? request.body : null
+        });
+        return originalFetch.apply(window, args);
+      };
     JS
   end
 
   # Read from the document rather than from driver logs: the Cuprite driver exposes none, and this spec runs
   # in Chrome through Selenium for its real-browser drag and resize.
   def expect_no_csp_violation
-    expect(page.evaluate_script("window.__opCalendarCspViolations")).to be_empty
-    expect(page.evaluate_script("window.__opCalendarCspConsoleErrors")).to be_empty
+    violations = page.evaluate_script("window.__opCalendarCspViolations")
+    console_errors = page.evaluate_script("window.__opCalendarCspConsoleErrors")
+
+    # The document script creates both lists itself, so an absent one is the probe having failed to run, and
+    # is reported as that rather than reading as a document that raised nothing.
+    expect(violations).to be_an(Array), "The content security policy probe did not run in this document"
+    expect(violations).to be_empty
+    expect(console_errors).to be_an(Array), "The content security policy probe did not run in this document"
+    expect(console_errors).to be_empty
   end
 end

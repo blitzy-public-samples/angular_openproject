@@ -62,6 +62,11 @@ const TOKEN_NAME = 'A subscription for my calendar';
 
 /** The id the dialog names itself by, which the feature spec's page object also relies on. */
 const MODAL_TITLE_ID = 'spotModalTitle';
+/**
+ * The settings trigger the dialog hands focus back to, which the page renders in its toolbar: the
+ * element the replaced dialog's `afterFocusOn` named.
+ */
+const SETTINGS_TRIGGER_ID = 'work-packages-settings-button';
 
 /**
  * The keys the dialog asks the global translator for. The spec asserts these instead of the strings
@@ -213,6 +218,36 @@ function requireElement<T extends Element>(root:ParentNode, selector:string):T {
   return element;
 }
 
+/**
+ * Records the elements the dialog focuses, in order.
+ *
+ * `document.activeElement` cannot carry this assertion: the browser page these specs run in is not
+ * focused, so it reads `body` even where `focus()` was called on an element.
+ */
+function recordFocus():Element[] {
+  const focused:Element[] = [];
+
+  vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function focus(this:HTMLElement):void {
+    focused.push(this);
+  });
+
+  return focused;
+}
+
+/**
+ * Puts the settings trigger on the page, which is what a close hands focus back to when this spec's
+ * owner — the settings menu — does not render one. The element is removed after every case.
+ */
+function appendSettingsTrigger():HTMLButtonElement {
+  const trigger = document.createElement('button');
+
+  trigger.type = 'button';
+  trigger.id = SETTINGS_TRIGGER_ID;
+  document.body.append(trigger);
+
+  return trigger;
+}
+
 interface MountOptions {
   /** Whether the dialog is told to be open; `false` is the page that has not opened it. */
   open?:boolean;
@@ -224,6 +259,10 @@ interface MountOptions {
 }
 
 interface MountedModal {
+  /**
+   * The render container, which is what the closed state is asserted on: the open dialog is portalled
+   * into the page-wide overlay in `document.body`, so its own nodes are queried from there.
+   */
   container:HTMLElement;
   onClose:Mock;
 }
@@ -381,6 +420,7 @@ describe('IcalSharingModal', () => {
     // to a single case and leave with it.
     cleanup();
     csrfMeta.remove();
+    document.querySelectorAll(`#${SETTINGS_TRIGGER_ID}`).forEach((trigger) => trigger.remove());
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -389,13 +429,22 @@ describe('IcalSharingModal', () => {
     const { container } = mountModal({ open: false });
 
     expect(container.innerHTML).toBe('');
+    expect(document.body.querySelector('.spot-modal-overlay')).toBeNull();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('renders the dialog with the header, the warning, the token-name field and its two actions', () => {
-    const { container } = mountModal();
+    mountModal();
     const form = sharingDialog();
+
+    // The dialog is teleported into the page-wide overlay, which is what gives it the backdrop, the
+    // centring and the scroll containment, and what keeps it out of the toolbar item the stylesheet
+    // hides below the tablet breakpoint.
+    const overlay = form.parentElement;
+
+    expect(overlay?.className).toBe('spot-modal-overlay spot-modal-overlay_active');
+    expect(overlay?.parentElement).toBe(document.body);
 
     expect(form.tagName).toBe('FORM');
     expect(form.getAttribute('aria-modal')).toBe('true');
@@ -405,12 +454,12 @@ describe('IcalSharingModal', () => {
     // with a bubble of its own before the API's "Name is mandatory" could be shown.
     expect(form.hasAttribute('novalidate')).toBe(true);
 
-    const header = requireElement<HTMLElement>(container, `#${MODAL_TITLE_ID}`);
+    const header = requireElement<HTMLElement>(document.body, `#${MODAL_TITLE_ID}`);
 
     expect(header).toHaveClass('spot-modal--header');
     expect(header).toHaveTextContent(translationOf(TITLE_KEY));
 
-    const alert = requireElement<HTMLElement>(container, '.op-toast.-warning .op-toast--content');
+    const alert = requireElement<HTMLElement>(document.body, '.op-toast.-warning .op-toast--content');
 
     expect(alert.getAttribute('role')).toBe('alert');
     expect(alert.getAttribute('aria-atomic')).toBe('true');
@@ -425,7 +474,7 @@ describe('IcalSharingModal', () => {
     expect(input.getAttribute('placeholder')).toBe(translationOf(TOKEN_NAME_PLACEHOLDER_KEY));
     expect(input.getAttribute('aria-invalid')).toBe('false');
 
-    const actionBar = requireElement<HTMLElement>(container, '.spot-action-bar');
+    const actionBar = requireElement<HTMLElement>(document.body, '.spot-action-bar');
     const cancel = cancelButton();
     const copy = copyButton();
 
@@ -444,6 +493,52 @@ describe('IcalSharingModal', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('moves focus onto the token-name field as it opens', () => {
+    const focused = recordFocus();
+
+    mountModal();
+
+    // The field the dialog asks for is where the keyboard starts, and it is inside the dialog the
+    // keyboard cannot leave.
+    expect(focused[0]).toBe(tokenNameInput());
+    expect(sharingDialog().contains(focused[0])).toBe(true);
+  });
+
+  it('wraps Tab around the dialog instead of letting it leave', () => {
+    mountModal();
+
+    const focused = recordFocus();
+    // The warning the replaced dialog made focusable is the dialog's first stop, the copy action its last.
+    const first = requireElement<HTMLElement>(document.body, '.op-toast.-warning');
+    const last = copyButton();
+    // The runner's page holds no focus of its own, so the control Tab starts from is stated here
+    // rather than read from `document.activeElement`.
+    const activeElement = vi.spyOn(document, 'activeElement', 'get');
+
+    activeElement.mockReturnValue(last);
+    fireEvent.keyDown(last, { key: 'Tab' });
+    activeElement.mockReturnValue(first);
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
+
+    expect(focused).toEqual([first, last]);
+  });
+
+  it.each<{ situation:string; close:() => void }>([
+    { situation: 'the user cancels', close: () => fireEvent.click(cancelButton()) },
+    { situation: 'the user presses Escape', close: () => fireEvent.keyDown(sharingDialog(), { key: 'Escape' }) },
+  ])('hands focus back to the settings trigger when $situation', ({ close }) => {
+    const trigger = appendSettingsTrigger();
+    const focused = recordFocus();
+
+    mountModal();
+    close();
+
+    // The trigger is what opened the dialog on the page, and the element the replaced dialog's
+    // `afterFocusOn` handed focus back to on every close path.
+    expect(focused[focused.length - 1]).toBe(trigger);
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('asks the icalUrl action to mint a token under the typed name', () => {
@@ -512,13 +607,13 @@ describe('IcalSharingModal', () => {
     'keeps the dialog open with the API message in the field when $situation',
     async ({ typed, message }) => {
       stubFetch(() => Promise.resolve(jsonResponse(422, { message })));
-      const { container } = mountModal();
+      mountModal();
 
       enterTokenName(typed);
       submitDialog();
 
       await waitFor(() => {
-        expect(container.querySelector('.spot-form-field--error')).not.toBeNull();
+        expect(document.body.querySelector('.spot-form-field--error')).not.toBeNull();
       });
 
       // The name still reaches the server, the empty one included: the API's own "Name is
@@ -532,7 +627,7 @@ describe('IcalSharingModal', () => {
       expect(tokenNameInput().getAttribute('aria-invalid')).toBe('true');
       expect(tokenNameInput().getAttribute('aria-describedby')).toContain('ical-sharing-token-name-error');
 
-      const error = requireElement<HTMLElement>(container, '.spot-form-field--error');
+      const error = requireElement<HTMLElement>(document.body, '.spot-form-field--error');
 
       // Rendered as a text child, so a refusal shaped like markup stays literal.
       expect(error.textContent).toBe(message);
@@ -616,19 +711,19 @@ describe('IcalSharingModal', () => {
     // dialog stays open with its failure rather than closing on an address it could not read.
     stubFetch(() => Promise.resolve(jsonResponse(201, { icalUrl: { href: SHARING_ADDRESS } })));
     const clipboard = stubClipboard();
-    const { container, onClose } = mountModal();
+    const { onClose } = mountModal();
 
     enterTokenName(TOKEN_NAME);
     submitDialog();
 
     await waitFor(() => {
-      expect(container.querySelector('.spot-form-field--error')).not.toBeNull();
+      expect(document.body.querySelector('.spot-form-field--error')).not.toBeNull();
     });
 
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).not.toBeNull();
     expect(clipboard.copied).toEqual([]);
-    expect(requireElement<HTMLElement>(container, '.spot-form-field--error').textContent)
+    expect(requireElement<HTMLElement>(document.body, '.spot-form-field--error').textContent)
       .toBe(translationOf(GENERATION_ERROR_KEY));
   });
 
@@ -637,7 +732,7 @@ describe('IcalSharingModal', () => {
     stubFetch((url) => answer(url));
     const clipboard = stubClipboard();
 
-    const { container } = render(createElement(
+    render(createElement(
       ToastProvider,
       null,
       createElement(ReopeningHost, { query: SAVED_QUERY }),
@@ -657,23 +752,23 @@ describe('IcalSharingModal', () => {
     submitDialog();
 
     await waitFor(() => {
-      expect(container.querySelector('.spot-form-field--error')).not.toBeNull();
+      expect(document.body.querySelector('.spot-form-field--error')).not.toBeNull();
     });
 
     expect(screen.queryByRole('dialog')).not.toBeNull();
-    expect(requireElement<HTMLElement>(container, '.spot-form-field--error').textContent).toBe(NAME_IN_USE);
+    expect(requireElement<HTMLElement>(document.body, '.spot-form-field--error').textContent).toBe(NAME_IN_USE);
     // The refused attempt copied nothing: only the address the API minted ever reached the clipboard.
     expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
   });
 
   it('reports a dialog opened without a query instead of issuing a request', () => {
-    const { container } = mountModal({ query: null });
+    mountModal({ query: null });
 
     expect(requestedKeys()).toContain(SETUP_ERROR_KEY);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).toBeNull();
 
-    const toast = requireElement<HTMLElement>(container, '.op-toast.-error');
+    const toast = requireElement<HTMLElement>(document.body, '.op-toast.-error');
 
     expect(toast).toHaveTextContent(translationOf(SETUP_ERROR_KEY));
   });

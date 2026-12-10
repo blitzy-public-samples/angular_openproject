@@ -34,7 +34,6 @@ import { findLink } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import type { BreadcrumbItem } from '../chrome/Breadcrumb';
 import { PageChrome } from '../chrome/PageChrome';
-import { ErrorBoundary } from '../components/ErrorBoundary';
 import { LoadingSkeleton } from '../components/LoadingSkeleton';
 import { ToastProvider, useToast } from '../components/Toast';
 import { usePageContext } from '../context/pageContext';
@@ -120,7 +119,7 @@ export interface CalendarViewProps {
   navigation?:NavigationPort;
 }
 
-/** The title the calendar page shows, and the one `Pages::Calendar#expect_title` defaults to. */
+/** The title the calendar page shows until its query carries a name of its own, and the one `Pages::Calendar#expect_title` defaults to. */
 const TITLE_KEY = 'js.calendar.unsaved_title';
 
 /** The calendar list the breadcrumb leads back to, as the replaced page's breadcrumb named it. */
@@ -286,6 +285,42 @@ function documentIdOf(resource:HalResourceShape|undefined):string|undefined {
   }
 
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined;
+}
+
+/** A document's own `name`, or `undefined` when it carries none or an empty one. */
+function nameOf(resource:HalResourceShape|undefined):string|undefined {
+  const value = (resource as Record<string, unknown>|undefined)?.name;
+
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+/**
+ * Whether the API already stores the query the page shows.
+ *
+ * The test the replaced page applies: a document without an identifier, or with the placeholder one a
+ * query carries before it is created, is the module's unsaved calendar and names nothing yet.
+ */
+function isPersistedQuery(query:HalResourceShape|undefined):boolean {
+  const id = documentIdOf(query);
+
+  return id !== undefined && id !== UNSAVED_QUERY_SEGMENT;
+}
+
+/**
+ * The title the page shows, and the crumb that names the page: the stored query's own name, or the
+ * module's unsaved calendar title while the query carries no name of its own.
+ *
+ * Both places take the one value, as they did on the replaced page, whose `selectedTitle` the toolbar and
+ * the breadcrumb shared and which fell back to `staticQueryName` only where the query had no name
+ * (`wp-calendar-page.component.ts:73-86,147`). A stored calendar that was never named is one of those,
+ * and is the state the calendar feature specs read "Unnamed calendar" in.
+ */
+function titleOf(query:HalResourceShape|undefined, unsavedTitle:string):string {
+  if (!isPersistedQuery(query)) {
+    return unsavedTitle;
+  }
+
+  return nameOf(query) ?? unsavedTitle;
 }
 
 /**
@@ -511,7 +546,11 @@ function CalendarPage({
     navigation.visit(unsavedQueryUrl());
   }, [navigation]);
 
-  const title = t(TITLE_KEY);
+  // The stored query's name is both the page's title and the current crumb, and the module's unsaved
+  // calendar title is that same value until a document carries a name of its own. `PageChrome` derives
+  // its own toolbar text from the document it is handed; passing it the resolved title here is what
+  // keeps the breadcrumb and the toolbar from naming the page differently.
+  const title = titleOf(query, t(TITLE_KEY));
   const breadcrumbItems = useMemo<BreadcrumbItem[]>(
     () => calendarBreadcrumbItems(title, t(CALENDAR_LIST_KEY), project),
     [project, t, title],
@@ -562,19 +601,17 @@ function CalendarPage({
 /**
  * The calendar page as the Rails view mounts it.
  *
- * It renders the page's left content column only, and it provides what the page's own reporting needs:
- * the toast that carries the API's message and the boundary that contains a render-time exception to this
- * view. It requires an ancestor `QueryProvider` and `PageContextProvider` — the query client of this mount
- * and the page Rails rendered — which the element host of `op-react-calendar-view` supplies around it,
- * together with the `router--calendar` body class the Angular entry point used to add.
+ * It renders the page's left content column only, and it provides the toast that carries the API's message,
+ * which is what the page's own reporting needs. The error boundary that contains a render-time exception to
+ * this view belongs to the element host: `op-react-calendar-view` wraps the view in it, supplies the mount's
+ * `QueryProvider` and the `PageContextProvider` holding the page Rails rendered — both of which this view
+ * requires as ancestors — and adds the `router--calendar` body class the Angular entry point used to add.
  */
 export function CalendarView(props:CalendarViewProps):ReactElement {
   return (
-    <ErrorBoundary>
-      <ToastProvider>
-        <CalendarPage {...props} />
-      </ToastProvider>
-    </ErrorBoundary>
+    <ToastProvider>
+      <CalendarPage {...props} />
+    </ToastProvider>
   );
 }
 

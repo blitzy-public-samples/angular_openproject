@@ -25,7 +25,7 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { renderHook } from '@testing-library/react';
+import { act, cleanup, renderHook } from '@testing-library/react';
 import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
@@ -34,7 +34,9 @@ import {
   readCalendarNavigation,
   useCalendarNavigation,
 } from './useCalendarNavigation';
-import type { CalendarDateSetLike, CalendarNavigation } from './useCalendarNavigation';
+import type {
+  CalendarDateSetLike, CalendarNavigation, CalendarNavigationState,
+} from './useCalendarNavigation';
 
 const CALENDAR_PATH = '/projects/demo/calendars/7';
 const MONTH_START = new Date(2024, 6, 1);
@@ -78,6 +80,9 @@ describe('calendar navigation', () => {
   });
 
   afterEach(() => {
+    // Every mount registers a `popstate` listener on the shared page, so it is released between
+    // cases rather than left for the browser to keep.
+    cleanup();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     // A `cdate` a case wrote must not leak into the next case or the next spec file.
@@ -232,9 +237,9 @@ describe('calendar navigation', () => {
       goTo(`${CALENDAR_PATH}?cdate=2024-02-05&cview=dayGridMonth`);
       rerender();
 
-      // A mount-time snapshot by design: the write `handleDatesSet` issues carries a Turbo
-      // restoration identifier, so browser-back re-mounts the view to read the URL again and a
-      // second read here would have no consumer.
+      // A mount-time snapshot by design: FullCalendar reads `initialDate` and `initialView` once,
+      // when it is created, so a second read here would describe a window the calendar is not
+      // showing. A browser history navigation reaches the view through `restored` instead.
       expect(result.current).toBe(first);
       expect(result.current.initialDate).toBe('2024-06-10');
       expect(result.current.initialView).toBe('dayGridWeek');
@@ -261,6 +266,124 @@ describe('calendar navigation', () => {
       expect(setItemSpy).not.toHaveBeenCalled();
       expect(cookieReadSpy).not.toHaveBeenCalled();
       expect(cookieWriteSpy).not.toHaveBeenCalled();
+    });
+
+    describe('popstate', () => {
+      /*
+       * The window a history navigation restored, as the hook reports it. The Team Planner's view
+       * name is the second case: the narrowing `readCalendarNavigation` applies at mount has to run
+       * on the post-mount read as well, so a view this calendar does not register comes back as
+       * "no view" while the date still arrives.
+       */
+      const RESTORED_WINDOWS:[string, CalendarNavigationState][] = [
+        ['?cdate=2024-02-05&cview=dayGridMonth', { date: '2024-02-05', view: 'dayGridMonth' }],
+        ['?cdate=2024-02-05&cview=resourceTimelineWorkWeek', { date: '2024-02-05', view: undefined }],
+      ];
+
+      it.each(RESTORED_WINDOWS)('reports the window a popstate restored from %s', (search, expected) => {
+        goTo(`${CALENDAR_PATH}?cdate=2024-06-10&cview=dayGridWeek`);
+        const { result } = renderHook(() => useCalendarNavigation());
+        expect(result.current.restored).toBeUndefined();
+
+        goTo(`${CALENDAR_PATH}${search}`);
+        act(() => {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        });
+
+        expect(result.current.restored).toEqual(expected);
+        // The mount-time pair is not rewritten: FullCalendar read it when it was created, and the
+        // restored window is what a consumer moves the calendar with.
+        expect(result.current.initialDate).toBe('2024-06-10');
+        expect(result.current.initialView).toBe('dayGridWeek');
+      });
+
+      it('keeps the reported object when a popstate restores the window already reported', () => {
+        goTo(`${CALENDAR_PATH}?cdate=2024-06-10&cview=dayGridWeek`);
+        const { result } = renderHook(() => useCalendarNavigation());
+
+        goTo(`${CALENDAR_PATH}?cdate=2024-02-05&cview=dayGridMonth`);
+        act(() => {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        });
+        const reported:CalendarNavigation = result.current;
+        expect(reported.restored).toEqual({ date: '2024-02-05', view: 'dayGridMonth' });
+
+        act(() => {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        });
+
+        // The consumer memoises FullCalendar's options against this object, so re-reporting the
+        // same window would rebuild them for a navigation that moved nothing.
+        expect(result.current).toBe(reported);
+      });
+
+      it('reports a popstate that restores the window the view mounted on', () => {
+        goTo(`${CALENDAR_PATH}?cdate=2024-06-10&cview=dayGridWeek`);
+        const { result } = renderHook(() => useCalendarNavigation());
+
+        // The calendar paged away on its own `handleDatesSet`, and the user then pressed Back onto the
+        // window this view mounted on. That is a navigation the grid has to follow, so it is reported
+        // like any other restore rather than dropped for matching the mount pair.
+        result.current.handleDatesSet(datesSet('dayGridMonth', MONTH_START));
+        goTo(`${CALENDAR_PATH}?cdate=2024-06-10&cview=dayGridWeek`);
+        act(() => {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        });
+
+        expect(result.current.restored).toEqual({ date: '2024-06-10', view: 'dayGridWeek' });
+        // The pair FullCalendar was created with is still the pair it was created with.
+        expect(result.current.initialDate).toBe('2024-06-10');
+        expect(result.current.initialView).toBe('dayGridWeek');
+      });
+
+      it('removes the popstate listener it added when the view unmounts', () => {
+        goTo(`${CALENDAR_PATH}?cdate=2024-06-10&cview=dayGridWeek`);
+        const addSpy = vi.spyOn(window, 'addEventListener');
+        const removeSpy = vi.spyOn(window, 'removeEventListener');
+
+        const { unmount } = renderHook(() => useCalendarNavigation());
+        unmount();
+
+        const added = addSpy.mock.calls.find(([type]) => type === 'popstate');
+        const removed = removeSpy.mock.calls.find(([type]) => type === 'popstate');
+        expect(added).toBeDefined();
+        // The very function that was added is the one taken off, so the browser keeps nothing of
+        // this view's handler once the view is gone.
+        expect(removed?.[1]).toBe(added?.[1]);
+      });
+
+      it('writes nothing to history, storage, cookies or the network while handling a popstate', () => {
+        goTo(`${CALENDAR_PATH}?cdate=2024-06-10&cview=dayGridWeek`);
+        const { result } = renderHook(() => useCalendarNavigation());
+
+        goTo(`${CALENDAR_PATH}?cdate=2024-02-05&cview=dayGridMonth`);
+        const hrefBeforePopstate = window.location.href;
+        const pushSpy = vi.spyOn(window.history, 'pushState');
+        const replaceSpy = vi.spyOn(window.history, 'replaceState');
+        const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+        const cookieWriteSpy = vi.spyOn(Document.prototype, 'cookie', 'set');
+        const fetchSpy = vi.fn();
+        vi.stubGlobal('fetch', fetchSpy);
+
+        act(() => {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        });
+
+        // The window was read …
+        expect(result.current.restored).toEqual({ date: '2024-02-05', view: 'dayGridMonth' });
+        // … and only read: a restored window is the browser's navigation, so the hook records no
+        // entry of its own for it. Turbo does restamp the current entry with its restoration index
+        // through `replaceState` on any popstate, which is the framework's own bookkeeping — every
+        // history write here therefore left the URL the navigation restored.
+        expect(pushSpy).not.toHaveBeenCalled();
+        replaceSpy.mock.calls.forEach(([, , url]) => {
+          expect(String(url)).toBe(hrefBeforePopstate);
+        });
+        expect(setItemSpy).not.toHaveBeenCalled();
+        expect(cookieWriteSpy).not.toHaveBeenCalled();
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(window.location.href).toBe(hrefBeforePopstate);
+      });
     });
   });
 });

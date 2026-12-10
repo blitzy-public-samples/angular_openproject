@@ -25,9 +25,9 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
+import { conflictFlashPath } from '../api/endpoints';
 import { HalApiError } from '../api/errors';
 import {
-  CONFLICT_FLASH_PATH,
   UPDATE_CONFLICT_IDENTIFIER,
   isUpdateConflict,
   showConflictFlash,
@@ -86,7 +86,7 @@ describe('conflict flash', () => {
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
 
-    expect(url).toBe(`${CONFLICT_FLASH_PATH}?scheme=danger`);
+    expect(url).toBe(`${conflictFlashPath()}?scheme=danger`);
     expect(init.headers).toEqual({ Accept: TURBO_STREAM });
     // Turbo performs the stream it was handed; the banner is in the region once it has.
     await vi.waitFor(() => {
@@ -99,7 +99,7 @@ describe('conflict flash', () => {
 
     await showConflictFlash();
 
-    expect(fetchMock).toHaveBeenCalledWith(`/openproject${CONFLICT_FLASH_PATH}?scheme=danger`, expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith(`/openproject${conflictFlashPath()}?scheme=danger`, expect.anything());
   });
 
   it('reports a failed request without rendering anything', async () => {

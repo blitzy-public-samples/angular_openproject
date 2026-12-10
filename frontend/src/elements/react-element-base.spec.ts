@@ -52,6 +52,10 @@ const BODY_CLASS_TAG = 'op-test-planning-body-class-view';
 const THROWING_TAG = 'op-test-planning-throwing-view';
 const GUARD_TAG = 'op-test-planning-guarded-view';
 const QUERY_TAG = 'op-test-planning-query-view';
+const STYLE_SHEET_TAG = 'op-test-planning-stylesheet-view';
+
+const STYLE_SHEET_ID = 'op-test-planning-stylesheet';
+const STYLE_SHEET_CSS = 'op-test-planning-stylesheet-view { display: block; height: 100%; }';
 
 const PENDING_QUERY_KEY = ['op-test-react-element-base-pending-query'];
 
@@ -180,6 +184,13 @@ defineReactElement<void>({
   render: () => createElement(PendingQueryView),
 });
 
+defineReactElement<void>({
+  tag: STYLE_SHEET_TAG,
+  styleSheets: [{ id: STYLE_SHEET_ID, css: STYLE_SHEET_CSS }],
+  readProps: () => undefined,
+  render: () => createElement('p', { className: 'op-test-probe-label' }, 'styled view'),
+});
+
 // Defining the same tag a second time must change nothing: the guard returns before
 // `customElements.define` is reached, so neither of these functions can ever run.
 defineReactElement<void>({
@@ -263,6 +274,11 @@ describe('react element host', () => {
     // A failed case can leave an element connected, and `document.body` is shared by every spec
     // in this file; the base releases its own class on disconnect, this clears anything it missed.
     document.body.className = '';
+
+    // A sheet belongs to the document rather than to the elements that installed it, so it outlives
+    // this file's disconnects; removing it here keeps the sheet one case installs from reaching the next.
+    document.getElementById(STYLE_SHEET_ID)?.remove();
+
     removeMetaTags();
     consoleErrorSpy.mockRestore();
   });
@@ -553,6 +569,44 @@ describe('react element host', () => {
       disconnect(second);
 
       expect(document.body).not.toHaveClass('router--calendar');
+    });
+  });
+
+  describe('stylesheets', () => {
+    it('installs the sheet its definition declares once per document and keeps it after a disconnect', () => {
+      const first = createHost(STYLE_SHEET_TAG);
+      const second = createHost(STYLE_SHEET_TAG);
+
+      connect(first);
+
+      const installed = document.getElementById(STYLE_SHEET_ID);
+
+      expect(installed).toBeInstanceOf(HTMLStyleElement);
+      expect(installed?.parentElement).toBe(document.head);
+      expect(installed?.textContent).toBe(STYLE_SHEET_CSS);
+      expect(first).toHaveTextContent('styled view');
+
+      connect(second);
+
+      // A second element of the same tag finds the sheet already in the document and adds no other.
+      expect(document.querySelectorAll(`#${STYLE_SHEET_ID}`)).toHaveLength(1);
+      expect(second).toHaveTextContent('styled view');
+
+      disconnect(first, second);
+
+      // The rules are page state rather than mount state, so a disconnect leaves them in place.
+      expect(document.getElementById(STYLE_SHEET_ID)).toBe(installed);
+    });
+
+    it('installs no sheet for a definition that declares none', () => {
+      const sheetsBefore = document.head.querySelectorAll('style').length;
+      const element = createHost(HOST_TAG, { 'data-label': 'No sheet' });
+
+      connect(element);
+
+      expect(element).toHaveTextContent('No sheet');
+      expect(document.head.querySelectorAll('style')).toHaveLength(sheetsBefore);
+      expect(document.getElementById(STYLE_SHEET_ID)).toBeNull();
     });
   });
 

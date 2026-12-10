@@ -240,6 +240,36 @@ function mountMenu(props:Partial<SettingsMenuProps> = {}):HTMLElement {
   return container;
 }
 
+/**
+ * Records the elements the menu focuses, in order.
+ *
+ * `document.activeElement` cannot carry this assertion: the browser page these specs run in is not
+ * focused, so it reads `body` even where `focus()` was called on an element.
+ */
+function recordFocus():Element[] {
+  const focused:Element[] = [];
+
+  vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function focus(this:HTMLElement):void {
+    focused.push(this);
+  });
+
+  return focused;
+}
+
+/**
+ * The index of the one entry carrying the roving `tabIndex` 0 — the entry Tab reaches.
+ *
+ * Asserting the count here rather than in every case keeps the invariant the pattern rests on: two stops
+ * would give the menu two places in the page's tab order, none would drop the menu out of it.
+ */
+function tabStop(items:HTMLButtonElement[]):number {
+  const stops = items.filter((item) => item.getAttribute('tabindex') === '0');
+
+  expect(stops).toHaveLength(1);
+
+  return items.indexOf(stops[0]);
+}
+
 describe('SettingsMenu', () => {
   let confirmSpy:Mock;
 
@@ -316,7 +346,7 @@ describe('SettingsMenu', () => {
 
   // The planner's menu: it offers sharing nowhere, so the four entries below are all it ever has.
   it('offers Save, Save as, Rename view and Delete, and no sharing entry, each entered as a pressable menu item', () => {
-    mountMenu({ showCalendarSharing: false });
+    mountMenu({ query: SAVED_QUERY, showCalendarSharing: false });
     openMenu();
 
     const items = screen.getAllByRole<HTMLButtonElement>('menuitem');
@@ -329,6 +359,8 @@ describe('SettingsMenu', () => {
     ]);
 
     items.forEach((item) => {
+      // The replaced context menu's shape for an action with no address (`op-context-menu.html`), and the
+      // element the sharing spec presses: `click_button "Subscribe to calendar"`.
       expect(item.tagName).toBe('BUTTON');
       expect(item.getAttribute('type')).toBe('button');
       expect(item.classList.contains('menu-item')).toBe(true);
@@ -337,6 +369,28 @@ describe('SettingsMenu', () => {
       expect(item.getAttribute('aria-disabled')).toBe('false');
       expect(item.querySelector('.icon-action-menu')?.getAttribute('aria-hidden')).toBe('true');
     });
+  });
+
+  // The shape the settings-menu page object reads: `choose` finds the entry by `.menu-item` inside the
+  // dropdown it scopes to, and the sharing spec presses the entry as a button (`settings_menu.rb`).
+  it('renders one button per entry inside the dropdown the page object scopes to', () => {
+    mountMenu({ query: SAVED_QUERY, showCalendarSharing: true });
+    const dropdown = openMenu();
+
+    const buttons = [...dropdown.querySelectorAll<HTMLButtonElement>(`#${MENU_ID} button`)];
+
+    expect(buttons).toHaveLength(5);
+    expect(buttons.map((button) => button.getAttribute('role'))).toEqual(Array(5).fill('menuitem'));
+    expect(buttons.every((button) => button.classList.contains('menu-item'))).toBe(true);
+    expect(buttons.map((button) => (button.textContent ?? '').trim())).toEqual([
+      translationOf(SAVE_KEY),
+      translationOf(SAVE_AS_KEY),
+      translationOf(RENAME_KEY),
+      translationOf(DELETE_KEY),
+      translationOf(SHARE_KEY),
+    ]);
+    // Every entry acts inside the page it is rendered on, so none of them is a submit button.
+    expect(buttons.every((button) => button.getAttribute('type') === 'button')).toBe(true);
   });
 
   it('adds the calendar sharing entry last, and only when the view offers sharing', () => {
@@ -423,6 +477,47 @@ describe('SettingsMenu', () => {
     expect((listener.mock.calls[0][0] as CustomEvent).bubbles).toBe(true);
     expect(menu()).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // The replaced menu closed "Rename view" for a query the page has not stored: there is nothing to write a
+  // new name to, so the entry could only open a title that cannot be saved.
+  it.each<{ situation:string; query:HalResourceShape }>([
+    { situation: 'the query carries no identifier', query: UNSAVED_QUERY },
+    { situation: 'the query carries the placeholder identifier of an uncreated document', query: { id: 'new', name: 'Untitled' } as HalResourceShape },
+  ])('renders Rename view inactive when $situation, and pressing it opens the title for nobody', ({ query }) => {
+    const titleField = document.createElement('input');
+    titleField.name = TITLE_FIELD_NAME;
+    document.body.append(titleField);
+
+    const listener = vi.fn();
+    titleField.addEventListener(TRIGGER_EDITING_EVENT, listener);
+
+    mountMenu({ query });
+    openMenu();
+
+    const renameEntry = entry(translationOf(RENAME_KEY));
+
+    expect(renameEntry.classList.contains('menu-item')).toBe(true);
+    expect(renameEntry.classList.contains('inactive')).toBe(true);
+    expect(renameEntry.getAttribute('aria-disabled')).toBe('true');
+    // Not the native attribute: the recorded spec clicks the entry, which a disabled control would refuse.
+    expect(renameEntry.hasAttribute('disabled')).toBe(false);
+
+    fireEvent.click(renameEntry);
+
+    expect(listener).not.toHaveBeenCalled();
+    expect(menu()).not.toBeNull();
+  });
+
+  it('offers Rename view on a query the API already stores', () => {
+    mountMenu({ query: SAVED_QUERY });
+    openMenu();
+
+    const renameEntry = entry(translationOf(RENAME_KEY));
+
+    expect(renameEntry.classList.contains('menu-item')).toBe(true);
+    expect(renameEntry.classList.contains('inactive')).toBe(false);
+    expect(renameEntry.getAttribute('aria-disabled')).toBe('false');
   });
 
   it('deletes the stored query once the confirmation is accepted, then reports the deletion', async () => {
@@ -606,14 +701,120 @@ describe('SettingsMenu', () => {
     expect(menu()).toBeNull();
   });
 
+  // The menu declares `role="menu"`, so it owes the keyboard that role promises: focus enters it when it
+  // opens, the arrows walk it with wraparound, Home and End jump to its ends, and Tab leaves it.
+  it('moves focus onto the first entry when the menu opens, and keeps one entry in the tab order', () => {
+    const focused = recordFocus();
+
+    mountMenu({ query: SAVED_QUERY });
+    openMenu();
+
+    const items = screen.getAllByRole<HTMLButtonElement>('menuitem');
+
+    expect(focused).toHaveLength(1);
+    expect(focused[0]).toBe(items[0]);
+    expect(tabStop(items)).toBe(0);
+  });
+
+  it('walks the entries with the arrow keys and wraps at either end', () => {
+    const focused = recordFocus();
+
+    mountMenu({ query: SAVED_QUERY, showCalendarSharing: true });
+    openMenu();
+
+    const items = screen.getAllByRole<HTMLButtonElement>('menuitem');
+    const last = items.length - 1;
+
+    // Up from the first entry wraps to the last, and down from the last wraps back to the first.
+    fireEvent.keyDown(items[0], { key: 'ArrowUp' });
+    expect(focused.at(-1)).toBe(items[last]);
+    expect(tabStop(items)).toBe(last);
+
+    fireEvent.keyDown(items[last], { key: 'ArrowDown' });
+    expect(focused.at(-1)).toBe(items[0]);
+    expect(tabStop(items)).toBe(0);
+
+    fireEvent.keyDown(items[0], { key: 'ArrowDown' });
+    expect(focused.at(-1)).toBe(items[1]);
+    expect(tabStop(items)).toBe(1);
+  });
+
+  it('jumps to the first and last entry with Home and End', () => {
+    const focused = recordFocus();
+
+    mountMenu({ query: SAVED_QUERY, showCalendarSharing: true });
+    openMenu();
+
+    const items = screen.getAllByRole<HTMLButtonElement>('menuitem');
+    const last = items.length - 1;
+
+    fireEvent.keyDown(items[0], { key: 'End' });
+    expect(focused.at(-1)).toBe(items[last]);
+    expect(tabStop(items)).toBe(last);
+
+    fireEvent.keyDown(items[last], { key: 'Home' });
+    expect(focused.at(-1)).toBe(items[0]);
+    expect(tabStop(items)).toBe(0);
+  });
+
+  it('closes the menu on Tab and leaves focus to move on to the page', () => {
+    const focused = recordFocus();
+
+    mountMenu({ query: SAVED_QUERY });
+    openMenu();
+
+    fireEvent.keyDown(entry(translationOf(SAVE_KEY)), { key: 'Tab' });
+
+    expect(menu()).toBeNull();
+    // Escape hands focus back to the trigger; Tab does not, because the tab order continues on the page.
+    expect(focused).not.toContain(trigger());
+  });
+
+  it.each(['Enter', ' '])('presses the focused entry with the %s key', (key) => {
+    mountMenu({ query: SAVED_QUERY });
+    openMenu();
+
+    fireEvent.keyDown(entry(translationOf(SAVE_AS_KEY)), { key });
+
+    expect(requireElement(document.body, '[role="dialog"]')).not.toBeNull();
+    expect(menu()).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reaches an inactive entry with the keyboard, and pressing it runs nothing', () => {
+    stubDeleteRequest();
+    const onQueryDeleted = vi.fn();
+
+    mountMenu({ query: SAVED_QUERY, canDeleteQuery: false, onQueryDeleted });
+    openMenu();
+
+    const items = screen.getAllByRole<HTMLButtonElement>('menuitem');
+
+    // A closed entry is announced as disabled rather than skipped, so the keyboard may land on it.
+    fireEvent.keyDown(items[0], { key: 'End' });
+    expect(tabStop(items)).toBe(items.length - 1);
+
+    fireEvent.keyDown(items[items.length - 1], { key: 'Enter' });
+
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(onQueryDeleted).not.toHaveBeenCalled();
+    expect(menu()).not.toBeNull();
+  });
+
   it('closes the menu on Escape and hands focus back to the trigger', () => {
+    // Focus is observed through the `focus()` call the trigger receives, the technique every spec in this
+    // boundary records focus with: the page these specs run in is not focused, so `document.activeElement`
+    // reads `body` even after `focus()` was called.
+    const focused = recordFocus();
+
     mountMenu();
     openMenu();
 
     fireEvent.keyDown(document, { key: 'Escape' });
 
     expect(menu()).toBeNull();
-    expect(document.activeElement).toBe(trigger());
+    expect(focused.at(-1)).toBe(trigger());
   });
 });
 

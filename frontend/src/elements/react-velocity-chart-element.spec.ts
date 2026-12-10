@@ -164,11 +164,6 @@ afterEach(() => {
   document.body.className = '';
   Object.keys(CSS_VARIABLES).forEach((name) => document.body.style.removeProperty(name));
 
-  // Spec files share one browser page too, so the storage the cases assert over is emptied here
-  // rather than trusted to be empty on arrival.
-  localStorage.clear();
-  sessionStorage.clear();
-
   consoleErrorSpy.mockRestore();
 });
 
@@ -367,11 +362,10 @@ describe('two charts on one page', () => {
 
 describe('the browser state it leaves', () => {
   it('writes nothing into local or session storage while it is mounted', async () => {
-    // Spec files share one browser page, so the stores are emptied before the mount: the claim is
-    // that this element writes nothing, not that nothing was left in them by an earlier file.
-    localStorage.clear();
-    sessionStorage.clear();
-
+    // Spec files share one browser page, so the assertion is that one mount and its teardown add
+    // nothing to either store, not that an earlier file left no entry behind.
+    const localBefore = localStorage.length;
+    const sessionBefore = sessionStorage.length;
     const element = createHost({ [CHART_DATA_ATTRIBUTE]: ready() });
 
     connect(element);
@@ -380,7 +374,7 @@ describe('the browser state it leaves', () => {
 
     disconnect(element);
 
-    expect(localStorage.length).toBe(0);
-    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(localBefore);
+    expect(sessionStorage.length).toBe(sessionBefore);
   });
 });

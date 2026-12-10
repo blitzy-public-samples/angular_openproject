@@ -264,12 +264,12 @@ export interface BuildCalendarOptionsInput {
    */
   firstDayOfWeek:number;
   /**
-   * The user's time zone, as `GET /api/v3/configuration` reports it. Left out, FullCalendar renders
+   * The user's time zone, as the application configuration reports it. Left out, FullCalendar renders
    * in its own `local` zone, which is what the Angular calendar does when no time zone is configured.
    */
   timeZone?:string;
   /**
-   * The renderer of a day header's text, built from the date format `GET /api/v3/configuration`
+   * The renderer of a day header's text, built from the date format the application configuration
    * reports. Left out, FullCalendar renders its own header text, as the Angular calendar does when
    * no date format is configured.
    */
@@ -284,10 +284,11 @@ export interface BuildCalendarOptionsInput {
  * The calendar's FullCalendar options: the Angular calendar's `defaultOptions()` plus the options
  * its `wp-calendar` component added on top.
  *
- * `timeZone` and `dayHeaderContent` come from the application configuration, read through
- * `configurationPath()`. Each is placed on the option object only when the caller supplies it, so a
- * page without a configured time zone or date format keeps FullCalendar's own zone and header text —
- * which is what the Angular calendar renders in that case.
+ * `timeZone` and `dayHeaderContent` are optional inputs the caller may supply, and each is
+ * placed on the option object only when it is supplied. No shipped caller reads a configured time
+ * zone or date format from the application configuration — that address is not part of this tree's
+ * closed endpoint inventory — so the calendar keeps FullCalendar's own zone and its own header
+ * text, which is what the Angular calendar renders when neither is configured.
  */
 export function buildCalendarOptions(input:BuildCalendarOptionsInput):CalendarOptions {
   const initialView = calendarViewOrUndefined(input.initialView);

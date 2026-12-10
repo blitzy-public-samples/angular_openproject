@@ -37,7 +37,6 @@ import type { HalResourceShape } from '../api/hal';
 import type { BreadcrumbItem } from '../chrome/Breadcrumb';
 import { PageChrome } from '../chrome/PageChrome';
 import type { ViewPartition } from '../chrome/PageChrome';
-import { ErrorBoundary } from '../components/ErrorBoundary';
 import { ToastProvider, useToast } from '../components/Toast';
 import { usePageContext } from '../context/pageContext';
 import type { PageContext } from '../context/pageContext';
@@ -490,18 +489,15 @@ function useReportedFailure(error:unknown, report:(failure:unknown) => void):voi
  * The Team Planner, mounted by the `op-react-team-planner-view` element host.
  *
  * It takes no props: the element carries none, and everything the page renders is read from the URL,
- * the page context Rails rendered and the API. The boundary and the toast provider stand outermost so
- * that this view is a complete page on its own — a render-time exception is contained to the view and
- * a message has somewhere to go — and the host composes the query client and the page context above
- * them.
+ * the page context Rails rendered and the API. The toast provider stands outermost so that a message has
+ * somewhere to go, and the boundary that contains a render-time exception to this view belongs to the
+ * element host, which also composes the query client and the page context above the view.
  */
 export function TeamPlannerView():ReactElement {
   return (
-    <ErrorBoundary>
-      <ToastProvider>
-        <TeamPlannerScreen />
-      </ToastProvider>
-    </ErrorBoundary>
+    <ToastProvider>
+      <TeamPlannerScreen />
+    </ToastProvider>
   );
 }
 

@@ -35,13 +35,15 @@ import type { HalLink } from './hal';
  * so this spec is the executable record of the closed set it covers: an exported
  * builder cannot be added, renamed or re-encoded without a failure here. The
  * endpoints the Angular views call are exactly the rows the module answers — the
- * saved query and the default query, the three query paths
+ * saved query and the default query, the query paths
  * that carry a HAL action or file the created query (the save form, the iCal
- * action and the view of the page's module), the work package
+ * action and the view of the page's module), the query filter instances and their
+ * operators, the work package
  * collection, form, resource and schema, the working week and non-working days,
- * the capabilities the planner shades unassignable lanes from, the principal and
- * user autocompletes, the status list, the application
- * configuration and the meetings.
+ * the capabilities the planner shades unassignable lanes from, the principal
+ * autocomplete, the project collection the "Include projects" control lists, the
+ * meetings, and the four Rails page routes the work package menu and the conflict
+ * banner reach.
  *
  * Nothing here issues a request: every case is a pure string function or a call
  * that is expected to be refused.
@@ -82,25 +84,30 @@ type PathCase = [label:string, actual:string, expected:string];
 
 /**
  * Everything the module exports at runtime, and nothing else: the sixteen API
- * builders and the base they are rooted at, the filter and query-string
- * encoders, and the two functions that hand a HAL href back or expand it.
+ * builders and the base they are rooted at, the request builder for a query's
+ * published iCal action, the four Rails page-route builders, the filter and
+ * query-string encoders, and the function that hands a HAL href back.
  */
 const EXPORTED_NAMES:string[] = [
   'API_V3_BASE',
   'buildQueryString',
   'capabilitiesPath',
-  'configurationPath',
+  'conflictFlashPath',
   'defaultQueryPath',
+  'duplicatePath',
   'encodeFilters',
   'icalUrlRequest',
   'meetingsPath',
+  'moveToProjectPath',
   'nonWorkingDaysPath',
   'principalsPath',
+  'projectsPath',
+  'queryFiltersPath',
   'queryFormPath',
+  'queryOperatorsPath',
   'queryPath',
   'sameOriginHref',
-  'statusesPath',
-  'usersPath',
+  'timeEntryDialogPath',
   'viewsPath',
   'weekDaysPath',
   'workPackageFormPath',
@@ -174,6 +181,24 @@ const API_PATH_CASES:PathCase[] = [
     '/api/v3/views/work_packages_calendar',
   ],
   [
+    'one filter instance, named as the API names it',
+    endpoints.queryFiltersPath('assigned_to_id'),
+    '/api/v3/queries/filters/assigned_to_id',
+  ],
+  [
+    'one operator, encoded as the one segment its href carries',
+    endpoints.queryOperatorsPath('<>d'),
+    '/api/v3/queries/operators/%3C%3Ed',
+  ],
+  [
+    'the project collection the include-projects control lists',
+    endpoints.projectsPath({
+      filters: endpoints.encodeFilters([['active', '=', ['t']]]),
+      pageSize: 300,
+    }),
+    '/api/v3/projects?filters=%5B%7B%22active%22%3A%7B%22operator%22%3A%22%3D%22%2C%22values%22%3A%5B%22t%22%5D%7D%7D%5D&pageSize=300',
+  ],
+  [
     'the iCal sharing action as the API publishes it',
     endpoints.icalUrlRequest(ICAL_HREF, { token_name: TOKEN_NAME }).path,
     ICAL_HREF,
@@ -223,26 +248,53 @@ const API_PATH_CASES:PathCase[] = [
     endpoints.principalsPath(),
     '/api/v3/principals',
   ],
+];
+
+/**
+ * The Rails page routes the tree reaches, with the exact string each request travels to.
+ *
+ * They are app-relative rather than API v3 addresses — a caller prefixes `window.appBasePath` — so they are kept
+ * apart from the cases above, which the base-path assertion at the end of this spec holds to `/api/v3`.
+ */
+const PAGE_PATH_CASES:PathCase[] = [
   [
-    'the user autocomplete',
-    endpoints.usersPath(),
-    '/api/v3/users',
+    'the log time dialog of one work package',
+    endpoints.timeEntryDialogPath('42'),
+    '/work_packages/42/time_entries/dialog',
   ],
   [
-    'the status list',
-    endpoints.statusesPath(),
-    '/api/v3/statuses',
+    'the log time dialog of a work package named by number',
+    endpoints.timeEntryDialogPath(42),
+    '/work_packages/42/time_entries/dialog',
   ],
   [
-    'the application configuration',
-    endpoints.configurationPath(),
-    '/api/v3/configuration',
+    'the page a work package is moved to another project from',
+    endpoints.moveToProjectPath('42'),
+    '/work_packages/42/move/new',
+  ],
+  [
+    'the page a copy of a work package is made on',
+    endpoints.duplicatePath('42'),
+    '/work_packages/42/copy',
+  ],
+  [
+    'the action that renders the conflict banner',
+    endpoints.conflictFlashPath(),
+    '/work_packages/show_conflict_flash_message',
   ],
 ];
 
 describe('the planning api endpoints', () => {
   describe('the address of each builder', () => {
     for (const [label, actual, expected] of API_PATH_CASES) {
+      it(`builds ${label}`, () => {
+        expect(actual).toBe(expected);
+      });
+    }
+  });
+
+  describe('the address of each page route', () => {
+    for (const [label, actual, expected] of PAGE_PATH_CASES) {
       it(`builds ${label}`, () => {
         expect(actual).toBe(expected);
       });
@@ -590,7 +642,7 @@ describe('the planning api endpoints', () => {
     });
 
     it('keeps every produced path on the page origin', () => {
-      const produced = API_PATH_CASES.map(([, actual]) => actual);
+      const produced = [...API_PATH_CASES, ...PAGE_PATH_CASES].map(([, actual]) => actual);
 
       for (const path of produced) {
         expect({ path, origin: parse(path).origin }).toEqual({ path, origin: PAGE_ORIGIN });

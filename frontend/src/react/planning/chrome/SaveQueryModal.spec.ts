@@ -95,6 +95,11 @@ const MODAL_TITLE_ID = 'spotModalTitle';
 const NAME_INPUT_ID = 'save-query-name';
 /** The error slot wired to the field by id. */
 const NAME_ERROR_ID = 'save-query-name-error';
+/**
+ * The settings trigger the dialog hands focus back to, which the page renders in its toolbar. The
+ * replaced dialog named the same element in its `afterFocusOn`.
+ */
+const SETTINGS_TRIGGER_ID = 'work-packages-settings-button';
 
 /**
  * The keys the dialog asks the global translator for. The spec asserts these instead of the
@@ -302,6 +307,10 @@ interface MountOptions {
 }
 
 interface MountedModal {
+  /**
+   * The render container, which is what the closed state is asserted on: the open dialog is portalled
+   * into the page-wide overlay in `document.body`, so its own nodes are queried from there.
+   */
   container:HTMLElement;
   onClose:Mock;
   onSaved:Mock;
@@ -393,6 +402,36 @@ function requireElement<T extends Element>(root:ParentNode, selector:string):T {
   return element;
 }
 
+/**
+ * Records the elements the dialog focuses, in order.
+ *
+ * `document.activeElement` cannot carry this assertion: the browser page these specs run in is not
+ * focused, so it reads `body` even where `focus()` was called on an element.
+ */
+function recordFocus():Element[] {
+  const focused:Element[] = [];
+
+  vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function focus(this:HTMLElement):void {
+    focused.push(this);
+  });
+
+  return focused;
+}
+
+/**
+ * Puts the settings trigger on the page, which is what a close hands focus back to when this spec's
+ * toolbar — the component's owner — does not render one. The element is removed after every case.
+ */
+function appendSettingsTrigger():HTMLButtonElement {
+  const trigger = document.createElement('button');
+
+  trigger.type = 'button';
+  trigger.id = SETTINGS_TRIGGER_ID;
+  document.body.append(trigger);
+
+  return trigger;
+}
+
 /** The two routes a creation travels to, answered the way the API answers them. */
 function creationRoutes(form:unknown = FORM_DOCUMENT, created:unknown = CREATED_QUERY):Route[] {
   return [
@@ -429,6 +468,7 @@ afterEach(() => {
   // The rendered tree, the page-globals, the spies and the meta tag all belong to a single case.
   cleanup();
   csrfMeta.remove();
+  document.querySelectorAll(`#${SETTINGS_TRIGGER_ID}`).forEach((trigger) => trigger.remove());
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -562,13 +602,22 @@ describe('SaveQueryModal', () => {
     const { container } = mountModal({ open: false });
 
     expect(container.innerHTML).toBe('');
+    expect(document.body.querySelector('.spot-modal-overlay')).toBeNull();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('renders the dialog with the name field and its two actions', () => {
-    const { container } = mountModal();
+    mountModal();
     const form = dialog();
+
+    // The dialog is teleported into the page-wide overlay, which is what gives it the backdrop, the
+    // centring and the scroll containment, and what keeps it out of the toolbar item the stylesheet
+    // hides below the tablet breakpoint.
+    const overlay = form.parentElement;
+
+    expect(overlay?.className).toBe('spot-modal-overlay spot-modal-overlay_active');
+    expect(overlay?.parentElement).toBe(document.body);
 
     expect(form.tagName).toBe('FORM');
     expect(form).toHaveClass('spot-modal');
@@ -580,7 +629,7 @@ describe('SaveQueryModal', () => {
     // with a bubble of its own before the API's own message could be shown.
     expect(form.hasAttribute('novalidate')).toBe(true);
 
-    const header = requireElement<HTMLElement>(container, `#${MODAL_TITLE_ID}`);
+    const header = requireElement<HTMLElement>(document.body, `#${MODAL_TITLE_ID}`);
 
     expect(header.tagName).toBe('H1');
     expect(header).toHaveClass('spot-modal--header');
@@ -596,7 +645,7 @@ describe('SaveQueryModal', () => {
     expect(input.value).toBe('');
     expect(input.getAttribute('aria-invalid')).toBe('false');
 
-    const actionBar = requireElement<HTMLElement>(container, '.spot-action-bar');
+    const actionBar = requireElement<HTMLElement>(document.body, '.spot-action-bar');
     const cancel = cancelButton();
     const save = saveButton();
 
@@ -605,8 +654,32 @@ describe('SaveQueryModal', () => {
     expect(cancel.getAttribute('type')).toBe('button');
     expect(save.getAttribute('type')).toBe('submit');
     expect(save).toHaveClass('-primary');
-    expect(save).toBeEnabled();
+    // No name is typed yet, and the replaced dialog disabled Save until one was: the field is empty in
+    // the markup it renders, so the action starts closed.
+    expect(save).toBeDisabled();
     expect(requestedKeys()).toEqual(expect.arrayContaining([TITLE_KEY, NAME_LABEL_KEY, CANCEL_KEY, SAVE_KEY]));
+  });
+
+  it('keeps Save closed until a name is typed, and issues nothing for a blank one', () => {
+    const { onClose, onSaved } = mountModal();
+
+    // A blank name is what the replaced dialog refused on its button (`isBusy || !queryName`), so the
+    // press cannot become a form POST and a write.
+    expect(saveButton()).toBeDisabled();
+
+    fireEvent.click(saveButton());
+    // Enter in the empty field is the same refusal: an implicit submission reaches the handler too.
+    fireEvent.submit(dialog());
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(document.body.querySelector(`#${NAME_ERROR_ID}`)).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+
+    enterName(QUERY_NAME);
+
+    expect(saveButton()).toBeEnabled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('closes when the user cancels', () => {
@@ -619,8 +692,87 @@ describe('SaveQueryModal', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('moves focus onto the name field as it opens', () => {
+    const focused = recordFocus();
+
+    mountModal();
+
+    // The replaced dialog focused the name field in `onOpen`, and a dialog the keyboard cannot tab out
+    // of has to start inside itself.
+    expect(focused[0]).toBe(nameInput());
+    expect(dialog().contains(focused[0])).toBe(true);
+  });
+
+  it('wraps Tab around the dialog instead of letting it leave', () => {
+    mountModal();
+
+    // A typed name keeps both actions enabled, so the dialog's last control is its Save button.
+    enterName(QUERY_NAME);
+
+    const focused = recordFocus();
+    const first = nameInput();
+    const last = saveButton();
+    // The runner's page holds no focus of its own, so the control Tab starts from is stated here
+    // rather than read from `document.activeElement`.
+    const activeElement = vi.spyOn(document, 'activeElement', 'get');
+
+    activeElement.mockReturnValue(last);
+    fireEvent.keyDown(last, { key: 'Tab' });
+    activeElement.mockReturnValue(first);
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
+
+    // Save is the last control and the name field the first, so each direction returns to the other
+    // end of the dialog.
+    expect(focused).toEqual([first, last]);
+  });
+
+  it.each<{ situation:string; close:() => void }>([
+    { situation: 'the user cancels', close: () => fireEvent.click(cancelButton()) },
+    { situation: 'the user presses Escape', close: () => fireEvent.keyDown(dialog(), { key: 'Escape' }) },
+  ])('hands focus back to the settings trigger when $situation', ({ close }) => {
+    const trigger = appendSettingsTrigger();
+    const focused = recordFocus();
+
+    mountModal();
+    close();
+
+    // The trigger is what opened the dialog on the page, and the element the replaced dialog's
+    // `afterFocusOn` handed focus back to on every close path.
+    expect(focused[focused.length - 1]).toBe(trigger);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it.each<{ situation:string; detach:boolean }>([
+    { situation: 'is still on the page', detach: false },
+    { situation: 'has left the page', detach: true },
+  ])('hands focus back to the element that opened it while it $situation', ({ detach }) => {
+    const trigger = appendSettingsTrigger();
+    const opener = document.createElement('button');
+    const activeElement = vi.spyOn(document, 'activeElement', 'get');
+
+    document.body.append(opener);
+    activeElement.mockReturnValue(opener);
+
+    const focused = recordFocus();
+
+    mountModal();
+
+    if (detach) {
+      opener.remove();
+    }
+
+    activeElement.mockReturnValue(document.body);
+    fireEvent.click(cancelButton());
+
+    // The opener keeps the focus while it is on the page; once it is gone the settings trigger takes
+    // it, which is the element the replaced dialog always named.
+    expect(focused[focused.length - 1]).toBe(detach ? trigger : opener);
+
+    opener.remove();
+  });
+
   it('saves the typed name as a new query, hands it on and closes', async () => {
-    const { container, onClose, onSaved } = mountModal();
+    const { onClose, onSaved } = mountModal();
 
     enterName(QUERY_NAME);
     submitDialog();
@@ -641,7 +793,7 @@ describe('SaveQueryModal', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(requestedKeys()).toContain(SAVED_KEY);
 
-    const toast = requireElement<HTMLElement>(container, '.op-toast.-success');
+    const toast = requireElement<HTMLElement>(document.body, '.op-toast.-success');
 
     expect(toast).toHaveTextContent(translationOf(SAVED_KEY));
   });
@@ -654,7 +806,7 @@ describe('SaveQueryModal', () => {
       { method: 'POST', path: CREATE_URL, respond: () => pending.promise },
     ]);
 
-    const { container, onClose, onSaved } = mountModal();
+    const { onClose, onSaved } = mountModal();
 
     enterName(QUERY_NAME);
     submitDialog();
@@ -666,7 +818,7 @@ describe('SaveQueryModal', () => {
 
     pending.resolve(jsonResponse(422, { message: API_REFUSAL }));
 
-    await waitFor(() => { expect(container.querySelector('.form--field-errors')).not.toBeNull(); });
+    await waitFor(() => { expect(document.body.querySelector('.form--field-errors')).not.toBeNull(); });
 
     expect(saveButton()).toBeEnabled();
     expect(onSaved).not.toHaveBeenCalled();
@@ -680,13 +832,13 @@ describe('SaveQueryModal', () => {
     expect(input.getAttribute('aria-invalid')).toBe('true');
     expect(input.getAttribute('aria-describedby')).toBe(NAME_ERROR_ID);
 
-    const fieldError = requireElement<HTMLElement>(container, `.form--field-errors#${NAME_ERROR_ID}`);
+    const fieldError = requireElement<HTMLElement>(document.body, `.form--field-errors#${NAME_ERROR_ID}`);
 
     // The API's message is a text child, so a refusal shaped like markup would stay literal.
     expect(fieldError.textContent).toBe(API_REFUSAL);
-    expect(requireElement<HTMLElement>(container, '.form--validation-error').childElementCount).toBe(0);
+    expect(requireElement<HTMLElement>(document.body, '.form--validation-error').childElementCount).toBe(0);
 
-    const toast = requireElement<HTMLElement>(container, '.op-toast.-error');
+    const toast = requireElement<HTMLElement>(document.body, '.op-toast.-error');
 
     expect(toast).toHaveTextContent(API_REFUSAL);
     expect(requestedKeys()).toContain(FAILURE_KEY);

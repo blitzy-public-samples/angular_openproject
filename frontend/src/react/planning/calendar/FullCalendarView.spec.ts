@@ -54,7 +54,9 @@
  * is compared with the string the stub answered with, never with a translation.
  */
 
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import {
+  act, cleanup, fireEvent, render, waitFor,
+} from '@testing-library/react';
 import { createElement } from 'react';
 import type { Mock } from 'vitest';
 import {
@@ -255,20 +257,31 @@ const WORK_PACKAGES_REQUEST_PATH = pathnameOf(workPackagesPath(undefined, PROJEC
  * `_links.type` decides the event's highlight classes and `_links.update` decides whether the event may
  * be dragged or resized, so both are part of the fixture rather than incidental detail.
  */
-function workPackageFixture(options?:{ update?:boolean; subject?:string }):WorkPackageLike {
+function workPackageFixture(options?:{
+  update?:boolean;
+  subject?:string;
+  id?:string;
+  parent?:boolean;
+}):WorkPackageLike {
+  const id = options?.id ?? WORK_PACKAGE_ID;
   const links:NonNullable<WorkPackageLike['_links']> = { type: { href: '/api/v3/types/1' } };
 
   if (options?.update !== false) {
-    links.update = { href: `/api/v3/work_packages/${WORK_PACKAGE_ID}` };
+    links.update = { href: `/api/v3/work_packages/${id}` };
+  }
+
+  // A parent is written the way a document says it: by naming a child. `isLeaf` is not a member the API
+  // publishes, so the fixture must not carry one either.
+  if (options?.parent === true) {
+    links.children = [{ href: `/api/v3/work_packages/${id}0` }];
   }
 
   return {
-    id: WORK_PACKAGE_ID,
-    displayId: WORK_PACKAGE_ID,
+    id,
+    displayId: id,
     subject: options?.subject ?? WORK_PACKAGE_SUBJECT,
     startDate: dayKeyOf(dateOfIsoWeekday(1)),
     dueDate: dayKeyOf(dateOfIsoWeekday(2)),
-    isLeaf: true,
     _links: links,
   };
 }
@@ -428,6 +441,20 @@ async function waitUntil(condition:() => boolean, description:string):Promise<vo
       throw new Error(`Timed out waiting for ${description}.`);
     }
   }, { timeout: WAIT_TIMEOUT_MS });
+}
+
+/**
+ * The distinct days the rendered grid draws, in order.
+ *
+ * FullCalendar marks both the column header and the body cell of a day with `fc-day[data-date]`, so a
+ * week view answers fourteen cells for seven days. The day keys, deduplicated, are the window itself.
+ */
+function drawnDays(container:HTMLElement):string[] {
+  const keys = Array.from(container.querySelectorAll<HTMLElement>('.fc-day[data-date]'))
+    .map((cell) => cell.dataset.date ?? '')
+    .filter((date) => date !== '');
+
+  return [...new Set(keys)].sort();
 }
 
 /** The first event whose text or attributes satisfy the predicate. */
@@ -718,6 +745,38 @@ describe('FullCalendarView', () => {
       // sequence through the real page by the Rails end-to-end spec under `modules/calendar/spec/features/`.
     });
 
+    it('offers the drag to a leaf work package in automatic scheduling, and withholds it from a parent', async () => {
+      // Neither document carries a leaf flag: one names no child, the other names one, and neither
+      // schedules its own dates. The leaf owns its dates, so it may be moved; the parent takes them from
+      // its child, so it may not — the pair `OpWorkPackagesCalendarService#dateEditable` decided.
+      stubApi({
+        workPackages: collection([
+          workPackageFixture({ id: '42', subject: 'Leaf in automatic scheduling' }),
+          workPackageFixture({ id: '43', subject: 'Parent with a child', parent: true }),
+        ]),
+      });
+      const { container } = mountView();
+
+      const leaf = await waitForEvent(
+        container,
+        (event) => event.dataset.workPackageId === '42',
+        'the leaf work package event',
+      );
+      const parent = await waitForEvent(
+        container,
+        (event) => event.dataset.workPackageId === '43',
+        'the parent work package event',
+      );
+
+      expect(leaf.matches('.fc-event-draggable')).toBe(true);
+      await userEvent.hover(leaf);
+      expect(leaf.querySelector('.fc-event-resizer-end')).not.toBeNull();
+
+      // The two selectors `Pages::Calendar#expect_wp_not_draggable` and `#expect_wp_not_resizable` use.
+      expect(parent.matches('.fc-event:not(.fc-event-draggable)')).toBe(true);
+      expect(parent.querySelector('.fc-event-resizer-end')).toBeNull();
+    });
+
     it('draws a meeting as its own event, titled with the project it belongs to', async () => {
       stubApi();
       const { container } = mountView();
@@ -788,6 +847,42 @@ describe('FullCalendarView', () => {
       expect(written.pathname).toBe(CALENDAR_PATH);
       expect(written.searchParams.get('cdate')).toBe(formatCalendarDate(new Date()));
       expect(written.searchParams.get('cview')).toBe(WEEK_VIEW);
+    });
+
+    it('follows the window a popstate restored, re-reading cdate and cview from the address', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      // The month grid draws more than one week, which is what tells it apart from the restored one.
+      await waitUntil(() => drawnDays(container).length > 7, 'the month grid');
+
+      // A day two months out, so the restored window cannot be mistaken for the month already drawn.
+      const restoredDate = formatCalendarDate(new Date(Date.now() + (60 * 24 * 60 * 60 * 1000)));
+
+      // Browser-back lands on an entry the calendar pushed: the address changes and the navigation is
+      // announced as `popstate`, which is where the view re-reads `cdate` and `cview` from. Dispatched
+      // inside `act` because the re-read is a React state update, which nothing else would flush here.
+      act(() => {
+        window.history.replaceState({}, '', `${CALENDAR_PATH}?cdate=${restoredDate}&cview=${WEEK_VIEW}`);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+
+      // The restored view is applied to the live calendar, not only reported: the grid becomes the one
+      // week that holds the restored day, which a month grid is not.
+      await waitUntil(() => drawnDays(container).length === 7, 'the week grid of the restored window');
+
+      // Exactly the one week that holds the restored day.
+      expect(drawnDays(container)).toHaveLength(7);
+      const shown = visibleWindow(container);
+      expect(restoredDate >= shown.from).toBe(true);
+      expect(restoredDate < shown.to).toBe(true);
+
+      // `cview` names the restored view in the address the browser is on, and the window it landed on is
+      // what the calendar recorded there.
+      const restored = new URL(window.location.href);
+      expect(restored.pathname).toBe(CALENDAR_PATH);
+      expect(restored.searchParams.get('cview')).toBe(WEEK_VIEW);
+      expect(restored.searchParams.get('cdate')).toBe(shown.from);
     });
   });
 

@@ -108,10 +108,10 @@ function i18nLocale():string|undefined {
  * dashed `data-first-day-of-week` is the documented form a fixture may carry.
  *
  * No date format is exposed here, by design: it is not part of the initializer meta Rails emits,
- * and adding a meta tag of our own is likewise forbidden. The configured format is published by
- * `GET /api/v3/configuration` (see `configurationPath()` in the api module), which the calendar
- * view reads and hands to `buildCalendarOptions` as its day-header renderer; a page that configures
- * no date format therefore keeps FullCalendar's own header text.
+ * and adding a meta tag of our own is likewise forbidden. No shipped caller reads a configured date
+ * format either — the application configuration is not part of this tree's closed endpoint
+ * inventory — so the calendar keeps FullCalendar's own header text and no day-header renderer is
+ * built from a setting.
  */
 export function readLocale():LocaleInfo {
   const meta = initializerMeta();

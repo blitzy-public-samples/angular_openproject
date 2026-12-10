@@ -428,9 +428,9 @@ describe('calendarOptions', () => {
       expect('initialView' in options).toBe(false);
     });
 
-    // Both options read the configured time zone and the configured date format from
-    // `GET /api/v3/configuration` (through `configurationPath()`), so they reach FullCalendar only when
-    // the caller resolved that configuration and handed the values on.
+    // Both options are optional inputs the caller may supply, so they reach FullCalendar only when
+    // the caller handed the values on; nothing in this tree supplies them, and no configured zone or
+    // date format is read from the application configuration.
     it('omits the time zone and the day header content when the configuration supplies neither', () => {
       const options = buildCalendarOptions(buildInput());
 

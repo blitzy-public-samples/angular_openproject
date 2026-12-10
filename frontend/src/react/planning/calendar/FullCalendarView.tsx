@@ -215,6 +215,8 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     nonWorkingDays,
     // eslint-disable-next-line @typescript-eslint/unbound-method
     isNonWorkingDay,
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    isNonWorkingDayLocal,
     error: loadError,
     tooManyResultsText,
     // eslint-disable-next-line @typescript-eslint/unbound-method
@@ -402,11 +404,13 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     const workPackage = workPackageOf(arg.event);
     const api = calendarApi();
 
-    // A work package that may start or finish on a day nobody works has nothing to shade.
+    // A work package that may start or finish on a day nobody works has nothing to shade. The band
+    // decides each day in the viewer's own time zone, as the replaced band did; the day-cell class
+    // names keep the calendar's UTC read, so the two predicates are not interchangeable.
     if (workPackage?.ignoreNonWorkingDays !== true && api !== null) {
-      addNonWorkingDayBackgroundEvents(asCalendar(api), isNonWorkingDay);
+      addNonWorkingDayBackgroundEvents(asCalendar(api), isNonWorkingDayLocal);
     }
-  }, [calendarApi, isNonWorkingDay]);
+  }, [calendarApi, isNonWorkingDayLocal]);
 
   /**
    * Release the gesture's shading and the pointer-events FullCalendar set for the drag.
@@ -533,6 +537,34 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     handleEventResizeStop,
     handleEventClick,
   ]);
+
+  /*
+   * Follow a window the browser's history restored.
+   *
+   * `cdate` and `cview` are re-read on `popstate`, and the grid moves to the window that read
+   * produced: back and forward then show the days the URL names instead of the month the calendar
+   * happened to be on. A window the calendar already shows is left alone, so a `popstate` that
+   * restores the current one costs nothing. The events follow from the `datesSet` that the move
+   * fires, which is the same path a click on the header toolbar takes.
+   */
+  useEffect(() => {
+    const restored = navigation.restored;
+    const api = calendarApi();
+
+    if (restored === undefined || api === null) {
+      return;
+    }
+
+    if (restored.view !== undefined && api.view.type !== restored.view) {
+      // One call moves both: `changeView` takes the date the view should open on.
+      api.changeView(restored.view, restored.date);
+      return;
+    }
+
+    if (restored.date !== undefined) {
+      api.gotoDate(restored.date);
+    }
+  }, [calendarApi, navigation.restored]);
 
   /*
    * A failed request is reported and the calendar stays: the grid, its shading, its navigation

@@ -106,10 +106,10 @@ function currentCrumb(item:BreadcrumbItem, lastItemSection:string | null | undef
  * the user is on rather than linking anywhere, and no crumb carries an action of its own, so
  * no crumb is rendered as a button.
  *
- * The markup is only half of the reproduction: `op-breadcrumbs.component.sass` reaches the
- * page as Angular *component* styles, scoped to that component's own DOM, so it does not
- * cover this markup. The switched view therefore needs those rules available globally, which
- * is a change to the shared global stylesheets rather than to the React tree.
+ * The markup is only half of the reproduction: `op-breadcrumbs.component.sass` reaches the page as Angular
+ * *component* styles, scoped to that component's own DOM, so it does not cover this markup. The rules it
+ * holds are therefore declared in `chromeStyles.ts` and installed by the element hosts of both views, which
+ * is what gives these classes their inline layout and their separators under a React mount.
  */
 export function Breadcrumb({ items, lastItemSection }:BreadcrumbProps) {
   // Called before the empty guard, so the hook order stays the same on every render.

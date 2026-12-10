@@ -50,6 +50,7 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import type { MockInstance } from 'vitest';
+import { PAGE_CHROME_CSS, PAGE_CHROME_STYLE_ID } from '../react/planning/chrome/chromeStyles';
 import { queryClientOf } from './react-element-base';
 import './react-calendar-element';
 
@@ -194,8 +195,6 @@ afterEach(() => {
   document.body.className = '';
   window.history.replaceState({}, '', hrefBefore);
   removeCsrfMetaTag();
-  localStorage.clear();
-  sessionStorage.clear();
 
   consoleErrorSpy.mockRestore();
   vi.unstubAllGlobals();
@@ -343,6 +342,43 @@ describe('the class the page hangs off', () => {
   });
 });
 
+describe('the chrome stylesheet the page needs', () => {
+  // One sheet is installed per document and never removed, so a case reading the install starts from a
+  // document without it: the cases above have mounted this element already.
+  beforeEach(() => {
+    document.querySelectorAll(`#${PAGE_CHROME_STYLE_ID}`).forEach((style) => style.remove());
+  });
+
+  it('installs it once, in the head, with the breadcrumb rules scoped to this element', () => {
+    stubApi();
+
+    const first = createHost({ [QUERY_ID_ATTRIBUTE]: '"5"' });
+    const second = createHost({ [QUERY_ID_ATTRIBUTE]: '"6"' });
+
+    connect(first);
+
+    const installed = document.getElementById(PAGE_CHROME_STYLE_ID);
+
+    expect(installed).toBeInstanceOf(HTMLStyleElement);
+    expect(installed?.parentElement).toBe(document.head);
+    expect(installed?.textContent).toBe(PAGE_CHROME_CSS);
+    // The rules the Angular breadcrumb component's scoped stylesheet held and a React mount never
+    // receives: without them the crumbs keep the user agent's markers and stack instead of running inline.
+    expect(installed?.textContent).toContain(`${TAG} .op-breadcrumbs .op-breadcrumbs--item {`);
+    expect(installed?.textContent).toContain(`${TAG} .op-breadcrumbs .op-breadcrumbs--item:after {`);
+
+    connect(second);
+
+    // A second calendar on the page finds the sheet already there and adds no other.
+    expect(document.querySelectorAll(`#${PAGE_CHROME_STYLE_ID}`)).toHaveLength(1);
+
+    disconnect(first, second);
+
+    // The rules are page state rather than mount state, so a disconnect leaves them in place.
+    expect(document.getElementById(PAGE_CHROME_STYLE_ID)).toBe(installed);
+  });
+});
+
 describe('two calendars on one page', () => {
   it('gives each its own client and leaves the other untouched when one disconnects', async () => {
     stubApi();
@@ -432,11 +468,10 @@ describe('disconnecting', () => {
 describe('the browser state it leaves', () => {
   it('writes nothing into local or session storage while it is mounted', async () => {
     stubApi();
-    // Spec files share one browser page, so the stores are emptied before the mount: the claim is that
-    // this element writes nothing, not that nothing was left in them by an earlier file.
-    localStorage.clear();
-    sessionStorage.clear();
-
+    // Spec files share one browser page, so the assertion is that one mount and its teardown add
+    // nothing to either store, not that an earlier file left no entry behind.
+    const localBefore = localStorage.length;
+    const sessionBefore = sessionStorage.length;
     const element = createHost({ [QUERY_ID_ATTRIBUTE]: '"5"' });
 
     connect(element);
@@ -445,7 +480,7 @@ describe('the browser state it leaves', () => {
 
     disconnect(element);
 
-    expect(localStorage.length).toBe(0);
-    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(localBefore);
+    expect(sessionStorage.length).toBe(sessionBefore);
   });
 });

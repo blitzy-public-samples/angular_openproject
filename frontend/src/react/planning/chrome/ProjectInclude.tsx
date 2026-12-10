@@ -55,10 +55,9 @@
  * `apiV3Service.projects.signalled([active = t], select, { pageSize })`, and
  * `ApiV3Service#projects` is `apiV3CollectionEndpoint('projects')`
  * (`frontend/src/app/core/apiv3/api-v3.service.ts`), which resolves to
- * `/api/v3/projects`. The `api` module of this tree publishes no builder for that
- * collection, so the address is composed here from that module's `API_V3_BASE` and
- * its query encoder (`encodeFilters`, `buildQueryString`), which keeps its encoding
- * identical to every other request in the tree. The parameters mirror the Angular
+ * `/api/v3/projects`. The address comes from `projectsPath()` in the api module, so
+ * this control composes no URL of its own and the encoding of every request stays
+ * the one that module applies to the whole tree. The parameters mirror the Angular
  * request: `filters=[{active: {operator:'=', values:['t']}}]` — plus
  * `typeahead ** <term>` while the user searches — the six `select` fields the list
  * renders from, `sortBy=[["lft","asc"]]` and `pageSize=300`
@@ -124,7 +123,7 @@ import type {
   ChangeEvent, CSSProperties, FormEvent, ReactElement,
 } from 'react';
 import { apiGet } from '../api/client';
-import { API_V3_BASE, buildQueryString, encodeFilters } from '../api/endpoints';
+import { encodeFilters, projectsPath } from '../api/endpoints';
 import type { FilterTuple } from '../api/endpoints';
 import { extractCollection } from '../api/hal';
 import { useToast } from '../components/Toast';
@@ -284,12 +283,12 @@ export function projectsByIdsUrl(ids:string[]):string {
 
 /** One address of the project collection, over the filters a caller adds to the active ones. */
 function projectsUrl(filters:FilterTuple[]):string {
-  return `${API_V3_BASE}/projects${buildQueryString({
+  return projectsPath({
     filters: encodeFilters(filters),
     select: PROJECTS_SELECT,
     sortBy: JSON.stringify([['lft', 'asc']]),
     pageSize: PROJECTS_PAGE_SIZE,
-  })}`;
+  });
 }
 
 /**

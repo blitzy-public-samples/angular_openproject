@@ -32,7 +32,9 @@ import {
 import type { ReactElement } from 'react';
 
 import { apiFetch } from '../api/client';
-import { workPackagePath } from '../api/endpoints';
+import {
+  duplicatePath, moveToProjectPath, timeEntryDialogPath, workPackagePath,
+} from '../api/endpoints';
 import { useToast } from '../components/Toast';
 import { useI18n } from '../i18n/useI18n';
 import { turboNavigation, visitSplitCreate, visitSplitView } from '../query/useUrlState';
@@ -80,39 +82,6 @@ export const CANCEL_KEY = 'js.button_cancel';
 
 /** What a delete the server refused is reported with. */
 export const DELETE_FAILED_KEY = 'js.error.internal';
-
-/**
- * The route the log time dialog is rendered by, as `config/routes.rb` declares it.
- *
- * The replaced menu asked for exactly this address as a Turbo stream, which is the only way that
- * dialog is served: the work package has no time entry index page of its own.
- */
-export const TIME_ENTRY_DIALOG_PATH = '/work_packages';
-
-/** Where one work package's log time dialog lives. */
-export function timeEntryDialogPath(workPackageId:string):string {
-  return `${TIME_ENTRY_DIALOG_PATH}/${encodeURIComponent(workPackageId)}/time_entries/dialog`;
-}
-
-/** Where the page the work package is moved to another project from lives. */
-export function moveToProjectPath(workPackageId:string):string {
-  return `${workPackagesPathBase()}/${encodeURIComponent(workPackageId)}/move/new`;
-}
-
-/**
- * Where the page a copy of the work package is made on lives.
- *
- * The work package's project is known to the card by its API address alone, and the copy route the
- * replaced menu used is scoped by the project's *identifier*, which that address does not carry. The
- * unscoped route renders the same form and resolves the project from the work package itself.
- */
-export function duplicatePath(workPackageId:string):string {
-  return `${workPackagesPathBase()}/${encodeURIComponent(workPackageId)}/copy`;
-}
-
-function workPackagesPathBase():string {
-  return `${window.appBasePath ?? ''}/work_packages`;
-}
 
 /**
  * Ask for the log time dialog and render it into the page.

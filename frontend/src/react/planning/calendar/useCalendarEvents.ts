@@ -88,13 +88,17 @@ export interface WorkPackageLike {
   dueDate?:string | null;
   date?:string | null;
   duration?:string | null;
-  isLeaf?:boolean;
   scheduleManually?:boolean;
   ignoreNonWorkingDays?:boolean;
   _links?:{
     type?:{ href?:string | null };
     update?:unknown;
     updateImmediately?:unknown;
+    /**
+     * The child relation, published for a work package that has visible children and
+     * omitted for one that has none — which is how the document says it is a leaf.
+     */
+    children?:unknown;
   };
 }
 
@@ -173,22 +177,42 @@ export function isMilestoneWorkPackage(workPackage:WorkPackageLike):boolean {
 }
 
 /**
- * Whether a drag or a resize may change this work package's dates, which is the
- * port of `OpWorkPackagesCalendarService#dateEditable`.
+ * Whether a work package is a parent, read from the `children` relation the document
+ * carries.
  *
- * The Angular code asked the schema whether `startDate` and `dueDate` were
- * writable. That per-attribute decision is not reachable from a document either,
- * so the presence of an `update` link stands in for it: the API publishes that
- * relation exactly when the user may change the work package, which is the case
- * the calendar's "without permission to edit" spec pins down. The trade-off is
- * that a schema which refuses only one of the two attributes is not detected
- * until the form endpoint answers — that endpoint still validates every change
- * before the patch, so the write is refused and rolled back rather than lost.
+ * The API publishes no leaf flag: the representer emits `children` for the work packages
+ * that have visible children and omits it for the rest, so the relation's presence is the
+ * only statement of leaf-ness a document makes. A parent derives its own dates from its
+ * children, which is why it must not be dragged or resized on the calendar.
+ */
+function hasChildren(workPackage:WorkPackageLike):boolean {
+  const children = workPackage._links?.children;
+
+  return Array.isArray(children) && children.length > 0;
+}
+
+/**
+ * Whether a drag or a resize may change this work package's dates, which is the port of
+ * `OpWorkPackagesCalendarService#dateEditable`.
+ *
+ * The predicate is `(isLeaf || scheduleManually)`: a work package that owns its own dates
+ * may be moved, while a parent derives them from its children and is moved through those
+ * instead — unless it schedules its own dates despite having children. Leaf-ness is read
+ * from the document, never from a member the API does not publish.
+ *
+ * The Angular code asked the schema whether `startDate` and `dueDate` were writable. That
+ * per-attribute decision is not reachable from a document either, so the presence of an
+ * `update` link stands in for it: the API publishes that relation exactly when the user may
+ * change the work package, which is the case the calendar's "without permission to edit"
+ * spec pins down. The trade-off is that a schema which refuses only one of the two
+ * attributes is not detected until the form endpoint answers — that endpoint still
+ * validates every change before the patch, so the write is refused and rolled back rather
+ * than lost.
  */
 export function workPackageDateEditable(workPackage:WorkPackageLike):boolean {
   const updateLink = workPackage._links?.update ?? workPackage._links?.updateImmediately;
 
-  return Boolean(updateLink) && (workPackage.isLeaf === true || workPackage.scheduleManually === true);
+  return Boolean(updateLink) && (!hasChildren(workPackage) || workPackage.scheduleManually === true);
 }
 
 /**
@@ -365,6 +389,12 @@ export interface CalendarEventsResult {
   error?:unknown;
   /** Whether a day is not worked, over both the weekdays and the fetched days. */
   isNonWorkingDay(date:Date | string):boolean;
+  /**
+   * Whether a day is not worked, read in the viewer's own time zone — the predicate the
+   * background band shades by, because the band is what the user sees under the dates
+   * they drag.
+   */
+  isNonWorkingDayLocal(date:Date):boolean;
   /** The "too many results" notice, present only while the whole query did not fit. */
   tooManyResultsText?:string;
   /** Reloads the two event collections. The weekdays and the days are left alone. */
@@ -417,6 +447,12 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
     },
   });
 
+  /*
+   * Meetings belong to the calendar's event set: one that falls in the visible window is
+   * drawn on it. The Angular page's `showMeetings` switch was a default of the page that
+   * hosted the calendar rather than a rule of the calendar itself — the grids widget that
+   * shares the same component turned that switch on.
+   */
   const meetingsQuery = useQuery({
     queryKey: meetingsKey(meetingWindow),
     enabled: meetingWindow !== null,
@@ -455,6 +491,11 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
     [weekdays, nonWorkingDays],
   );
 
+  const isNonWorkingDayLocal = useCallback(
+    (date:Date):boolean => isNonWorkingDayLocalDate(date, weekdays, nonWorkingDays),
+    [weekdays, nonWorkingDays],
+  );
+
   const hiddenCount = tooManyResultsCount(workPackagesQuery.data);
   const tooManyResultsText = hiddenCount === null
     ? undefined
@@ -482,9 +523,44 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
       ?? meetingsQuery.error
       ?? undefined,
     isNonWorkingDay,
+    isNonWorkingDayLocal,
     tooManyResultsText,
     refetch,
   };
+}
+
+/**
+ * Whether a date is not worked, with both the weekday and the day key read in the
+ * viewer's own time zone.
+ *
+ * This is the predicate the background band shades by, and it is the local read on
+ * purpose: the band marks the days the user sees under the dates they drag, and the
+ * replaced band decided it locally — `moment(date).isoWeekday()` over the configured week
+ * and `moment(date).format('YYYY-MM-DD')` over the fetched days. A `Date` at local
+ * midnight therefore keys to the day the viewer's calendar shows, where the UTC read of
+ * {@link isNonWorkingDayDate} keys it to the previous day east of Greenwich. That UTC read
+ * is not replaced by this one — it is what the day-cell class names reproduce — and the
+ * two agree except east of Greenwich, which is the case this predicate is for.
+ *
+ * Empty lists mean nothing is known yet and never throw, and a date that is not a real
+ * date matches nothing.
+ */
+export function isNonWorkingDayLocalDate(
+  date:Date,
+  weekdays:WeekdayLike[],
+  nonWorkingDays:NonWorkingDayLike[],
+):boolean {
+  if (Number.isNaN(date.getTime())) {
+    return false;
+  }
+
+  const weekday = localIsoWeekday(date);
+  if (weekdays.some((entry) => entry.day === weekday && !entry.working)) {
+    return true;
+  }
+
+  const dayKey = localDayKey(date);
+  return nonWorkingDays.some((entry) => entry.date === dayKey);
 }
 
 /**
@@ -497,10 +573,14 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
  * includes the leading and trailing days of a month grid — the days the calendar
  * draws and the user can drop onto.
  *
- * Each day's keys are formatted in the viewer's own time zone, as
- * `moment(...).format('YYYY-MM-DD')` did. `toISOString()` would move a local
- * midnight to the previous day east of Greenwich, so the band would be laid on the
- * wrong day.
+ * Both the band's keys and its shading decision are read in the viewer's own time zone,
+ * because that is what the replaced band did: `moment(...).format('YYYY-MM-DD')` wrote
+ * each boundary and the weekday service plus the day-resource lookup decided each day,
+ * all three local. So the predicate handed in is
+ * {@link isNonWorkingDayLocalDate} rather than the UTC-keyed read: with
+ * `toISOString()` or a UTC weekday, a local midnight would move to the previous day east
+ * of Greenwich and the band would be laid on the wrong day. The day cells keep the UTC
+ * read on purpose, since their class names reproduce `applyNonWorkingDay` as it is.
  */
 export function addNonWorkingDayBackgroundEvents(
   calendar:Calendar,
@@ -721,6 +801,17 @@ function localDayKey(date:Date):string {
   const day = String(date.getDate()).padStart(2, '0');
 
   return `${yearOf(date)}-${month}-${day}`;
+}
+
+/**
+ * ISO weekday in the viewer's own time zone (1-7, Sunday as 7) — `moment(date).isoWeekday()`,
+ * which is what the weekday service read when the band chose its days. `getDay()` counts from
+ * Sunday as 0, the one difference between the two conventions.
+ */
+function localIsoWeekday(date:Date):number {
+  const day = date.getDay();
+
+  return day === 0 ? 7 : day;
 }
 
 function yearOf(date:Date):string {

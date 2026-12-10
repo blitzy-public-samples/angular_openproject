@@ -211,6 +211,17 @@ const QUERY_DOCUMENT = {
 const QUERY_WITHOUT_ACTIONS = { id: QUERY_ID, name: QUERY_NAME } as HalResourceShape;
 
 /**
+ * The same stored query carrying no name of its own: a calendar that was saved without one, which the
+ * API answers with an empty `name`. It is the state `Pages::Calendar#expect_title` and the calendar
+ * feature specs read "Unnamed calendar" in.
+ */
+const UNNAMED_QUERY_DOCUMENT = {
+  id: QUERY_ID,
+  name: null,
+  _links: { update: { href: QUERY_FORM_PATH, method: 'post' } },
+} as HalResourceShape;
+
+/**
  * The document the API answers an unsaved calendar with: no identifier, no name, and the form that can
  * create one. It is the state `Pages::Calendar#expect_title` defaults to — "Unnamed calendar" — before any
  * save has named the view.
@@ -639,6 +650,13 @@ describe('CalendarView', () => {
     return Array.from(container.querySelectorAll<HTMLAnchorElement>(BREADCRUMB_ITEM_SELECTOR));
   }
 
+  /** The text of the crumb naming the page the user is on. */
+  function currentCrumb(container:HTMLElement):string {
+    const crumbs = breadcrumbs(container);
+
+    return crumbs.length === 0 ? '' : (crumbs[crumbs.length - 1].textContent ?? '');
+  }
+
   /** Every address the page rendered, which none of them may carry an unresolved value in. */
   function renderedHrefs(container:HTMLElement):string[] {
     return Array.from(container.querySelectorAll('[href]'))
@@ -719,6 +737,26 @@ describe('CalendarView', () => {
       // A root deployment leaves `window.appBasePath` empty, so every address is built from that empty
       // string: an unresolved one would read `/undefined/projects/demo`, which this rejects.
       expect(renderedHrefs(container).filter((href) => href.includes('undefined'))).toEqual([]);
+    });
+
+    // The crumb naming the page and the toolbar title are one value, as they were on the replaced page:
+    // `selectedTitle` fed both, and only a query with no name of its own fell back to the unsaved title.
+    // A case reading `query.name` without that fallback renders an empty crumb and empty title, which
+    // neither row below accepts.
+    it.each<[string, unknown, string]>([
+      ['the name the stored query carries', QUERY_DOCUMENT, QUERY_NAME],
+      ['the unsaved title, for a stored query that carries no name', UNNAMED_QUERY_DOCUMENT, `i18n:${TITLE_KEY}`],
+    ])('names the current crumb and the page after %s', async (_description, document, expected) => {
+      stubApi({ queryDocument: document });
+
+      const container = renderCalendar({ calendar: StubCalendarArea });
+
+      await waitUntil(() => queryLoadCount() > 0, 'the query load');
+      await waitUntil(() => titleOf(container) === expected, `the page to be titled ${expected}`);
+      await waitUntil(() => currentCrumb(container) === expected, `the current crumb to read ${expected}`);
+
+      expect(currentCrumb(container)).toBe(titleOf(container));
+      expect(currentCrumb(container)).not.toBe('');
     });
 
     it('keeps only the page itself on a global, project-less page', () => {
@@ -838,7 +876,8 @@ describe('CalendarView', () => {
         'the calendar frame',
       );
 
-      // `content/modules/_calendar.sass` gives the calendar its height through this chain alone: the
+      // The sheet this view's element host installs, `calendar/calendarLayoutStyles.ts`, gives the
+      // calendar its height through this chain alone: the
       // partition container and the content column size the frame, and `.op-wp-calendar` fills them. A
       // frame that left the chain would keep its node and lose its box -- the state the calendar's
       // feature specs saw as an invisible grid and an invisible event -- which no assertion on the
@@ -1235,6 +1274,7 @@ describe('CalendarView', () => {
       // `icalUrl` relation is what leaves it enabled.
       const entry = screen.getByText(`i18n:${SHARE_CALENDAR_KEY}`);
 
+      // The entry is the button the sharing spec presses (`click_button "Subscribe to calendar"`).
       expect(entry.closest('button')?.getAttribute('aria-disabled')).toBe('false');
       // The rest of the menu the calendar page offers is there too, so the sharing entry is one of a set.
       expect(screen.getByText(`i18n:${SAVE_ENTRY_KEY}`)).toBeInTheDocument();

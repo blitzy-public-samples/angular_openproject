@@ -25,12 +25,12 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-import { useMemo } from 'react';
-import { readUrlState, setViewState } from '../query/useUrlState';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { readUrlState, setViewState, subscribeToPopState } from '../query/useUrlState';
 import { CalendarViewName, calendarViewOrUndefined } from './calendarOptions';
 
 /**
- * The calendar's window as the URL carried it when the view mounted.
+ * The calendar's window as the URL carries it.
  *
  * `date` is the `cdate` parameter verbatim — a `YYYY-MM-DD` day, never a datetime — and is
  * `undefined` when the URL carries none, which leaves FullCalendar on today. `view` is `cview`
@@ -59,12 +59,22 @@ export interface CalendarDateSetLike {
   };
 }
 
-/** What the calendar reads once at mount, and the writer it reports later navigation through. */
+/** What the calendar reads at mount, the window a history navigation restored, and the writer it reports later navigation through. */
 export interface CalendarNavigation {
   /** `cdate`, handed to FullCalendar untouched as `initialDate`. */
   initialDate?:string;
   /** `cview` as a registered view, or absent when the URL names another one. */
   initialView?:CalendarViewName;
+  /**
+   * The window a browser history navigation restored, in the shape `initialDate`/`initialView`
+   * carry, or `undefined` until a `popstate` reports a window other than the one already reported.
+   *
+   * A consumer moves the calendar to `restored.date`/`restored.view`; the mount-time pair stays as
+   * it was, because FullCalendar reads those only when it is created. A `popstate` that lands on
+   * the window the hook already reported re-reports nothing, so this member — and the object
+   * carrying it — keeps its identity and a consumer's memoised options are not rebuilt.
+   */
+  restored?:CalendarNavigationState;
   /** Records the window the user navigated to in the URL. */
   handleDatesSet(arg:CalendarDateSetLike):void;
 }
@@ -108,32 +118,65 @@ export function readCalendarNavigation(
 }
 
 /**
- * The calendar's initial window, read from the URL once per mount, together with the writer that
- * mirrors every window the user navigates to back into it.
+ * Whether two reported windows describe the same place.
+ *
+ * A `popstate` that restores the window this hook last reported as restored moves nothing, and
+ * reporting it again would rebuild every memo a consumer keyed on the returned object for a
+ * navigation the user cannot see.
+ */
+function isSameWindow(a:CalendarNavigationState, b:CalendarNavigationState):boolean {
+  return a.date === b.date && a.view === b.view;
+}
+
+/**
+ * The calendar's initial window, read from the URL once per mount, the window a browser history
+ * navigation restores, and the writer that mirrors every window the user navigates to back into it.
  *
  * Nothing here routes: Rails owns the URL, and this hook only keeps `cdate` and `cview` current so a
- * reload or a shared link opens the same window. Both initial values are read once, deliberately —
- * the write in `handleDatesSet` carries a `turbo.restorationIdentifier`, so browser-back triggers a
- * restoration visit that reloads the page and re-mounts this view to read those parameters again.
- * No post-mount read has a consumer here, so no listener is registered for one.
+ * reload or a shared link opens the same window. The initial pair is read once, deliberately:
+ * FullCalendar reads `initialDate` and `initialView` when it is created, so re-reading them would
+ * describe a window the calendar is not showing. The write in `handleDatesSet` carries a
+ * `turbo.restorationIdentifier`, so browser-back also triggers a restoration visit that re-mounts
+ * this view — and the `popstate` the same navigation fires is re-read through the shared
+ * subscription and reported as `restored`, so a consumer can follow the URL without a reload.
+ *
+ * The returned object keeps its identity unless the mount window or `restored` changes, so a
+ * consumer can memoise against it.
  */
 export function useCalendarNavigation():CalendarNavigation {
-  return useMemo<CalendarNavigation>(() => {
-    const { date, view } = readCalendarNavigation();
+  const initial = useMemo<CalendarNavigationState>(() => readCalendarNavigation(), []);
+  const [restored, setRestored] = useState<CalendarNavigationState|undefined>(undefined);
 
-    function handleDatesSet(arg:CalendarDateSetLike):void {
-      // `setViewState` is the only writer of these parameters, and it already holds both rules a
-      // second guard here would have to agree with. It records nothing while a split view is open:
-      // the details URL carries the parameters already, and pushing would add an entry that
-      // browser-back restores with the split view still visible — the rule
-      // `op-work-packages-calendar.service.ts:465-467` established. And it records nothing when the
-      // date and view pair is unchanged. Re-checking either here could only let the two disagree.
-      setViewState({
-        date: formatCalendarDate(arg.view.calendar.getDate()),
-        view: arg.view.type,
-      });
-    }
+  // The unsubscriber removes the very listener the shared subscription added, so no `popstate`
+  // handler outlives the view.
+  useEffect(() => subscribeToPopState(() => {
+    const next = readCalendarNavigation();
 
-    return { initialDate: date, initialView: view, handleDatesSet };
+    // Only the restore this hook already reported is compared against: browser-back that returns to
+    // the window the view mounted on is a navigation the calendar has to follow like any other, and
+    // skipping it here would leave the grid on the window the user navigated away from. Reporting
+    // the same restore twice would churn the consumer for nothing, so then the previous state object
+    // is kept and React renders no update for it.
+    setRestored((current) => (current !== undefined && isSameWindow(current, next) ? current : next));
+  }), []);
+
+  const handleDatesSet = useCallback((arg:CalendarDateSetLike):void => {
+    // `setViewState` is the only writer of these parameters, and it already holds both rules a
+    // second guard here would have to agree with. It records nothing while a split view is open:
+    // the details URL carries the parameters already, and pushing would add an entry that
+    // browser-back restores with the split view still visible — the rule
+    // `op-work-packages-calendar.service.ts:465-467` established. And it records nothing when the
+    // date and view pair is unchanged. Re-checking either here could only let the two disagree.
+    setViewState({
+      date: formatCalendarDate(arg.view.calendar.getDate()),
+      view: arg.view.type,
+    });
   }, []);
+
+  return useMemo<CalendarNavigation>(() => ({
+    initialDate: initial.date,
+    initialView: initial.view,
+    restored,
+    handleDatesSet,
+  }), [initial, restored, handleDatesSet]);
 }

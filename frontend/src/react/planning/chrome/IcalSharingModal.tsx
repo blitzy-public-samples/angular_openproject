@@ -27,6 +27,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, ReactElement } from 'react';
+import { createPortal } from 'react-dom';
 import { apiPost } from '../api/client';
 import { icalUrlRequest } from '../api/endpoints';
 import { findLink } from '../api/hal';
@@ -34,6 +35,7 @@ import type { HalResourceShape } from '../api/hal';
 import { isHalApiError, messageFor } from '../api/errors';
 import { useI18n } from '../i18n/useI18n';
 import { useToast } from '../components/Toast';
+import { DIALOG_OVERLAY_CLASSES, useQueryDialogFocus } from './queryDialog';
 
 /** The header's id, which is also what the dialog names itself by. */
 const MODAL_TITLE_ID = 'spotModalTitle';
@@ -87,6 +89,10 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
   const requestId = useRef(0);
   const inFlight = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+
+  /** The token-name field, which takes focus as the dialog opens. */
+  const tokenNameFieldRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useQueryDialogFocus({ open, initialFocusRef: tokenNameFieldRef });
 
   // Closing ends the dialog's lifetime: nothing typed, reported or still in flight survives it.
   useEffect(() => {
@@ -223,91 +229,100 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
     ? TOKEN_NAME_DESCRIPTION_ID
     : `${TOKEN_NAME_DESCRIPTION_ID} ${TOKEN_NAME_ERROR_ID}`;
 
-  return (
-    <form
-      className="spot-modal loading-indicator--location op-query-get-ical-url"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={MODAL_TITLE_ID}
-      aria-busy={busy}
-      // The server owns the validation messages: the browser must not answer an empty name with a
-      // bubble of its own before the API's "Name is mandatory" can be shown.
-      noValidate
-      onSubmit={handleSubmit}
-      onKeyDown={handleKeyDown}
-    >
-      <div id={MODAL_TITLE_ID} className="spot-modal--header">
-        {t('js.ical_sharing_modal.title')}
-      </div>
+  // The dialog is teleported into the page-wide overlay rather than rendered where the settings menu
+  // sits: the replaced dialog is portalled by `OpModalService` the same way, and the overlay — not the
+  // toolbar item that opens the dialog — is what carries the backdrop, the centring and the scroll
+  // containment, and keeps the dialog on screen where the toolbar item is hidden.
+  return createPortal(
+    <div className={DIALOG_OVERLAY_CLASSES}>
+      <form
+        ref={dialogRef}
+        className="spot-modal loading-indicator--location op-query-get-ical-url"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={MODAL_TITLE_ID}
+        aria-busy={busy}
+        // The server owns the validation messages: the browser must not answer an empty name with a
+        // bubble of its own before the API's "Name is mandatory" can be shown.
+        noValidate
+        onSubmit={handleSubmit}
+        onKeyDown={handleKeyDown}
+      >
+        <div id={MODAL_TITLE_ID} className="spot-modal--header">
+          {t('js.ical_sharing_modal.title')}
+        </div>
 
-      <div className="spot-divider" />
+        <div className="spot-divider" />
 
-      <div className="spot-modal--body spot-container">
-        <div className="op-toast -warning" tabIndex={0}>
-          <div className="op-toast--content" role="alert" aria-atomic="true">
-            <p>
-              <span>{t('js.ical_sharing_modal.warning')}</span>
-            </p>
+        <div className="spot-modal--body spot-container">
+          <div className="op-toast -warning" tabIndex={0}>
+            <div className="op-toast--content" role="alert" aria-atomic="true">
+              <p>
+                <span>{t('js.ical_sharing_modal.warning')}</span>
+              </p>
+            </div>
+          </div>
+
+          <p>{t('js.ical_sharing_modal.description')}</p>
+
+          <div className="spot-form-field">
+            <label className="spot-form-field--label" htmlFor={TOKEN_NAME_INPUT_ID}>
+              {t('js.ical_sharing_modal.token_name_label')}
+            </label>
+            <div className={`spot-text-field${focused ? ' spot-text-field_focused' : ''}`}>
+              <input
+                ref={tokenNameFieldRef}
+                id={TOKEN_NAME_INPUT_ID}
+                className="spot-text-field--input"
+                type="text"
+                name="name"
+                value={tokenName}
+                placeholder={t('js.ical_sharing_modal.token_name_placeholder')}
+                autoComplete="off"
+                autoFocus
+                aria-invalid={fieldError !== null}
+                aria-describedby={describedBy}
+                onChange={(event) => setTokenName(event.target.value)}
+                onFocus={() => setFocused(true)}
+                onBlur={() => setFocused(false)}
+              />
+            </div>
+            <div className="spot-form-field--description" id={TOKEN_NAME_DESCRIPTION_ID}>
+              {stripMarkup(t('js.ical_sharing_modal.token_name_description_text'))}
+            </div>
+            {fieldError === null
+              ? null
+              : (
+                <div className="spot-form-field--errors" id={TOKEN_NAME_ERROR_ID}>
+                  <div className="spot-form-field--error">{fieldError}</div>
+                </div>
+              )}
           </div>
         </div>
 
-        <p>{t('js.ical_sharing_modal.description')}</p>
-
-        <div className="spot-form-field">
-          <label className="spot-form-field--label" htmlFor={TOKEN_NAME_INPUT_ID}>
-            {t('js.ical_sharing_modal.token_name_label')}
-          </label>
-          <div className={`spot-text-field${focused ? ' spot-text-field_focused' : ''}`}>
-            <input
-              id={TOKEN_NAME_INPUT_ID}
-              className="spot-text-field--input"
-              type="text"
-              name="name"
-              value={tokenName}
-              placeholder={t('js.ical_sharing_modal.token_name_placeholder')}
-              autoComplete="off"
-              autoFocus
-              aria-invalid={fieldError !== null}
-              aria-describedby={describedBy}
-              onChange={(event) => setTokenName(event.target.value)}
-              onFocus={() => setFocused(true)}
-              onBlur={() => setFocused(false)}
-            />
+        <div className="spot-action-bar">
+          <div className="spot-action-bar--right">
+            <button
+              type="button"
+              className="button button_no-margin spot-modal--cancel-button spot-action-bar--action"
+              onClick={onClose}
+            >
+              {t('js.button_cancel')}
+            </button>
+            {/* Disabled only while a request is in flight: an empty name must reach the server so
+                that its own "Name is mandatory" is what the user reads. */}
+            <button
+              type="submit"
+              className="button button_no-margin -primary -with-icon icon-copy spot-action-bar--action"
+              disabled={busy}
+            >
+              {t('js.ical_sharing_modal.copy_url_label')}
+            </button>
           </div>
-          <div className="spot-form-field--description" id={TOKEN_NAME_DESCRIPTION_ID}>
-            {stripMarkup(t('js.ical_sharing_modal.token_name_description_text'))}
-          </div>
-          {fieldError === null
-            ? null
-            : (
-              <div className="spot-form-field--errors" id={TOKEN_NAME_ERROR_ID}>
-                <div className="spot-form-field--error">{fieldError}</div>
-              </div>
-            )}
         </div>
-      </div>
-
-      <div className="spot-action-bar">
-        <div className="spot-action-bar--right">
-          <button
-            type="button"
-            className="button button_no-margin spot-modal--cancel-button spot-action-bar--action"
-            onClick={onClose}
-          >
-            {t('js.button_cancel')}
-          </button>
-          {/* Disabled only while a request is in flight: an empty name must reach the server so
-              that its own "Name is mandatory" is what the user reads. */}
-          <button
-            type="submit"
-            className="button button_no-margin -primary -with-icon icon-copy spot-action-bar--action"
-            disabled={busy}
-          >
-            {t('js.ical_sharing_modal.copy_url_label')}
-          </button>
-        </div>
-      </div>
-    </form>
+      </form>
+    </div>,
+    document.body,
   );
 }
 
