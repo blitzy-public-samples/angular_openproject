@@ -47,11 +47,16 @@ RSpec.describe "Team planner (React custom element)",
   let(:start_of_week) { Time.zone.today.beginning_of_week(:sunday) }
   let(:this_tuesday) { start_of_week.next_occurring(:tuesday) }
   let(:this_thursday) { start_of_week.next_occurring(:thursday) }
+  # Holds the identifiers the DevTools protocol hands back for the state the hooks install.
+  let(:cdp_state) { {} }
 
+  # The add-existing drop below lands in the lane that draws first, which is this user's, so this user has
+  # to be assignable in their own right: without `work_package_assigned` the server refuses the update and
+  # the planner rolls the dropped event back.
   let!(:other_user) do
     create(:user,
            firstname: "Bernd",
-           member_with_permissions: { project => %w[view_work_packages view_team_planner] })
+           member_with_permissions: { project => %w[view_work_packages view_team_planner work_package_assigned] })
   end
 
   ##
@@ -68,39 +73,58 @@ RSpec.describe "Team planner (React custom element)",
   end
 
   ##
-  # Starts a fresh violation log for the current document and records every policy violation the
-  # document raises from then on, plus every console error.
-  #
-  # A listener can only be installed once a document has loaded, and every navigation discards it, so
-  # a violation raised while the first response is parsed is not observed here; the response header
-  # comparison covers that part of the policy check.
-  def track_csp_violations
-    page.execute_script(<<~JS)
+  # The script the browser runs at the start of every document, before any script that document itself
+  # carries: it opens a fresh violation log, then records every policy violation the document raises and
+  # every console error it logs.
+  def csp_probe_script
+    <<~JS
       window.__cspViolations = [];
       window.__consoleErrors = [];
 
-      if (!window.__cspTrackingInstalled) {
-        window.__cspTrackingInstalled = true;
-
-        document.addEventListener('securitypolicyviolation', function (event) {
-          window.__cspViolations.push({
-            directive: event.violatedDirective,
-            blockedURI: event.blockedURI
-          });
+      document.addEventListener('securitypolicyviolation', function (event) {
+        window.__cspViolations.push({
+          directive: event.violatedDirective,
+          blockedURI: event.blockedURI
         });
+      });
 
-        var originalConsoleError = console.error;
+      var originalConsoleError = console.error;
 
-        console.error = function () {
-          window.__consoleErrors.push(Array.prototype.slice.call(arguments).join(' '));
-          originalConsoleError.apply(this, arguments);
-        };
-      }
+      console.error = function () {
+        window.__consoleErrors.push(Array.prototype.slice.call(arguments).join(' '));
+        originalConsoleError.apply(this, arguments);
+      };
     JS
   end
 
   ##
-  # Asserts the current document raised no policy violation and logged no policy error.
+  # Registers that script with the browser's DevTools protocol, which runs it ahead of every document
+  # the driver opens or reloads from now on. Registered through the in-page session after a navigation
+  # instead, it could not see the violations this example exists for: the React chunks, the stylesheet
+  # FullCalendar injects at runtime and the `data:` icon font all reach the document while it parses,
+  # before anything the page itself could install. A script the protocol injects is not subject to the
+  # policy it watches. The planner is driven by the Selenium driver, whose CDP bridge is
+  # `execute_cdp`.
+  def install_csp_probe
+    browser = page.driver.browser
+    browser.execute_cdp("Page.enable")
+    cdp_state[:csp_probe] = browser.execute_cdp("Page.addScriptToEvaluateOnNewDocument",
+                                                source: csp_probe_script)["identifier"]
+  end
+
+  ##
+  # Removes the registration again. The driver page is shared across examples, so leaving it registered
+  # would have every later example of the run recording into this example's log.
+  def remove_csp_probe
+    identifier = cdp_state[:csp_probe]
+    return unless identifier
+
+    page.driver.browser.execute_cdp("Page.removeScriptToEvaluateOnNewDocument", identifier:)
+  end
+
+  ##
+  # Asserts the document the probe has been watching raised no policy violation and logged no policy
+  # error. Read through `evaluate_script` so Capybara supplies the `return` the raw WebDriver call lacks.
   def expect_no_csp_violations
     violations = page.evaluate_script("window.__cspViolations")
     console_errors = page.evaluate_script("window.__consoleErrors")
@@ -109,10 +133,14 @@ RSpec.describe "Team planner (React custom element)",
     expect(console_errors.grep(/content security policy/i)).to be_empty
   end
 
+  # The probe has to be in the browser before the first navigation of the example, and it has to be gone
+  # once the example ends.
+  before { install_csp_probe }
+  after { remove_csp_probe }
+
   it "renders the React element with one lane per assignee and no inputs" do
     team_planner.visit!
     team_planner.wait_for_loaded
-    track_csp_violations
 
     # The Rails view emits the React element, and the element marks the page it belongs to.
     expect(page).to have_css("op-react-team-planner-view")
@@ -140,13 +168,18 @@ RSpec.describe "Team planner (React custom element)",
     # reload below opens the planner the user saved rather than the unsaved one they started from.
     team_planner.save_as "React team planner"
     team_planner.wait_for_loaded
-    track_csp_violations
+
+    # The redirects produce documents of their own, and the probe starts a fresh log in each. Asserting
+    # once the saved planner's lanes have rendered ties the check to a document that has run, rather than
+    # to a log nothing has happened against yet.
+    team_planner.expect_assignee user
+    team_planner.expect_assignee other_user
+    expect(page).to have_css(".fc-timeline-lane.fc-resource", count: 2)
 
     expect_no_csp_violations
 
     team_planner.reload!
     team_planner.wait_for_loaded
-    track_csp_violations
 
     expect(page).to have_css("op-react-team-planner-view")
     team_planner.expect_title "React team planner"
@@ -160,15 +193,39 @@ RSpec.describe "Team planner (React custom element)",
   describe "dragging from the add-existing pane" do
     let!(:work_package) { create(:work_package, project:, subject: "Dragged task") }
 
-    it "moves a work package onto a date and persists it" do
+    # The pane's drag helper drops the card one header height below the day header, which is the first
+    # lane row (`Components::AddExistingPane#drag_wp_to_date`), and the lanes are ordered by title
+    # (`resourceOrder: 'title'` in frontend/src/react/planning/team-planner/plannerOptions.ts, where a
+    # resource's title is its assignee's name), so the drop lands on the assignee whose lane draws first.
+    # Computing that here keeps the assertion out of the business of which of the two names sorts first.
+    let(:first_lane_assignee) { [user, other_user].min_by(&:name) }
+
+    it "moves a work package of a saved two-assignee query onto a date and persists it" do
       team_planner.visit!
       team_planner.wait_for_loaded
-      track_csp_violations
 
-      # Exactly one assignee: the pane's drag helper drops into the first lane row, so a single lane
-      # keeps the assignee the work package gains unambiguous.
       team_planner.add_assignee user.name
+      team_planner.add_assignee other_user.name
       team_planner.expect_assignee user
+      team_planner.expect_assignee other_user
+      expect(page).to have_css(".fc-timeline-lane.fc-resource", count: 2)
+
+      # The whole proof runs against the saved two-assignee query: it is saved and reloaded first, so the
+      # drag, the persisted record and the reload after it all describe the query the plan specifies
+      # rather than an unsaved working copy.
+      team_planner.save_as "React team planner"
+      team_planner.wait_for_loaded
+
+      # The creation toast is dismissed here so the drop below is the only thing that can raise one: its
+      # success toast is what the assertion after the drop waits on, and a toast left over from the save
+      # would satisfy that wait before the update had been written.
+      team_planner.expect_and_dismiss_toaster(message: I18n.t("js.notice_successful_create"))
+      team_planner.expect_title "React team planner"
+      team_planner.expect_assignee user
+      team_planner.expect_assignee other_user
+      expect(page).to have_css(".fc-timeline-lane.fc-resource", count: 2)
+
+      expect_no_csp_violations
 
       add_existing_pane.open
       add_existing_pane.search work_package.subject
@@ -182,24 +239,25 @@ RSpec.describe "Team planner (React custom element)",
       expect(work_package.reload).to have_attributes(
         start_date: this_tuesday,
         due_date: this_tuesday,
-        assigned_to_id: user.id
+        assigned_to_id: first_lane_assignee.id
       )
 
       expect_no_csp_violations
 
       team_planner.reload!
       team_planner.wait_for_loaded
-      track_csp_violations
 
       # Both the event and the persisted record survive the reload.
-      team_planner.within_lane(user) do
+      team_planner.within_lane(first_lane_assignee) do
         team_planner.expect_event work_package
       end
+
+      expect(page).to have_css(".fc-timeline-lane.fc-resource", count: 2)
 
       expect(work_package.reload).to have_attributes(
         start_date: this_tuesday,
         due_date: this_tuesday,
-        assigned_to_id: user.id
+        assigned_to_id: first_lane_assignee.id
       )
 
       # The view mode the planner keeps in the URL, unchanged: the range the timeline draws is part
