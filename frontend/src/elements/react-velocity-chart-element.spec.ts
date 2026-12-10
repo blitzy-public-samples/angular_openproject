@@ -93,6 +93,19 @@ const ready = (overrides:Record<string, unknown> = {}):string => JSON.stringify(
 // nothing, which is the chart's no-results decision rather than a defect.
 const NOTHING_TO_DRAW = ready({ labels: [] });
 
+// The same report re-sent once the sprint it counts was closed: the payload a page writes into the
+// element when the velocity under the drawing changes.
+const REPLACED_SUMMARY = 'Bar chart of committed and completed story points of the last 3 sprints. Average velocity: 12 SP.';
+const REPLACED = ready({
+  labels: ['Sprint 1', 'A sprint with a very long name', 'Sprint 3'],
+  datasets: [
+    { label: 'Committed', data: [21, 13, 11] },
+    { label: 'Completed', data: [20, 9, 10] },
+  ],
+  average: 12,
+  summary: REPLACED_SUMMARY,
+});
+
 // A payload this chart cannot read. The chart reports it once, and the host must not add a second
 // entry: two would mean the host had parsed the payload as well.
 const NOT_JSON = '{oops';
@@ -232,6 +245,34 @@ describe('a payload the widget sends', () => {
   });
 });
 
+describe('a payload the page replaces in place', () => {
+  it('draws the new payload in the chart it already mounted', async () => {
+    const element = createHost({ [CHART_DATA_ATTRIBUTE]: ready() });
+
+    connect(element);
+
+    await vi.waitFor(() => expect(element.textContent).toContain(SUMMARY));
+
+    const firstClient = queryClientOf(element);
+    const mountNode = mountNodeOf(element);
+
+    act(() => {
+      element.setAttribute(CHART_DATA_ATTRIBUTE, REPLACED);
+    });
+
+    // The attribute is observed, so the payload a page writes into the element reaches the chart
+    // without the element being replaced: one canvas, one mount node and one client throughout, and
+    // the words the reader is told are the new payload's own.
+    await vi.waitFor(() => expect(element.textContent).toContain(REPLACED_SUMMARY));
+
+    expect(element.textContent).not.toContain(SUMMARY);
+    expect(element.querySelectorAll('canvas[role="img"]')).toHaveLength(1);
+    expect(element.firstElementChild).toBe(mountNode);
+    expect(queryClientOf(element)).toBe(firstClient);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe('a payload holding nothing to draw', () => {
   it('shows the blankslate in place of the canvas, and reports nothing', async () => {
     const element = createHost({ [CHART_DATA_ATTRIBUTE]: NOTHING_TO_DRAW });
@@ -251,7 +292,8 @@ describe('an element the server left without a payload', () => {
   it.each<[string, Record<string, string>]>([
     ['no chart-data attribute at all', {}],
     ['a blank chart-data attribute', { [CHART_DATA_ATTRIBUTE]: '   ' }],
-  ])('shows the blankslate and reports the payload once when it carries %s', async (_description, attributeValues) => {
+    ['a chart-data attribute holding no text', { [CHART_DATA_ATTRIBUTE]: '' }],
+  ])('shows the blankslate and reports nothing when it carries %s', async (_description, attributeValues) => {
     const element = createHost(attributeValues);
 
     connect(element);
@@ -259,11 +301,10 @@ describe('an element the server left without a payload', () => {
     await vi.waitFor(() => expect(element.querySelector('.blankslate')).not.toBeNull());
 
     expect(element.querySelector('canvas')).toBeNull();
-    // The host hands the attribute on unparsed, so the chart reads a missing payload as the
-    // unreadable one it is and earns the single diagnostic. A second entry would mean the host had
-    // parsed the payload too, which is the one thing this border must not do.
-    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
-    expect(String(consoleErrorSpy.mock.calls[0][0])).toContain('The velocity chart cannot be drawn');
+    // An attribute with no text is no payload rather than an unreadable one: the chart shows its
+    // no-results state and there is nothing to report. The host hands the attribute on unparsed, so an
+    // entry here would mean the host had parsed the payload too.
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 });
 

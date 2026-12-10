@@ -66,9 +66,14 @@ interface CalendarElementProps {
 // component's `styleUrls` and reach no React mount, so the host installs them, once per document for both
 // planning views.
 //
-// The element is handed to the view as well as the id it carries: the attribute is read once per mount, so a
-// save the page performs has to write the adopted query id back into it for the attribute to keep naming the
-// calendar the element shows.
+// The element is handed to the view as well as the id it carries: the attribute is read when the element
+// mounts, so a save the page performs has to write the adopted query id back into it for the attribute to
+// keep naming the calendar the element shows.
+//
+// `data-query-id` is deliberately not observed. The view writes the attribute itself -- that is how a save's
+// adopted id reaches it -- so re-reading the props on that write would feed the view's own value back to it
+// as a new input and reset the live view state the calendar is showing. The id a calendar shows changes by
+// navigating, which mounts a new element anyway.
 //
 // No provider and no toast wraps the view: the base already supplies the error boundary, the mount's own
 // query client and the page context, and the view renders its own toast inside. No `calendar` prop is passed

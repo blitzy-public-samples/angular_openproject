@@ -147,8 +147,14 @@ function problemOf(error:unknown):string {
 }
 
 // The payload is the server's, so a shape this chart cannot draw is reported rather than drawn as
-// an empty chart: the reader is told there is nothing to show, and the reason is logged once.
+// an empty chart: the reader is told there is nothing to show, and the reason is logged once. An
+// attribute carrying no text at all is not such a shape -- there is no payload to read and nothing
+// wrong to report -- so it takes the empty state, which is shown without the diagnostic.
 function parseChartData(chartData:string):ChartPayload {
+  if (chartData.trim() === '') {
+    return { state: 'empty' };
+  }
+
   let parsed:unknown;
 
   try {

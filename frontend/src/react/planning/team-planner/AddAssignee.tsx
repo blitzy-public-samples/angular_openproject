@@ -53,7 +53,7 @@ import type { QueryProps, QueryPropsFilter } from '../query/useQueryProps';
  *   AssigneeAutocompleter   the search field shown while an assignee is being added. It reads the
  *                           principals the field offers from `/api/v3/principals` and hosts the
  *                           registered Angular element, which renders the ng-select markup the
- *                           feature specs drive and filters the list locally as the user types.
+ *                           feature specs drive.
  *   AssigneeRemoveButton    the remove control of one lane, addressed by the principal's id.
  *
  * DOM contract. The planner's page object drives exactly these hooks, so they are the file's public
@@ -157,24 +157,56 @@ const AUTOCOMPLETER_SELECTOR = 'tp-add-assignee';
  * The `assignee` filter holds principals, and `opce-autocompleter` draws the principal markup —
  * avatar and name — for this resource, which is the markup the replaced component's field showed.
  *
- * The element does not search it. Its own search answers `[]` without asking the API as long as no
- * term has been typed, and the recorded `expect_user_selectable` examples open this field and expect
- * every member of the project to be offered before anything is typed, so the candidate list is read
- * here and handed to the element as its `items`, which the element then filters locally as the user
- * types. `users` is the wrong collection for the same read twice over: `/api/v3/users` is
- * admin-only, so a project member's search answered 403 and the dropdown stayed empty, and the
- * replaced component searched `apiV3Service.principals` itself.
+ * The element does not search it. It is created without a source of its own, so its own search
+ * answers `[]`, while the recorded `expect_user_selectable` examples open this field and expect every
+ * member of the project to be offered before anything is typed. The candidates are therefore read
+ * here, across every page the collection is split into — the project's members first, then the answer
+ * to each term the user types — and handed to the element as its `items`. `users` is the wrong
+ * collection for the same read twice over: `/api/v3/users` is admin-only, so a project member's search
+ * answered 403 and the dropdown stayed empty, and the replaced component searched
+ * `apiV3Service.principals` itself.
  */
 const AUTOCOMPLETER_RESOURCE = 'principals';
 
-/** The field of a candidate the element labels it by, and the one it filters the list on. */
+/** The field of a candidate the element labels it by. */
 const AUTOCOMPLETER_BIND_LABEL = 'name';
 
-/** `pageSize=-1` is the API's "whole collection" value, which the replaced search sent as well. */
+/**
+ * `pageSize=-1` is the API's "whole collection" request, which the replaced search sent as well.
+ *
+ * The server resolves it to the instance's maximum page size rather than to every document, so the
+ * answer is one page of the collection and the rest are read by offset — see {@link readCandidates}.
+ */
 const CANDIDATE_PAGE_SIZE = -1;
+
+/** The offset the API numbers the first page of a collection with. */
+const FIRST_CANDIDATE_PAGE = 1;
+
+/**
+ * How long a typed term is left to settle before it is searched.
+ *
+ * The element debounces a term by `debounceTimeMs` before it asks a source of its own, and this read
+ * stands in for that source, so it waits the same moment rather than one of its own. A term the user
+ * has typed past in the meantime never reaches the API.
+ */
+const CANDIDATE_SEARCH_DEBOUNCE_MS = 250;
+
+/** The filter that searches a principal's names, which is the one the replaced field searched with. */
+const TYPEAHEAD_FILTER_NAME = 'typeahead';
+
+/** The operator that matches the term anywhere in those names. */
+const TYPEAHEAD_OPERATOR:FilterOperator = '**';
 
 /** The change the element reports when a principal is picked, as Angular surfaces its outputs. */
 const CHANGE_EVENT = 'change';
+
+/**
+ * The search the element reports as the user types, as Angular surfaces its outputs.
+ *
+ * The element has no source of its own in this field, so that event is the only word on the term the
+ * user is searching by.
+ */
+const SEARCH_EVENT = 'search';
 
 /**
  * The values of a filter as strings.
@@ -340,6 +372,18 @@ export function AddAssigneeButton({
 export interface AssigneeAutocompleterProps {
   /** The project the search is limited to. The page's own project when absent. */
   projectId?:string;
+  /**
+   * The project the query document belongs to, which the search is limited to when the page names none.
+   *
+   * An `assignee` filter is validated against the principals of the project its query belongs to
+   * (`Queries::WorkPackages::Filter::PrincipalLoader` reads `project.principals`), so a query that
+   * names a project rejects every principal outside it. The planner reads the project off the query
+   * document's own `project` link and passes it here, because the planner page itself is global: the
+   * field is over the query's project, not over the page's. A field left without any project, which
+   * is a query that spans every project, searches every visible principal — the set that query's own
+   * filter accepts.
+   */
+  queryProjectId?:string;
   /** The principals the planner already holds, which the search leaves out of its answer. */
   alreadySelectedIds:string[];
   /** Reports the principal the user picked. */
@@ -355,19 +399,33 @@ export interface AssigneeAutocompleterProps {
 }
 
 /**
- * The filters the candidate request carries: the project's members, less the principals already placed.
+ * The filters the candidate request carries: the project's members, the term typed, what is placed.
  *
  * The replaced Angular component dropped the principals it already held from the answer it received,
  * which is only possible while the view does the searching. This view does the searching, so the same
  * exclusion is expressed where the API can apply it — as an `id !` filter — and the answer arrives
  * already narrowed. The `member` filter keeps the search inside the project the planner runs in, as
- * the Angular component's own filter did; a planner without a project searches every principal.
+ * the Angular component's own filter did; only a field with no project to scope it to — one over a
+ * query that belongs to no project, on a page that names none — searches every principal.
+ *
+ * The term is the `typeahead **` filter the replaced field's per-keystroke search carried, and it is
+ * left out while nothing has been typed, so the field opens on the project's members. An empty term
+ * is what the field had before the user touched it, and a `typeahead` with no value would search for
+ * nothing and offer nothing.
  */
-function assigneeSearchFilters(projectId:string, alreadySelectedIds:string[]):FilterTuple[] {
+function assigneeSearchFilters(
+  projectId:string,
+  alreadySelectedIds:string[],
+  term:string,
+):FilterTuple[] {
   const filters:FilterTuple[] = [];
 
   if (projectId !== '') {
     filters.push([MEMBER_FILTER_NAME, ASSIGNEE_OPERATOR, [projectId]]);
+  }
+
+  if (term !== '') {
+    filters.push([TYPEAHEAD_FILTER_NAME, TYPEAHEAD_OPERATOR, [term]]);
   }
 
   const excluded = alreadySelectedIds.filter((id) => id !== '');
@@ -453,6 +511,81 @@ function candidatesOf(collection:unknown):AssigneeCandidate[] {
 }
 
 /**
+ * The counters one page of a collection answers with.
+ *
+ * A HAL collection carries them as top-level numbers next to its `_embedded` elements, and they say
+ * whether the page received is the whole collection.
+ */
+interface CollectionPaging {
+  /** How many documents the collection holds in all. */
+  total:number;
+  /** How many of them this page carries. */
+  count:number;
+  /** The page size the server actually served, which is what the remaining offsets are read with. */
+  pageSize:number;
+}
+
+/** A count field of a payload, or `undefined` when it carries anything but a count there. */
+function countField(record:Record<string, unknown>|undefined, key:string):number|undefined {
+  const value = record?.[key];
+
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * The counters a collection answer states, or `undefined` when it states fewer than all three.
+ *
+ * All three are needed to tell whether there is more to read, so a document that omits one of them is
+ * read as a collection with nothing beyond the page in hand rather than guessed at.
+ */
+function pagingOf(collection:unknown):CollectionPaging|undefined {
+  const record = asRecord(collection);
+  const total = countField(record, 'total');
+  const count = countField(record, 'count');
+  const pageSize = countField(record, 'pageSize');
+
+  if (total === undefined || count === undefined || pageSize === undefined) {
+    return undefined;
+  }
+
+  return { count, pageSize, total };
+}
+
+/**
+ * Every candidate one filter list selects, across every page the API splits the collection into.
+ *
+ * The first page is asked for as the whole collection — `pageSize=-1`, from the first offset — and the
+ * answer's own `pageSize` is what the remaining offsets are read with, because that is the size the
+ * server actually served. This is the walk the replaced field's `getPaginatedResults()` performed, and
+ * it is the reason the field cannot be read with one request: a member beyond the instance's page-size
+ * bound would never be offered and could never be found. The remaining pages are read together and the
+ * answers concatenated in page order, so the list the field offers is in the order the API wrote it.
+ */
+async function readCandidates(filters:FilterTuple[], signal:AbortSignal):Promise<AssigneeCandidate[]> {
+  const filtersParam = encodeFilters(filters);
+  const first = await apiGet<unknown>(
+    principalsPath({ filters:filtersParam, pageSize:CANDIDATE_PAGE_SIZE, offset:FIRST_CANDIDATE_PAGE }),
+    { signal },
+  );
+  const paging = pagingOf(first);
+
+  if (paging === undefined || paging.pageSize === 0 || paging.total <= paging.count) {
+    return candidatesOf(first);
+  }
+
+  const pagesRemaining = Math.ceil((paging.total - paging.count) / paging.pageSize);
+  const rest = await Promise.all(
+    Array.from({ length:pagesRemaining }, (_unread, index) => apiGet<unknown>(
+      principalsPath({ filters:filtersParam, pageSize:paging.pageSize, offset:index + 2 }),
+      { signal },
+    )),
+  );
+
+  // Concatenated in page order: the first answer, then the ones read for the offsets after it.
+  return [first, ...rest].flatMap((page) => candidatesOf(page));
+}
+
+/**
  * The principal a change reports, or `undefined` when the value names none.
  *
  * The element reports the resource it selected, whose `id`, `name` and `href` are the three things a
@@ -478,6 +611,23 @@ function principalFromDetail(detail:unknown):PlannerPrincipal|undefined {
   return { id, href, name: readString(record, 'name') };
 }
 
+/** The term of the search the element reported, or `''` when the report carries none. */
+function termOf(detail:unknown):string {
+  const record = asRecord(detail);
+
+  return record === undefined ? '' : readString(record, 'term');
+}
+
+/**
+ * Accepts every candidate of the list the field holds.
+ *
+ * The predicate the element's own filtering is given, so that the answer a searched read produced is
+ * offered as it arrived — see the assignment in {@link AssigneeAutocompleter} for why.
+ */
+function acceptEveryCandidate():boolean {
+  return true;
+}
+
 /** What listening to a hosted element needs: the reference to bind, and the element once it exists. */
 interface CustomElementBinding<T extends HTMLElement> {
   ref:RefCallback<T>;
@@ -485,18 +635,31 @@ interface CustomElementBinding<T extends HTMLElement> {
 }
 
 /**
- * Calls `handler` with the `detail` of a custom event the hosted element dispatches.
+ * The inputs of the hosted `opce-autocompleter` this file assigns on the element in the document.
  *
- * The listener is attached to the element React rendered and removed by the very reference that
- * added it, so an element that is replaced — which is how a changed input reaches one, since these
- * elements read their attributes once — takes its listener with it and leaves nothing on the page.
- * The handler is kept in a ref so that a caller's fresh closure does not re-attach the listener.
+ * The element reads its `data-*` attributes once, when it is constructed, and treats the same names as
+ * `@Input`s afterwards: assigning one runs the component's own change handling, which is how a value
+ * that arrives after the element was painted reaches the ng-select it renders.
  */
-function useCustomElementEvent<T extends HTMLElement>(
+interface HostedAutocompleter extends HTMLElement {
+  /** The candidates the field offers, which the element hands to the ng-select it renders. */
+  items?:AssigneeCandidate[];
+  /** The predicate that element filters the list it holds by on every keystroke. */
+  searchFn?:(term:string, item:unknown) => boolean;
+}
+
+/**
+ * Calls `handler` with the `detail` of one custom event the given hosted element dispatches.
+ *
+ * Angular elements publish their outputs as `CustomEvent`s on the element itself, so the listener is
+ * attached and detached here by the very reference that added it. The handler is kept in a ref so that
+ * a caller's fresh closure does not re-attach the listener on every render.
+ */
+function useElementEvent(
+  element:HTMLElement|null,
   eventName:string,
   handler:(detail:unknown) => void,
-):CustomElementBinding<T> {
-  const [element, setElement] = useState<T|null>(null);
+):void {
   const handlerRef = useRef(handler);
 
   useEffect(() => {
@@ -518,6 +681,21 @@ function useCustomElementEvent<T extends HTMLElement>(
       element.removeEventListener(eventName, listener);
     };
   }, [element, eventName]);
+}
+
+/**
+ * Binds the element React rendered and listens for one of the custom events it dispatches.
+ *
+ * An element that is replaced — which is how a changed input reaches one, since these elements read
+ * their attributes once — takes its listener with it and leaves nothing on the page.
+ */
+function useCustomElementEvent<T extends HTMLElement>(
+  eventName:string,
+  handler:(detail:unknown) => void,
+):CustomElementBinding<T> {
+  const [element, setElement] = useState<T|null>(null);
+
+  useElementEvent(element, eventName, handler);
 
   const ref = useCallback((node:T|null) => {
     setElement(node);
@@ -530,53 +708,143 @@ function useCustomElementEvent<T extends HTMLElement>(
  * The search field the planner shows while an assignee is being added.
  *
  * The field itself is the registered `opce-autocompleter` element: it renders the ng-select markup the
- * feature specs drive, so the field is not reimplemented here. What the element is not given is the
- * search itself: it answers `[]` without asking the API while no term has been typed, and the recorded
- * `expect_user_selectable` examples open this field and expect the project's members to be offered
- * before anything is typed. The candidates are therefore read here, from the endpoint the replaced
- * component searched — `/api/v3/principals`, narrowed by the filters above — and handed to the element
- * as its `items`, which it filters locally by name as the user types.
+ * feature specs drive, so the field is not reimplemented here. What the element is not given is a
+ * source of its own: it is created with neither `url`, `getOptionsFn` nor `defaultData`, so its own
+ * search answers `[]`. The search is therefore read here, from the endpoint the replaced component
+ * searched — `/api/v3/principals`, narrowed by the filters above — exactly as that component did it:
+ * the project's members before anything is typed, because the recorded `expect_user_selectable`
+ * examples open this field and expect them offered, and then the answer to each term the user types.
  *
- * The element reads its inputs once, when it is created, which is why the candidate list is its `key`
- * as well: a list that changes — because another assignee was added from elsewhere, or the project
- * changed — reaches the element as new inputs, i.e. as a new element, instead of being silently
- * ignored. It is also why the field is created once that list has arrived rather than before: an
- * element created with no candidates could not be given them afterwards without losing what had been
- * typed into it.
+ * The list of members is what the element is created with, which is why it is its `key` as well: that
+ * list changing — another assignee added from elsewhere, or another project — reaches the element as
+ * new inputs, i.e. as a new element, instead of being silently ignored. It is also why the field is
+ * created once that list has arrived rather than before: an element created with no candidates could
+ * not be given them afterwards without losing what had been typed into it.
+ *
+ * An answer to a term takes the other route, because the element the user is typing into must not be
+ * replaced: it is assigned to the `items` of the element already in the document, which is the way
+ * `../chrome/FilterValue` hands a hosted autocompleter a list as well.
  */
 export function AssigneeAutocompleter({
-  projectId, alreadySelectedIds, onSelect, onReadFailure,
+  projectId, queryProjectId, alreadySelectedIds, onSelect, onReadFailure,
 }:AssigneeAutocompleterProps):ReactElement|null {
   const { project } = usePageContext();
-  const scope = projectId ?? project?.id ?? '';
+  /*
+   * The project the candidates are read from: the caller's, the page's, or the one the query belongs
+   * to. The last is what keeps the field offering principals that can be assigned — a query whose
+   * `assignee` values are validated against one project's members rejects every other principal, so a
+   * pick the field offered but the query refuses is a pick that cannot succeed. Only a query that
+   * belongs to no project, and a page that names none either, is searched across every principal.
+   */
+  const scope = projectId ?? project?.id ?? queryProjectId ?? '';
   const excludedIds = alreadySelectedIds.filter((id) => id !== '');
-  const candidatesRequest = JSON.stringify(assigneeSearchFilters(scope, excludedIds));
+  const candidatesRequest = JSON.stringify(assigneeSearchFilters(scope, excludedIds, ''));
   const [candidates, setCandidates] = useState<AssigneeCandidate[]|null>(null);
+  /*
+   * The candidates the field offers now.
+   *
+   * It follows {@link candidates} until the user types, and each searched answer replaces it. The two
+   * are held apart so that a searched answer does not change the element's `key`: the field it was
+   * typed into would be replaced along with it, taking the term and the open dropdown away.
+   */
+  const [offered, setOffered] = useState<AssigneeCandidate[]|null>(null);
+
+  /*
+   * The read in flight for a term, and the term waiting out the debounce.
+   *
+   * A term the user has typed past is abandoned rather than awaited: its answer would otherwise
+   * replace the list the newer term asked for, so a fast typist would see the results of a half-typed
+   * word. Both belong to the field and neither outlives it.
+   */
+  const searchRead = useRef<AbortController|null>(null);
+  const searchTimer = useRef<number|null>(null);
+
+  /*
+   * What a searched read needs, kept current for the listener.
+   *
+   * The listener is attached to the element once, so it reads the state of the render it fires in
+   * through this rather than through the closure it was attached with: the scope and the exclusion
+   * change while the field is open, when another assignee is added.
+   */
+  const searchInputs = useRef({ excludedIds, onReadFailure, scope });
+
+  useEffect(() => {
+    searchInputs.current = { excludedIds, onReadFailure, scope };
+  });
+
+  /**
+   * Abandons the term being read and the one waiting to be, so neither reaches the field.
+   *
+   * Called when a newer term arrives, when the field is built anew, and when it goes away.
+   */
+  const abandonSearch = useCallback(():void => {
+    searchRead.current?.abort();
+    searchRead.current = null;
+
+    if (searchTimer.current !== null) {
+      window.clearTimeout(searchTimer.current);
+      searchTimer.current = null;
+    }
+  }, []);
+
+  /** Read the candidates one term selects, across every page, and offer them. */
+  const searchFor = useCallback((term:string):void => {
+    const controller = new AbortController();
+    const { excludedIds:excluded, onReadFailure:reportFailure, scope:searchScope } = searchInputs.current;
+
+    searchRead.current = controller;
+
+    void readCandidates(
+      assigneeSearchFilters(searchScope, excluded, term),
+      controller.signal,
+    ).then(
+      (list) => {
+        if (!controller.signal.aborted) {
+          setOffered(list);
+        }
+      },
+      (error:unknown) => {
+        // A term the field has moved past has not failed: the answer it was waiting for is simply no
+        // longer the one being shown.
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        console.error('The assignees could not be searched.', error);
+        reportFailure?.(error);
+        // The list of a previous term is not what this term selects, and leaving it up would offer
+        // candidates the user's term does not name.
+        setOffered([]);
+      },
+    );
+  }, []);
 
   /*
    * The candidate list is read per field, the way a filter row reads the values it offers: the read
    * belongs to the row rather than to the view's server state, and its own `AbortController` cancels
-   * it when the row closes. A failed read leaves the field in place with nothing to offer — the row
-   * the user opened must not disappear under them — and it reports itself twice over: the page that
-   * mounted the field is asked to report the failure, which is what puts the API's message in front of
-   * the user, and the console keeps the failure object for diagnosis. An empty list on its own would
-   * read as nobody being assignable.
+   * it when the row closes. It is read across every page the collection is split into, so a project
+   * with more members than one page holds still offers all of them. A failed read leaves the field in
+   * place with nothing to offer — the row the user opened must not disappear under them — and it
+   * reports itself twice over: the page that mounted the field is asked to report the failure, which is
+   * what puts the API's message in front of the user, and the console keeps the failure object for
+   * diagnosis. An empty list on its own would read as nobody being assignable.
    */
   useEffect(() => {
     const controller = new AbortController();
 
+    // A term read for the list this read replaces is abandoned with it: its answer would land on the
+    // field that is about to be built, which holds no such term.
+    abandonSearch();
     setCandidates(null);
 
-    apiGet<unknown>(
-      principalsPath({
-        filters: encodeFilters(assigneeSearchFilters(scope, excludedIds)),
-        pageSize: CANDIDATE_PAGE_SIZE,
-      }),
-      { signal: controller.signal },
+    void readCandidates(
+      assigneeSearchFilters(scope, excludedIds, ''),
+      controller.signal,
     ).then(
-      (collection) => {
+      (list) => {
         if (!controller.signal.aborted) {
-          setCandidates(candidatesOf(collection));
+          setCandidates(list);
+          setOffered(list);
         }
       },
       (error:unknown) => {
@@ -584,20 +852,77 @@ export function AssigneeAutocompleter({
           console.error('The assignees could not be loaded.', error);
           onReadFailure?.(error);
           setCandidates([]);
+          setOffered([]);
         }
       },
     );
 
     return () => controller.abort();
-  }, [candidatesRequest, onReadFailure]);
+  }, [abandonSearch, candidatesRequest, onReadFailure]);
 
-  const { ref } = useCustomElementEvent<HTMLElement>(CHANGE_EVENT, (detail) => {
+  /*
+   * Nothing the field queued outlives it: a term waiting out the debounce and an answer still on its
+   * way are both dropped, so a lane that closes leaves no request behind to write into it.
+   */
+  useEffect(() => () => abandonSearch(), [abandonSearch]);
+
+  const { ref, element } = useCustomElementEvent<HTMLElement>(CHANGE_EVENT, (detail) => {
     const principal = principalFromDetail(detail);
 
     if (principal !== undefined) {
       onSelect(principal);
     }
   });
+
+  /*
+   * Every term the user types is searched by the API, as the replaced field searched it.
+   *
+   * The element publishes its search on itself and has no source of its own, so this is where the term
+   * arrives. It waits out the element's own debounce and then reads the field, and the read it
+   * replaces is abandoned first: only the newest term may write the list the field offers.
+   */
+  useElementEvent(element, SEARCH_EVENT, (detail) => {
+    const term = termOf(detail);
+
+    abandonSearch();
+    searchTimer.current = window.setTimeout(() => {
+      searchTimer.current = null;
+      searchFor(term);
+    }, CANDIDATE_SEARCH_DEBOUNCE_MS);
+  });
+
+  /*
+   * The list the field offers, applied to the element already in the document.
+   *
+   * `items` is one of the element's Angular inputs: assigning it hands the list to the ng-select the
+   * element renders, so a searched answer reaches the field without the element being replaced. It is
+   * applied when the list itself changes, not on every render, where the field may hold a fresh array
+   * of the same candidates.
+   */
+  useEffect(() => {
+    if (element === null) {
+      return;
+    }
+
+    (element as HostedAutocompleter).items = offered ?? undefined;
+  }, [element, offered]);
+
+  /*
+   * The predicate the element filters its list by, which lets every candidate through.
+   *
+   * ng-select filters the items it holds by `bindLabel` (`name`) on each keystroke whenever no source
+   * of its own is configured, which is this field's case. The list it holds after a search is already
+   * the API's answer to the term, and the API matched that term against the login and the mail address
+   * as well as the name, so filtering it a second time by name would drop principals the server did
+   * find — a member found by their mail address would never be offered.
+   */
+  useEffect(() => {
+    if (element === null) {
+      return;
+    }
+
+    (element as HostedAutocompleter).searchFn = acceptEveryCandidate;
+  }, [element]);
 
   if (candidates === null) {
     return null;

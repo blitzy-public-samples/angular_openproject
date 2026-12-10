@@ -1685,6 +1685,8 @@ interface LaneHeaderRoot {
 interface PlannerRuntime {
   pageContext:PageContext;
   projectId?:string;
+  /** The project the query document belongs to, which the add-assignee field searches in. */
+  queryProjectId?:string;
   principals:PlannerPrincipal[];
   showAddAssigneeLane:boolean;
   /** Whether the screen is narrow, which the lane header leaves the principal's name out for. */
@@ -1733,7 +1735,7 @@ interface GestureWrite {
  */
 export function Planner(props:PlannerProps):ReactElement {
   const {
-    queryProps, projectId, principals, currentView, showAddAssigneeLane, isMobile,
+    query, queryProps, projectId, principals, currentView, showAddAssigneeLane, isMobile,
     onShowAddAssignee, onAddAssignee, onRemoveAssignee, onOpenWorkPackage, onRenderedWorkPackagesChange,
   } = props;
 
@@ -1741,6 +1743,17 @@ export function Planner(props:PlannerProps):ReactElement {
   const { t } = useI18n();
   const toast = useToast();
   const { locale } = pageContext;
+
+  /*
+   * The project the query document belongs to, which is the set its `assignee` values are validated
+   * against.
+   *
+   * A planner page is not a project page, so the page context names no project for the add-assignee
+   * field to search in; the query's own `project` link is what says which one its assignee filter
+   * accepts. It is a separate value from `projectId`, which is what the work package request is scoped
+   * by and is read from the page: this one only decides the candidate search.
+   */
+  const queryProjectId = lastPathSegment(findLink(query, 'project')?.href ?? undefined);
 
   // The date the URL asked for, read once: it is the view's starting point, not a value to follow.
   const [initialDate] = useState(() => readUrlState().cdate);
@@ -1937,6 +1950,7 @@ export function Planner(props:PlannerProps):ReactElement {
   const runtime = useRef<PlannerRuntime>({
     pageContext,
     projectId,
+    queryProjectId,
     principals,
     showAddAssigneeLane,
     isMobile:isMobile === true,
@@ -1957,6 +1971,7 @@ export function Planner(props:PlannerProps):ReactElement {
     runtime.current = {
       pageContext,
       projectId,
+      queryProjectId,
       principals,
       showAddAssigneeLane,
       isMobile:isMobile === true,
@@ -1991,6 +2006,7 @@ export function Planner(props:PlannerProps):ReactElement {
         <PageContextProvider value={current.pageContext}>
           <AssigneeAutocompleter
             projectId={current.projectId}
+            queryProjectId={current.queryProjectId}
             alreadySelectedIds={current.principals.map((principal) => principal.id)}
             onSelect={current.onAddAssignee}
             onReadFailure={current.reportAssigneeReadFailure}
@@ -2719,7 +2735,8 @@ export function Planner(props:PlannerProps):ReactElement {
   useEffect(() => {
     laneHeaders.current.forEach((_entry, laneId) => renderLaneHeader(laneId));
   }, [
-    principals, showAddAssigneeLane, isMobile, pageContext, projectId, onAddAssignee, onRemoveAssignee, detailsLabel,
+    principals, showAddAssigneeLane, isMobile, pageContext, projectId, queryProjectId, onAddAssignee,
+    onRemoveAssignee, detailsLabel,
   ]);
 
   /* The view the page select chose, applied to the running instance. */

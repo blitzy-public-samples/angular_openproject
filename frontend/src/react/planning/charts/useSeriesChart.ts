@@ -103,9 +103,14 @@ function resolvedZone(timeZone:string):string {
   return timeZone.length > 0 ? timeZone : moment.tz.guess();
 }
 
-// The two outcomes of reading the payload attribute: the data a chart draws with, or the error that
-// left it with nothing to draw. One value rather than a null beside a side effect, so the pass that
-// read the attribute reports nothing itself and the diagnostic can be reported from an effect.
+// What reading the payload attribute came to: the data a chart draws with, or nothing to draw
+// together with the error that left it so — `null` when there was no error, which is a payload
+// carrying no text at all. One value rather than a null beside a side effect, so the pass that read
+// the attribute reports nothing itself and the diagnostic can be reported from an effect.
+//
+// No payload is not a failure: an attribute the server left blank carries no text to read, which is
+// the empty state the chart shows without a diagnostic. Only text that is not the object a chart
+// draws is malformed, and only that earns the one report.
 type ParseOutcome<Key extends string> =
   | { data:SeriesChartData<Key>; error:null }
   | { data:null; error:unknown };
@@ -218,21 +223,28 @@ export interface UseSeriesChartOptions<Key extends string> {
  * What a chart renders with. It hands out no chart instance: that one belongs to the component that
  * renders the canvas, which is also what releases it when its canvas goes away.
  *
- * `data` and `options` are `null` only for a payload that cannot be drawn at all; a payload that is
- * well formed but holds no points leaves both in place and reports it through `hasChartData`, so the
- * chart can still render its axes and its legend around an empty series.
+ * `data` and `options` are `null` for a payload that cannot be drawn at all and for one that carries
+ * no payload; a payload that is well formed but holds no points leaves both in place and reports it
+ * through `hasChartData`, so the chart can still render its axes and its legend around an empty
+ * series.
  */
 export interface UseSeriesChartResult<Key extends string = string> {
   data:ChartData<'line', SeriesPoint[]>|null;
   options:ChartOptions<'line'>|null;
   hasChartData:boolean;
+  /**
+   * Whether the payload was reported as malformed: it carried text that is not the object a chart
+   * draws, which is what earns the one diagnostic. A payload carrying no text at all is empty rather
+   * than malformed, and is shown as the empty state the chart renders without a diagnostic.
+   */
   malformed:boolean;
   /**
    * The granularity the payload was sampled at, which a chart names the tooltip header of a point by:
    * a header closes the hour or the day its series was sampled in. It is the step the axis drew, read
    * off the parse the data and the options came from rather than off a second reading of the attribute.
    *
-   * `null` for a payload that cannot be parsed, whose chart has nothing to name.
+   * `null` for a payload that cannot be parsed or that carries no payload at all, whose chart has
+   * nothing to name.
    */
   step:ChartStep|null;
   /**
@@ -256,7 +268,8 @@ export interface UseSeriesChartResult<Key extends string = string> {
  * Renders nothing itself: it is the shared half of the charts, and the canvas, the fallback content
  * and the no-results state belong to each of them. A payload that cannot be parsed yields `null`
  * data and options, `malformed: true` and a single error in the console, which is the only place in
- * these charts that logs: the payload is the server's, so nothing here can repair it.
+ * these charts that logs: the payload is the server's, so nothing here can repair it. A payload that
+ * carries no text is the empty state instead -- `null` data and options with nothing to report.
  */
 export function useSeriesChart<Key extends string>({
   chartData,
@@ -287,6 +300,13 @@ export function useSeriesChart<Key extends string>({
   // nothing to draw -- because the diagnostic belongs to a commit rather than to the render that read
   // the payload, and is reported below.
   const parse = useMemo<ParseOutcome<Key>>(() => {
+    // An attribute carrying no text is no payload: the empty state, shown without the diagnostic a
+    // malformed one earns. Every Rails widget writes its payload through `to_json`, so an attribute
+    // this host hands over blank is the defensive case rather than one the sprint report produces.
+    if (chartData.trim() === '') {
+      return { data: null, error: null };
+    }
+
     try {
       return { data: parseSeriesChartData<Key>(chartData), error: null };
     } catch (error) {
@@ -399,7 +419,9 @@ export function useSeriesChart<Key extends string>({
     data,
     options,
     hasChartData,
-    malformed: parsed === null,
+    // An error was reported rather than merely nothing parsed: a payload with no text parses to
+    // nothing and is the chart's empty state, not its malformed one.
+    malformed: parse.error !== null,
     step: parsed === null ? null : parsed.step,
     legendEntries,
     description,

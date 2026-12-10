@@ -296,6 +296,19 @@ function memberOf(document:HalResourceShape, name:string):unknown {
   return members === undefined ? undefined : members[name];
 }
 
+/**
+ * Whether the document is a query the server has stored.
+ *
+ * A stored query names itself with an id; the draft the API renders for a request that names none carries a
+ * null id, and `new` is the id that stands for a query the user has not saved yet. The Angular encoder this
+ * port replaces reads a document's persistence the same way before it decides what to write back.
+ */
+function isPersistedQuery(document:HalResourceShape):boolean {
+  const id = memberOf(document, 'id');
+
+  return (typeof id === 'string' && id !== '' && id !== 'new') || (typeof id === 'number' && id !== 0);
+}
+
 /** The entries of a collection relation of `_links`, in the order the API wrote them. */
 function linkedEntries(document:HalResourceShape, rel:string):unknown[] {
   return asArray(asRecord(memberOf(document, '_links'))?.[rel]) ?? [];
@@ -442,8 +455,12 @@ function timelineProps(document:HalResourceShape):Partial<QueryProps> {
 /**
  * `hl` and `hla`: the highlighting mode, and the attributes highlighted while it is `inline`.
  *
- * `inline` is the mode the API defaults to, so it is left out rather than written back; attributes highlighted
- * in that mode travel as `hla`, and every other mode travels as `hl`.
+ * A stored query always states its mode, `inline` included. Leaving `hl` out does not mean `inline` to the
+ * server: the mode a query stores survives a request only through that parameter, and a request without it
+ * renders the query in the instance's configured default highlighting mode instead. Only a document that is
+ * not a stored query leaves the `inline` mode out, which is what the encoder this port replaces does. The
+ * attributes travel as `hla` in the inline mode alone, the only mode whose highlighted attributes a request
+ * can state.
  */
 function highlightingProps(document:HalResourceShape):Partial<QueryProps> {
   const mode = asString(memberOf(document, 'highlightingMode'));
@@ -452,14 +469,20 @@ function highlightingProps(document:HalResourceShape):Partial<QueryProps> {
     return {};
   }
 
+  const props:Partial<QueryProps> = isPersistedQuery(document) || mode !== 'inline' ? { hl: mode } : {};
+
   if (mode !== 'inline') {
-    return { hl: mode };
+    return props;
   }
 
   const embedded = embeddedEntries(document, 'highlightedAttributes');
   const attributes = referenceIds(embedded.length > 0 ? embedded : linkedEntries(document, 'highlightedAttributes'));
 
-  return attributes.length === 0 ? {} : { hla: attributes };
+  if (attributes.length > 0) {
+    props.hla = attributes;
+  }
+
+  return props;
 }
 
 /** `t`: the sort criteria, as the comma-separated `<column>:<direction>` list the parameter takes. */

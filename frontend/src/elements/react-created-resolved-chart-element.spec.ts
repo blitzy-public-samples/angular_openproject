@@ -83,6 +83,18 @@ const ready = ():string => JSON.stringify(CREATED_RESOLVED_DATA);
 // and simply holds no series, which is the chart's no-results decision rather than a defect.
 const NOTHING_TO_DRAW = JSON.stringify({ ...CREATED_RESOLVED_DATA, series: [] });
 
+// The same sprint re-sent with both series renamed and recounted: the payload a page writes into the
+// element when the figures under the drawing change.
+const REPLACED_CREATED_LABEL = 'Opened';
+const REPLACED_RESOLVED_LABEL = 'Closed';
+const REPLACED_DATA = {
+  ...CREATED_RESOLVED_DATA,
+  series: [
+    { id: 'created', label: REPLACED_CREATED_LABEL, data: [{ x: MORNING, y: 5 }] },
+    { id: 'resolved', label: REPLACED_RESOLVED_LABEL, data: [{ x: MORNING, y: 2 }] },
+  ],
+};
+
 // A payload this chart cannot read. The chart reports it once, and the host must not add a second
 // entry: two would mean the host had parsed the payload as well.
 const NOT_JSON = '{oops';
@@ -226,6 +238,35 @@ describe('a payload the widget sends', () => {
   });
 });
 
+describe('a payload the page replaces in place', () => {
+  it('draws the new payload in the chart it already mounted', async () => {
+    const element = createHost({ [CHART_DATA_ATTRIBUTE]: ready() });
+
+    connect(element);
+
+    await vi.waitFor(() => expect(element.textContent).toContain(CREATED_LABEL));
+
+    const firstClient = queryClientOf(element);
+    const mountNode = mountNodeOf(element);
+
+    act(() => {
+      element.setAttribute(CHART_DATA_ATTRIBUTE, JSON.stringify(REPLACED_DATA));
+    });
+
+    // The attribute is observed, so the payload a page writes into the element reaches the chart
+    // without the element being replaced: one canvas, one mount node and one client throughout. The
+    // payload's own labels are what changed, and they are what the reader is told.
+    await vi.waitFor(() => expect(element.textContent).toContain(REPLACED_CREATED_LABEL));
+
+    expect(element.textContent).not.toContain(CREATED_LABEL);
+    expect(element.textContent).not.toContain(RESOLVED_LABEL);
+    expect(element.querySelectorAll('canvas[role="img"]')).toHaveLength(1);
+    expect(element.firstElementChild).toBe(mountNode);
+    expect(queryClientOf(element)).toBe(firstClient);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe('a payload holding nothing to draw', () => {
   it('shows the blankslate in place of the canvas, and reports nothing', async () => {
     const element = createHost({ [CHART_DATA_ATTRIBUTE]: NOTHING_TO_DRAW });
@@ -245,7 +286,8 @@ describe('an element the server left without a payload', () => {
   it.each<[string, Record<string, string>]>([
     ['no chart-data attribute at all', {}],
     ['a blank chart-data attribute', { [CHART_DATA_ATTRIBUTE]: '   ' }],
-  ])('shows the blankslate and reports the payload once when it carries %s', async (_description, attributeValues) => {
+    ['a chart-data attribute holding no text', { [CHART_DATA_ATTRIBUTE]: '' }],
+  ])('shows the blankslate and reports nothing when it carries %s', async (_description, attributeValues) => {
     const element = createHost(attributeValues);
 
     connect(element);
@@ -253,11 +295,10 @@ describe('an element the server left without a payload', () => {
     await vi.waitFor(() => expect(element.querySelector('.blankslate')).not.toBeNull());
 
     expect(element.querySelector('canvas')).toBeNull();
-    // The host hands the missing attribute on as the empty string rather than reading it, so the
-    // chart reads it as the unreadable payload it is and earns the single diagnostic. A second entry
-    // would mean the host had parsed the payload too, which is the one thing this border must not do.
-    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
-    expect(String(consoleErrorSpy.mock.calls[0][0])).toContain('The chart data cannot be drawn');
+    // An attribute with no text is no payload rather than a malformed one: the chart shows its no-results
+    // state and there is nothing to report. The host hands the attribute on unparsed, so an entry here
+    // would mean the host had parsed it.
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 });
 

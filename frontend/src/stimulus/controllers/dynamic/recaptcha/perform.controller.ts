@@ -119,11 +119,12 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
 
   /**
    * The loader reaches the page by event only, and it reports an arrival or a
-   * failure once: both take the listeners off and attempt the rendering, which
-   * renders nothing when the loader failed to bring the vendor API.
+   * failure once: the settle takes every listener off, the loader's own and the
+   * document's, and attempts the rendering, which renders nothing when the loader
+   * failed to bring the vendor API.
    */
   private readonly onTurnstileLoaderSettled = () => {
-    this.removeTurnstileLoaderListeners();
+    this.removeTurnstileListeners();
     this.renderTurnstile();
   };
 
@@ -135,8 +136,9 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
     window.onloadTurnstileCallback = () => { this.renderTurnstile(); };
 
     // The loader runs while the page parses, so by the time this lazily loaded
-    // controller connects the vendor API is either here already or still on its
-    // way: `initialiseTurnstile()` covers both, and renders once.
+    // controller connects the vendor API is here already, still on its way, or its
+    // load attempt has already failed: `initialiseTurnstile()` covers all three,
+    // and reports each of them once.
     if (this.captchaTypeValue === CAPTCHA_TYPE_TURNSTILE) {
       this.initialiseTurnstile();
     }
@@ -146,7 +148,7 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
     delete window.submitRecaptchaForm;
     delete window.submitTurnstileForm;
     delete window.onloadTurnstileCallback;
-    this.removeTurnstileLoaderListeners();
+    this.removeTurnstileListeners();
     this.formSubmitted = false;
     // `turnstileRendered` is deliberately kept: a reconnect of the same form,
     // which a Turbo cache restore performs, must not render a second widget
@@ -160,10 +162,15 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
    * cannot define a name the vendor looks up that early, and a hint naming one
    * only produces the vendor's "unable to find onload callback" warning.
    *
-   * Two arrivals remain. A cached or already executed loader has left
-   * `window.turnstile` behind, so the widget is rendered here. A loader still in
-   * flight announces itself with its own `load` event, which is Cloudflare's
-   * explicit rendering flow, and `renderTurnstile()` renders once either way.
+   * Three arrivals remain, and `renderTurnstile()` reports each of them once. A
+   * cached or already executed loader has left `window.turnstile` behind, so the
+   * widget is rendered here. A loader still in flight announces itself with its own
+   * `load` event, which is Cloudflare's explicit rendering flow. A loader that
+   * failed before this lazily fetched controller could attach its listeners is the
+   * third: its own `error` is then past and no second one will come, so the failure
+   * is read from the document's own state instead — an already `complete` document
+   * has run or failed every script, and otherwise the document's `load` event
+   * reports the moment the attempt concluded, whichever way it concluded.
    */
   private initialiseTurnstile():void {
     if (window.turnstile) {
@@ -174,16 +181,27 @@ export default class RecaptchaPerformController extends Controller<HTMLFormEleme
     const loader = document.querySelector<HTMLScriptElement>(TURNSTILE_LOADER_SELECTOR);
 
     if (!loader) {
-      console.error('recaptcha--perform: the Turnstile loader or its container is missing, so the widget was not rendered.');
+      // Nothing to wait on either, so the missing vendor API is reported from the
+      // one place that reports it.
+      this.renderTurnstile();
       return;
     }
 
     this.turnstileLoader = loader;
     loader.addEventListener('load', this.onTurnstileLoaderSettled);
     loader.addEventListener('error', this.onTurnstileLoaderSettled);
+
+    if (document.readyState === 'complete') {
+      this.onTurnstileLoaderSettled();
+      return;
+    }
+
+    window.addEventListener('load', this.onTurnstileLoaderSettled);
   }
 
-  private removeTurnstileLoaderListeners():void {
+  private removeTurnstileListeners():void {
+    window.removeEventListener('load', this.onTurnstileLoaderSettled);
+
     const loader = this.turnstileLoader;
 
     if (!loader) {

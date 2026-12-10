@@ -80,11 +80,26 @@ import type { FilterValueChange } from './FilterValue';
  * schema the form published for it. A failed read is not an error state of the panel — the applied
  * filters still render and the add-filter row is offered empty — because the messaging belongs to the
  * view's toast, not to a container.
+ *
+ * The container carries the `-loaded` modifier once the filters are known: the query document has
+ * arrived and the form that publishes their schemas has answered, or failed — a filter whose operators
+ * and value sources are not readable yet is not a known filter. The modifier says nothing about the
+ * panel being open, exactly as the replaced directive marks itself loaded while the panel is closed and
+ * rendering nothing; a spec that needs the rendered rows waits on `#query_form_content` or
+ * `.advanced-filters--add-filter-value`.
  */
 
 /** The container the filter page object selects the panel by. */
 const CONTAINER_CLASS = 'work-packages--filters-optional-container';
-/** Marks the container as loaded, as the Angular directive does once the filters are known. */
+/**
+ * Marks the panel's filters as known: the query document has arrived, and the form that publishes their
+ * schemas has answered or failed.
+ *
+ * It says nothing about the panel being open, and never has: the replaced directive marks itself loaded
+ * once the filters are known whether the panel is visible or not, and a closed panel renders no rows at
+ * all. A spec that needs the rows waits on `#query_form_content` or `.advanced-filters--add-filter-value`
+ * instead.
+ */
 const LOADED_MODIFIER = '-loaded';
 /** The id the filter page object asserts the absence of while the panel is closed. */
 const FORM_CONTENT_ID = 'query_form_content';
@@ -219,6 +234,15 @@ interface FilterSchemas {
   candidates:CandidateFilter[];
   /** The schema document of each filter, by the id the query payload names it by. */
   byFilter:Map<string, HalResourceShape>;
+  /**
+   * Whether the read of the form has settled, however it ended: `false` from the moment a read starts
+   * until that read answers or fails.
+   *
+   * The container marks itself loaded on it, because a filter's operators and the source of its values
+   * are only knowable once the form that publishes them has been read: the query document names the
+   * filters the query applies, and carries none of what a row offers.
+   */
+  settled:boolean;
 }
 
 /** One filter the form publishes: the entry the list offers, and the schema a row reads it from. */
@@ -227,9 +251,20 @@ interface PublishedFilter {
   document:HalResourceShape;
 }
 
-/** The schemas of a form that publishes none, or of a read that could not be answered. */
+/**
+ * The schemas of a form that publishes none, or of a read that could not be answered. Both are the
+ * result of a read that ended, so both are settled: no filter schema is known, and the filters are.
+ */
 function emptyFilterSchemas():FilterSchemas {
-  return { candidates: [], byFilter: new Map() };
+  return { candidates: [], byFilter: new Map(), settled: true };
+}
+
+/**
+ * The schemas the panel holds before, and while, a read of the form is outstanding: no filter schema is
+ * known yet, and the container does not claim that the filters are.
+ */
+function unknownFilterSchemas():FilterSchemas {
+  return { candidates: [], byFilter: new Map(), settled: false };
 }
 
 /**
@@ -248,8 +283,9 @@ export interface AppliedFilter {
 /**
  * The filter instance document the panel writes for a filter the query does not carry yet.
  *
- * Its members are the ones a row reads off an instance: the name it shows, the values it edits, and
- * the links naming the filter, its operator and its schema.
+ * Its members are the ones a row reads off an instance: the name it shows, the values it edits, and the
+ * links naming the filter and its operator. It names no schema, because it has none: the schema a row
+ * renders from is the one the query form published for the filter.
  */
 interface StandInFilter extends HalResourceShape {
   name:string;
@@ -281,7 +317,7 @@ export function FilterContainer({
   );
 
   const applied = useMemo(() => appliedFilters(query), [query]);
-  const { candidates, byFilter } = useFilterSchemas(query);
+  const { candidates, byFilter, settled } = useFilterSchemas(query);
   const published = useMemo(() => new Set(candidates.map((candidate) => candidate.id)), [candidates]);
   // The list an edit writes from: the settings the view holds, or, while the URL carries none, the
   // filters the query document was loaded with. Both are needed, because a saved query opens with
@@ -505,7 +541,9 @@ export function FilterContainer({
     </button>
   );
 
-  const loaded = query !== undefined && !loading;
+  // The panel's filters are known once the query document is here and the form that publishes their
+  // schemas has answered, or failed: until then a row has no operators and no source of values to offer.
+  const loaded = query !== undefined && !loading && settled;
 
   return (
     <div className={loaded ? `${CONTAINER_CLASS} ${LOADED_MODIFIER}` : CONTAINER_CLASS}>
@@ -551,19 +589,18 @@ export function FilterContainer({
               {separated ? <li className="advanced-filters--spacer" /> : null}
 
               <li className="advanced-filters--add-filter">
-                <label
-                  htmlFor={ADD_FILTER_ID}
+                {/* A caption, not a label: what it captions is the ng-select the hosted
+                    autocompleter renders, which is a `div[role="combobox"]`, and a `for` may only
+                    point at a labelable element. It is a `<span>` for that reason, and it stays
+                    hidden from assistive technology as it was, because the picker announces the
+                    name it carries itself. */}
+                <span
                   className="advanced-filters--add-filter-label"
                   aria-hidden="true"
                 >
                   <span className="advanced-filters--add-filter-label-icon" aria-hidden="true" />
                   {`${t('js.work_packages.label_filter_add')}:`}
-                </label>
-                {/* The visible label above is a caption; this one is the accessible name of the
-                    select, which is what the Angular template splits it into. */}
-                <label htmlFor={ADD_FILTER_ID} className="sr-only">
-                  {`${t('js.work_packages.label_filter_add')} ${t('js.filter.description.text_open_filter')} ${t('js.filter.description.text_close_filter')}`}
-                </label>
+                </span>
                 <div className="advanced-filters--add-filter-value">
                   {/* One element for the life of the row. Its list is written back as the `items`
                       input whenever a filter is added, which is what the ng-select it wraps changed
@@ -718,9 +755,14 @@ function useCustomElementEvent<T extends HTMLElement>(
  * The address is the form the query document links to, so no URL is built here, and a document that
  * links to none is read at the create form. A request in flight when the document changes is aborted
  * instead of resolving into a panel that no longer shows that query.
+ *
+ * The result also states whether that read has settled, which is what the container marks itself loaded
+ * on: the flag goes down when a read starts and up in both of its outcomes, so a form that cannot be read
+ * still leaves the panel's filters known. It is not latched, because a new query starts a new read, and a
+ * document that names no form settles nothing, because nothing is requested for it.
  */
 function useFilterSchemas(query?:HalResourceShape):FilterSchemas {
-  const [schemas, setSchemas] = useState<FilterSchemas>(emptyFilterSchemas);
+  const [schemas, setSchemas] = useState<FilterSchemas>(unknownFilterSchemas);
   const address = formAddressOf(query);
   const projectHref = findLink(query, 'project')?.href ?? null;
   const queryName = readField(asRecord(query), 'name');
@@ -736,7 +778,7 @@ function useFilterSchemas(query?:HalResourceShape):FilterSchemas {
       return undefined;
     }
 
-    setSchemas(emptyFilterSchemas());
+    setSchemas(unknownFilterSchemas());
 
     let target:string;
 
@@ -758,7 +800,8 @@ function useFilterSchemas(query?:HalResourceShape):FilterSchemas {
       .catch(() => {
         // A form that cannot be read leaves the add-filter row empty and every row on the schema its
         // own relation names, rather than taking the panel down: the applied filters are what the view
-        // was opened for, and the messaging is the view's toast, not a container's.
+        // was opened for, and the messaging is the view's toast, not a container's. The read ended, so
+        // the filters it could not describe are still known.
         if (active) {
           setSchemas(emptyFilterSchemas());
         }
@@ -822,6 +865,7 @@ function readFilterSchemas(form:unknown):FilterSchemas {
   return {
     candidates: published.map((entry) => entry.candidate).sort(byName),
     byFilter: new Map(published.map((entry) => [entry.candidate.id, entry.document])),
+    settled: true,
   };
 }
 
@@ -1024,10 +1068,17 @@ function isTemplated(document:HalResourceShape):boolean {
 /**
  * The document a row renders for a filter the query does not carry yet.
  *
- * A row reads the filter's name, its operator, its values and the schema behind it off the filter
- * instance, and a filter that was just added has no instance until the query is reloaded with it. The
- * stand-in names those the way the API names them, so the row renders from it unchanged, and it is
- * handed the filter's own document as soon as the query carries one.
+ * A row reads the filter's name, its operator and its values off the filter instance, and a filter that
+ * was just added has no instance until the query is reloaded with it. The stand-in names those the way
+ * the API names them, so the row renders from it unchanged, and it is handed the filter's own document as
+ * soon as the query carries one.
+ *
+ * It publishes no `schema` relation, because it has no schema document of its own. The route that would
+ * be the obvious candidate, `/api/v3/queries/filters/<name>`, answers a `QueryFilterRepresenter` — an id
+ * and a name, no operators and no allowed values — so naming it as the `schema` relation made a row read
+ * the wrong document and take both from it. A stand-in row is only built for a filter the query form
+ * published a schema for (`byFilter.has(name)`), and the panel hands that document to the row as its
+ * `schema` prop, so the row needs no relation at all.
  */
 function standInFilter(filter:QueryPropsFilter, name:string|undefined):StandInFilter {
   return {
@@ -1036,7 +1087,6 @@ function standInFilter(filter:QueryPropsFilter, name:string|undefined):StandInFi
     _links: {
       filter: { href: queryFiltersPath(filter.n) },
       operator: { href: queryOperatorsPath(filter.o) },
-      schema: { href: queryFiltersPath(filter.n) },
     },
   };
 }

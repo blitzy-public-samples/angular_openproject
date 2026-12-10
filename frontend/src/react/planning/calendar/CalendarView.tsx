@@ -62,10 +62,12 @@ import { FullCalendarView } from './FullCalendarView';
  * controls the project and calendar pages own — `[data-test-selector="project_id"]`,
  * `add-calendar-button`, `calendar-remove-<id>` — are not rebuilt.
  *
- * The controls inside the chrome stay Angular: the project include and the filter rows are the
- * registered `opce-project-autocompleter`, `opce-autocompleter`, `opce-range-date-picker` and
- * `opce-basic-single-date-picker` elements rendered by `PageChrome`. Nothing under this folder imports
- * an Angular module, and the ng-select markup those elements produce is never hand-built here.
+ * The filter controls inside the chrome stay Angular: the autocompleter and the three date pickers the
+ * filter rows render are the registered `opce-autocompleter`, `opce-range-date-picker`,
+ * `opce-basic-single-date-picker` and `opce-basic-single-datetime-picker` elements rendered by
+ * `PageChrome`, while the project include is composed in React by `chrome/ProjectInclude.tsx`. Nothing
+ * under this folder imports an Angular module, and the ng-select markup those elements produce is never
+ * hand-built here.
  *
  * There is no router in this tree either. Rails owns every URL, and this page only reads and writes the
  * query parameters the calendar has always carried: the settings in `query_props`, and the date and view

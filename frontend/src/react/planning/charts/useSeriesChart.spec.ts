@@ -518,6 +518,34 @@ describe('a payload holding no point', () => {
   });
 });
 
+// An attribute the server left blank carries no text, and a payload with no text is no payload: the
+// chart shows its empty state, which is not a defect and so earns no diagnostic. Only text that is not
+// the object a chart draws is malformed.
+describe('a payload carrying no text', () => {
+  it.each<[string, string]>([
+    ['an empty attribute', ''],
+    ['an attribute holding only blanks', '   '],
+  ])('leaves nothing to draw and reports nothing when it carries %s', (_name, chartData) => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Intentionally empty: this case asserts the diagnostic never comes.
+    });
+
+    const chart = mountChart({ chartData, describe: () => SPOKEN_SUMMARY });
+    const {
+      data, options, malformed, hasChartData, step, legendEntries, description,
+    } = chart.result();
+
+    expect(malformed).toBe(false);
+    expect(data).toBeNull();
+    expect(options).toBeNull();
+    expect(hasChartData).toBe(false);
+    expect(step).toBeNull();
+    expect(legendEntries).toEqual([]);
+    expect(description).toBe('');
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+});
+
 // A chart's own controls switch a series off, and the dataset it draws is the one chart.js is told
 // about. The flag is stated on every dataset rather than only on the series switched off, because
 // `react-chartjs-2` assigns each new dataset onto the one the chart already holds: a dataset that said

@@ -260,6 +260,22 @@ describe('ViewSelectMenu', () => {
       expect(entries[0]).toBe(entriesBefore[0]);
     });
 
+    it('names itself for assistive technology by the current view label, following a view change', () => {
+      const { container, rerender } = renderMenu({ currentView: 'resourceTimelineWorkWeek' });
+
+      // The visible text sits in an `aria-hidden` span, so the `aria-label` alone names the button,
+      // carrying the same label the trigger shows and the menu is named by.
+      expect(triggerOf(container).getAttribute('aria-label'))
+        .toBe(VIEWS.resourceTimelineWorkWeek.buttonText);
+      expect(triggerOf(container).getAttribute('aria-label')).toBe(triggerOf(container).getAttribute('title'));
+
+      rerender({ currentView: 'resourceTimelineTwoWeeks' });
+
+      // The name follows the prop the parent changes, with no close-and-reopen cycle needed.
+      expect(triggerOf(container).getAttribute('aria-label'))
+        .toBe(VIEWS.resourceTimelineTwoWeeks.buttonText);
+    });
+
     it('opens the menu on a click and closes it on a second one', () => {
       const container = renderMenu().container;
 

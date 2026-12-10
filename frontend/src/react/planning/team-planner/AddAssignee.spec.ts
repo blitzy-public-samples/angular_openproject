@@ -30,8 +30,9 @@
 //    change nothing, which is what stops the write below from being issued at all;
 //  - the selectors the planner's page object drives (`Pages::TeamPlanner#add_assignee`,
 //    `#remove_assignee`, `#expect_user_selectable`), pinned attribute for attribute;
-//  - the hosted `opce-autocompleter`, the filters it is handed and the `change` event it reports a
-//    picked principal with;
+//  - the hosted `opce-autocompleter`, the filters it is handed, the whole collection those filters
+//    select, the term it searches for, the `items` it is given in place, and the `change` event it
+//    reports a picked principal with;
 //  - the optimistic save: applied before the server answers, restored and reported when it refuses,
 //    reported and left alone when the query may not be written, and skipped when the query has never
 //    been saved.
@@ -185,6 +186,17 @@ const PAGE_CONTEXT:PageContext = {
 
 /** The same page without a project, which is the global mode the planner may also run in. */
 const GLOBAL_PAGE_CONTEXT:PageContext = { ...PAGE_CONTEXT, project: undefined, globalMode: true };
+
+/** The project the query document names, which is the set its `assignee` values are validated against. */
+const QUERY_PROJECT_ID = '99';
+
+/**
+ * How long a case waits for a term that must not be read.
+ *
+ * Comfortably longer than the field's own 250 ms debounce, so a read the field failed to abandon would
+ * already have been issued by the time a case looks for it.
+ */
+const ABANDONED_TERM_WAIT_MS = 400;
 
 /* -------------------------------------------------------------------------- */
 /* Translator, transport and DOM helpers                                      */
@@ -501,6 +513,20 @@ function requestedUrls():string[] {
   return (fetchMock.mock.calls as unknown[][]).map(([input]) => String(input));
 }
 
+/** The filters one recorded request carried, decoded from the `filters` parameter it sent. */
+function filtersOf(url:string):unknown {
+  return JSON.parse(new URL(url, window.location.origin).searchParams.get('filters') ?? 'null') as unknown;
+}
+
+/** The term one recorded request searched for, or `''` when it searched for none. */
+function searchedTermOf(url:string):string {
+  const filters = filtersOf(url) as { typeahead?:{ values?:unknown[] } }[];
+  const typeahead = filters.find((filter) => filter.typeahead !== undefined);
+  const term = typeahead?.typeahead?.values?.[0];
+
+  return typeof term === 'string' ? term : '';
+}
+
 /** The filters the candidate request carried, decoded from the `filters` parameter it sent. */
 function requestedFilters():unknown {
   const request = requestedUrls().find((url) => url.startsWith('/api/v3/principals'));
@@ -509,7 +535,7 @@ function requestedFilters():unknown {
     throw new Error('The field asked the API for no principals.');
   }
 
-  return JSON.parse(new URL(request, window.location.origin).searchParams.get('filters') ?? 'null') as unknown;
+  return filtersOf(request);
 }
 
 /** The inputs the hosted element was handed, decoded from the JSON attribute it reads them from. */
@@ -517,10 +543,35 @@ function handedItems(host:HTMLElement):unknown {
   return JSON.parse(host.getAttribute('data-items') ?? 'null') as unknown;
 }
 
+/** The list the field offers now, read off the input the element in the document was assigned. */
+function offeredItems(host:HTMLElement):unknown {
+  return (host as HTMLElement & { items?:unknown }).items;
+}
+
+/** The predicate the element filters the list it holds by. */
+function offeredSearchFn(host:HTMLElement):((term:string, item:unknown) => boolean)|undefined {
+  return (host as HTMLElement & { searchFn?:(term:string, item:unknown) => boolean }).searchFn;
+}
+
 /** Dispatches the change the hosted element reports a picked principal with. */
 function changeOn(host:HTMLElement, detail:unknown):void {
   act(() => {
     host.dispatchEvent(new CustomEvent('change', { detail }));
+  });
+}
+
+/** Dispatches the search the hosted element reports one typed term with. */
+function searchOn(host:HTMLElement, term:string):void {
+  act(() => {
+    host.dispatchEvent(new CustomEvent('search', { detail: { term, items: [] } }));
+  });
+}
+
+/** A HAL answer, as the stubbed endpoint sends one. */
+function halAnswer(body:unknown):Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'Content-Type':'application/hal+json' },
   });
 }
 
@@ -678,6 +729,155 @@ describe('AssigneeAutocompleter', () => {
     // The same failure object the console was given, mapped by the API client rather than the raw
     // rejection, so the page reports what the field saw and not a second rendition of it.
     expect(onReadFailure).toHaveBeenCalledWith(consoleError.mock.calls[0][1]);
+  });
+
+  it('reads past the page the whole-collection request answered with', async () => {
+    // `pageSize=-1` is clamped to the instance's maximum page size, so a collection longer than that
+    // arrives with more documents to read: `total` says how many there are, `count` how many are in
+    // hand, and `pageSize` the size the server actually served.
+    const lastMember = principalDocument('9', 'Linus');
+
+    fetchMock.mockImplementation((input:unknown) => {
+      const offset = new URL(String(input), window.location.origin).searchParams.get('offset');
+
+      return Promise.resolve(halAnswer(offset === '2'
+        ? { total:3, count:1, pageSize:2, _embedded:{ elements:[lastMember] } }
+        : { total:3, count:2, pageSize:2, _embedded:{ elements:MEMBER_DOCUMENTS } }));
+    });
+
+    const { host } = await renderAutocompleter(autocompleterProps({ projectId: PROJECT_ID }));
+
+    // The first read asks for the whole collection from the first offset, and the rest are read with
+    // the page size the answer reported, from the offset after it.
+    expect(requestedUrls()).toHaveLength(2);
+    expect(requestedUrls()[0]).toContain('pageSize=-1');
+    expect(requestedUrls()[0]).toContain('offset=1');
+    expect(requestedUrls()[1]).toContain('pageSize=2');
+    expect(requestedUrls()[1]).toContain('offset=2');
+    // Both pages are offered in page order, which is the whole collection this field has to offer: a
+    // member beyond the page-size bound would otherwise never be selectable.
+    expect(handedItems(host)).toEqual([
+      { id: ASSIGNEE_ID, name: ASSIGNEE_NAME, href: ASSIGNEE_HREF },
+      { id: OTHER_ASSIGNEE_ID, name: 'Grace', href: OTHER_ASSIGNEE_HREF },
+      { id: '9', name: 'Linus', href: '/api/v3/users/9' },
+    ]);
+  });
+
+  it('searches the API for the term typed and offers the answer in the field already shown', async () => {
+    const { container, host } = await renderAutocompleter(autocompleterProps({ projectId: PROJECT_ID }));
+
+    // What the searched read answers with: a principal the list of members did not carry.
+    principalCollection = { _embedded: { elements: [principalDocument('11', 'Petra Press')] } };
+    searchOn(host, 'pet');
+
+    await waitFor(() => {
+      expect(offeredItems(host)).toEqual([{ id: '11', name: 'Petra Press', href: '/api/v3/users/11' }]);
+    });
+
+    // One read for the term, carrying the `typeahead **` filter the replaced field searched with next
+    // to the member filter that keeps the search inside the project.
+    expect(requestedUrls()).toHaveLength(2);
+    expect(filtersOf(requestedUrls()[1])).toEqual([
+      { member: { operator:'=', values:[PROJECT_ID] } },
+      { typeahead: { operator:'**', values:['pet'] } },
+    ]);
+    // The answer reaches the element already in the document rather than a new one, because replacing
+    // it would take the typed term and the open dropdown away.
+    expect(container.querySelector(AUTOCOMPLETER_SELECTOR)).toBe(host);
+    // The attribute the element was created with still describes the first list, and the answer is the
+    // input assigned on it afterwards.
+    expect(handedItems(host)).toEqual([
+      { id: ASSIGNEE_ID, name: ASSIGNEE_NAME, href: ASSIGNEE_HREF },
+      { id: OTHER_ASSIGNEE_ID, name: 'Grace', href: OTHER_ASSIGNEE_HREF },
+    ]);
+    // The answer is offered as the API wrote it: the term was matched against the login and the mail
+    // address as well as the name, so the element must not filter it again by the name it labels with.
+    expect(offeredSearchFn(host)?.('pet', { id: '11', name: 'Petra Press' })).toBe(true);
+  });
+
+  it('does not offer the answer to a term the user has typed past', async () => {
+    const abandoned = deferred<Response>();
+    const current = principalDocument('12', 'Tessa Tester');
+
+    fetchMock.mockImplementation((input:unknown, init:RequestInit = {}) => {
+      const url = String(input);
+
+      if (searchedTermOf(url) !== 'pet') {
+        return Promise.resolve(halAnswer({ _embedded: { elements:[current] } }));
+      }
+
+      // A read that answers only when the case says so, and rejects when the field abandons it, the
+      // way the transport stops a request whose signal was aborted.
+      return new Promise<Response>((resolve, reject) => {
+        init.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The request was abandoned.', 'AbortError'));
+        }, { once:true });
+        void abandoned.promise.then(resolve, reject);
+      });
+    });
+
+    const { container, host } = await renderAutocompleter(autocompleterProps({ projectId: PROJECT_ID }));
+
+    searchOn(host, 'pet');
+    await waitFor(() => {
+      expect(requestedUrls().some((url) => searchedTermOf(url) === 'pet')).toBe(true);
+    });
+
+    searchOn(host, 'tes');
+    await waitFor(() => {
+      expect(offeredItems(host)).toEqual([{ id: '12', name: 'Tessa Tester', href: '/api/v3/users/12' }]);
+    });
+
+    // The abandoned term answers late, and nothing of it reaches the field.
+    abandoned.resolve(halAnswer({ _embedded: { elements:[principalDocument('11', 'Petra Press')] } }));
+    await act(async () => {
+      await abandoned.promise;
+    });
+
+    expect(offeredItems(host)).toEqual([{ id: '12', name: 'Tessa Tester', href: '/api/v3/users/12' }]);
+    expect(container.querySelector(AUTOCOMPLETER_SELECTOR)).toBe(host);
+  });
+
+  it('searches the project the query belongs to when neither the caller nor the page names one', async () => {
+    const { host } = await renderAutocompleter(
+      autocompleterProps({ projectId: undefined, queryProjectId: QUERY_PROJECT_ID }),
+      GLOBAL_PAGE_CONTEXT,
+    );
+
+    // The query's own project is the set its `assignee` values are validated against, so the field
+    // searches that project's members rather than every principal the instance holds.
+    expect(requestedFilters()).toEqual([{ member: { operator:'=', values:[QUERY_PROJECT_ID] } }]);
+    expect(handedItems(host)).toEqual([
+      { id: ASSIGNEE_ID, name: ASSIGNEE_NAME, href: ASSIGNEE_HREF },
+      { id: OTHER_ASSIGNEE_ID, name: 'Grace', href: OTHER_ASSIGNEE_HREF },
+    ]);
+
+    principalCollection = { _embedded: { elements:[principalDocument('11', 'Petra Press')] } };
+    searchOn(host, 'pet');
+
+    await waitFor(() => {
+      expect(requestedUrls()).toHaveLength(2);
+    });
+
+    // A term searches inside that same project, so every principal the field can offer is one the
+    // query accepts: a non-member is not reachable from this list at all.
+    expect(filtersOf(requestedUrls()[1])).toEqual([
+      { member: { operator:'=', values:[QUERY_PROJECT_ID] } },
+      { typeahead: { operator:'**', values:['pet'] } },
+    ]);
+  });
+
+  it('searches for no term once the field is gone', async () => {
+    const { host, unmount } = await renderAutocompleter(autocompleterProps());
+
+    // The term is still waiting out the debounce when the field goes away with the lane it belonged to.
+    searchOn(host, 'pet');
+    unmount();
+
+    await new Promise((resolve) => { window.setTimeout(resolve, ABANDONED_TERM_WAIT_MS); });
+
+    // Nothing is read for it: no request outlives the field that asked for it.
+    expect(requestedUrls()).toHaveLength(1);
   });
 
   it('reports the principal a change names', async () => {

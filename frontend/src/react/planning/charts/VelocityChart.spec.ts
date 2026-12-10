@@ -587,6 +587,8 @@ describe('a payload holding nothing to draw', () => {
   it.each<[string, string]>([
     ['no sprints at all', NO_SPRINTS],
     ['no value in any of them', NO_VALUES],
+    ['no text at all', ''],
+    ['nothing but blanks', '   '],
   ])('shows the blankslate in place of the canvas when the payload holds %s', (_name, chartData) => {
     silence();
 
@@ -595,7 +597,8 @@ describe('a payload holding nothing to draw', () => {
     expect(container.querySelector('.blankslate-container')).not.toBeNull();
     expect(container.querySelector('.blankslate')).not.toBeNull();
     expect(container.querySelector('canvas')).toBeNull();
-    // A sprint without velocity is not a defect, so nothing is reported for it.
+    // A sprint without velocity is not a defect, and neither is an attribute carrying no payload: the
+    // empty state is shown without the diagnostic a malformed payload earns.
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 });

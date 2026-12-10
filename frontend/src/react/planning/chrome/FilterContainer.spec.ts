@@ -52,6 +52,8 @@ const LOADED_CLASS = '-loaded';
 const FORM_CONTENT = '#query_form_content';
 const SEARCH_ROW = '#filter_search';
 const ADD_FILTER_VALUE = '.advanced-filters--add-filter-value';
+/** The elements a `<label for>` may point at, as the HTML standard lists them. */
+const LABELABLE_ELEMENTS = 'button, input, meter, output, progress, select, textarea';
 const AUTOCOMPLETER = 'opce-autocompleter';
 const CSRF_SELECTOR = 'meta[name="csrf-token"]';
 
@@ -235,6 +237,11 @@ interface Responses {
   row?:unknown;
   /** Whether the reads the panel makes should fail instead of being answered. */
   failing?:boolean;
+  /**
+   * The form's answer, held back until the case settles it, so the panel can be read between the query
+   * document arriving and the schemas it publishes settling.
+   */
+  formHeldUntil?:Promise<void>;
 }
 
 /**
@@ -259,7 +266,9 @@ function halResponse(document:unknown):Response {
 const outsideInventory:string[] = [];
 
 /** Answers the API reads the panel and its rows make, and fails them when asked to. */
-function respondWith({ schema = formOf([]), row = instanceSchemaOf(), failing = false }:Responses = {}) {
+function respondWith({
+  schema = formOf([]), row = instanceSchemaOf(), failing = false, formHeldUntil,
+}:Responses = {}) {
   const mock = vi.fn((url:string, init?:RequestInit):Promise<Response> => {
     const method = (init?.method ?? 'GET').toUpperCase();
 
@@ -278,12 +287,31 @@ function respondWith({ schema = formOf([]), row = instanceSchemaOf(), failing = 
       return Promise.reject(new Error('the read failed'));
     }
 
+    if (formHeldUntil !== undefined && url.startsWith(FORM_HREF)) {
+      return formHeldUntil.then(() => halResponse(schema));
+    }
+
     return Promise.resolve(halResponse(url.startsWith(FORM_HREF) ? schema : row));
   });
 
   vi.stubGlobal('fetch', mock);
 
   return mock;
+}
+
+/**
+ * One answer a case holds back until it says so, so it can read the panel in the state a request in
+ * flight leaves it in.
+ */
+function heldAnswer():{ answer:Promise<void>; release:() => void } {
+  let release = ():void => undefined;
+  const answer = new Promise<void>((resolve) => {
+    release = () => {
+      resolve();
+    };
+  });
+
+  return { answer, release };
 }
 
 /** Rails renders the token the API client signs its requests with; the specs render it too. */
@@ -321,9 +349,11 @@ interface MountedContainer {
 }
 
 async function mountContainer({
-  schema, row, failing, ...props
+  schema, row, failing, formHeldUntil, ...props
 }:MountOptions = {}):Promise<MountedContainer> {
-  respondWith({ schema, row, failing });
+  respondWith({
+    schema, row, failing, formHeldUntil,
+  });
 
   const onFiltersChange = vi.fn();
   const tree = (next:Partial<FilterContainerProps>) => createElement(
@@ -441,7 +471,53 @@ describe('FilterContainer', () => {
     expect(loading.container.classList.contains(LOADED_CLASS)).toBe(false);
 
     const loaded = await mountContainer({ visible: false, query: queryOf([]) });
-    expect(loaded.container.classList.contains(LOADED_CLASS)).toBe(true);
+
+    // The query has arrived and the form that publishes its filter schemas has answered, which is what
+    // the modifier waits for: those schemas are the filters' operators and the source of their values.
+    await waitFor(() => {
+      expect(loaded.container.classList.contains(LOADED_CLASS)).toBe(true);
+    });
+  });
+
+  it('withholds the loaded modifier while the form that publishes the filter schemas is still in flight', async () => {
+    const form = heldAnswer();
+    const { container } = await mountContainer({
+      visible: false,
+      query: queryOf([]),
+      formHeldUntil: form.answer,
+    });
+
+    // The query document is here, but the filters are not known yet: their operators and the source of
+    // their values are only knowable once the form that publishes them has answered, which is the read a
+    // spec waiting on this modifier would otherwise walk straight into.
+    expect(container.classList.contains(LOADED_CLASS)).toBe(false);
+    expect(container.children.length).toBe(0);
+
+    await act(async () => {
+      form.release();
+      await form.answer;
+    });
+
+    await waitFor(() => {
+      expect(container.classList.contains(LOADED_CLASS)).toBe(true);
+    });
+
+    // Marked while still closed and still rendering nothing: the modifier states that the filters are
+    // known, never that the rows are rendered, so a spec that needs the rows waits on the form content
+    // or on the add-filter row.
+    expect(container.querySelector(FORM_CONTENT)).toBeNull();
+    expect(container.children.length).toBe(0);
+  });
+
+  it('marks the container as loaded when the form that publishes the filter schemas cannot be read', async () => {
+    const { container } = await mountContainer({ visible: false, query: queryOf([]), failing: true });
+
+    // A read that ends, however it ends, leaves the filters known: the query names them, and the rows
+    // fall back to the schemas they hold while the add-filter row is offered empty.
+    await waitFor(() => {
+      expect(container.classList.contains(LOADED_CLASS)).toBe(true);
+    });
+    expect(container.querySelector(FORM_CONTENT)).toBeNull();
   });
 
   it('offers the add-filter row while the query is still loading', async () => {
@@ -623,9 +699,8 @@ describe('FilterContainer', () => {
     const value = row?.querySelector(ADD_FILTER_VALUE);
     expect(value).not.toBeNull();
 
-    // The label the specs and assistive technology address the select by.
-    expect(row?.querySelector('label[for="add_filter_select"].advanced-filters--add-filter-label')).not.toBeNull();
-    expect(row?.querySelector('label[for="add_filter_select"].sr-only')).not.toBeNull();
+    // The caption of the row, which names nothing: the picker is not a labelable element.
+    expect(row?.querySelector('span.advanced-filters--add-filter-label[aria-hidden="true"]')).not.toBeNull();
 
     const element = value?.querySelector(AUTOCOMPLETER);
     expect(element?.getAttribute('data-id')).toBe('"add_filter_select"');
@@ -633,6 +708,30 @@ describe('FilterContainer', () => {
     expect(element?.getAttribute('data-multiple')).toBe('false');
     // Opening the panel must not take the focus away from the page.
     expect(element?.getAttribute('data-focus-directly')).toBe('false');
+  });
+
+  it('names the add-filter picker with its own aria label rather than a `for` pointing at it', async () => {
+    const { container } = await mountContainer({ query: queryOf([]) });
+
+    const row = container.querySelector('li.advanced-filters--add-filter');
+    expect(row).not.toBeNull();
+
+    // A `for` may only point at a labelable element, and the picker renders a `div[role="combobox"]`:
+    // the row carries no label at all, and every label the panel keeps still names a field.
+    expect(row?.querySelector('label')).toBeNull();
+
+    const dangling = Array.from(container.querySelectorAll('label[for]')).filter((label) => {
+      const target = container.ownerDocument.getElementById(label.getAttribute('for') ?? '');
+
+      return target?.matches(LABELABLE_ELEMENTS) !== true;
+    });
+    expect(dangling).toEqual([]);
+
+    // The name the picker is announced by is the one it carries itself, and the id the filter specs
+    // select it by is kept.
+    const element = row?.querySelector(AUTOCOMPLETER);
+    expect(element?.getAttribute('data-aria-label')).toBe('"t:js.work_packages.label_filter_add"');
+    expect(element?.getAttribute('data-id')).toBe('"add_filter_select"');
   });
 
   it('reads the filters it can add from the query form, which is the document that publishes them', async () => {
@@ -743,6 +842,44 @@ describe('FilterContainer', () => {
       { n: 'status', o: 'o', v: [] },
       { n: 'type', o: '=', v: ['1'] },
     ]);
+  });
+
+  it('renders the row of a filter the query does not carry yet from the form schema, reading no schema relation', async () => {
+    const { container } = await mountContainer({
+      query: queryOf([]),
+      queryProps: { c: ['id'] },
+      schema: formOf([{
+        id: 'type', name: 'Type', operator: IS_OPERATOR, valuesFor: IS_OPERATOR,
+      }]),
+    });
+
+    await waitFor(() => {
+      expect(offeredFilters(container)).toEqual([{ id: 'type', name: 'Type' }]);
+    });
+    selectOfferedFilter(container, 'type');
+
+    // The row of the filter just added is built from the panel's stand-in, and it offers the operators the
+    // form published for that filter.
+    const operator = await waitFor(() => {
+      const select = container.querySelector<HTMLSelectElement>('#operators-type');
+
+      if (select === null || select.options.length < 2) {
+        throw new Error('the stand-in row has not rendered its operators yet');
+      }
+
+      return select;
+    });
+
+    expect(Array.from(operator.options).map((option) => option.value)).toEqual(['=', 'o']);
+
+    // The stand-in names no schema of its own, and this is the observable form of that: nothing read a
+    // filter-instance document. That relation used to point at `/api/v3/queries/filters/<name>`, which
+    // answers a QueryFilter — an id and a name — so a row following it took no operators and no allowed
+    // values from what it found.
+    const addresses = vi.mocked(globalThis.fetch).mock.calls
+      .map((call) => (call as [string, RequestInit])[0]);
+
+    expect(addresses.filter((address) => address.includes('/queries/filters/'))).toEqual([]);
   });
 
   it('keeps the add-filter row when the schema cannot be read', async () => {

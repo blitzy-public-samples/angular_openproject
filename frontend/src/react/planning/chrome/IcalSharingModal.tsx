@@ -26,7 +26,9 @@
 //++
 
 import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, KeyboardEvent, ReactElement } from 'react';
+import type {
+  ChangeEvent, FormEvent, KeyboardEvent, ReactElement,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { apiPost } from '../api/client';
 import { icalUrlRequest } from '../api/endpoints';
@@ -225,6 +227,17 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
     }
   };
 
+  /**
+   * A message about the name the user is changing cannot outlive that change: the replaced dialog bound
+   * this field to a form control whose validators re-ran on every keystroke, which cleared the API's
+   * refusal with the first edit. Nothing is validated here — an empty name still reaches the server —
+   * so only the message about the value that was just edited is dropped.
+   */
+  const handleTokenNameChange = (event:ChangeEvent<HTMLInputElement>):void => {
+    setTokenName(event.target.value);
+    setFieldError(null);
+  };
+
   const describedBy = fieldError === null
     ? TOKEN_NAME_DESCRIPTION_ID
     : `${TOKEN_NAME_DESCRIPTION_ID} ${TOKEN_NAME_ERROR_ID}`;
@@ -282,7 +295,7 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
                 autoFocus
                 aria-invalid={fieldError !== null}
                 aria-describedby={describedBy}
-                onChange={(event) => setTokenName(event.target.value)}
+                onChange={handleTokenNameChange}
                 onFocus={() => setFocused(true)}
                 onBlur={() => setFocused(false)}
               />

@@ -333,6 +333,10 @@ describe('AddExistingPane', () => {
 
       const input = container.querySelector(SEARCH_INPUT_SELECTOR);
       expect(input).toHaveAttribute('type', 'search');
+      // The field's own identity: it carries no `<label>`, so the audit the migrated pages are held
+      // to wants an id and a name on it rather than a label that points at nothing.
+      expect(input).toHaveAttribute('id', 'op-add-existing-pane--search');
+      expect(input).toHaveAttribute('name', 'op-add-existing-pane--search');
       expect(input).toHaveAttribute('placeholder', 't:js.team_planner.quick_add.search_placeholder');
       expect(input).toHaveAttribute('aria-label', 't:js.team_planner.quick_add.search_placeholder');
       expect(container.querySelector('.icon-search')).not.toBeNull();

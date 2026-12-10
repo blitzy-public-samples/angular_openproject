@@ -103,6 +103,12 @@ const READY = chartData([
   { id: 'remaining', label: REMAINING_LABEL, data: [{ x: '2026-10-12T23:59:59.999Z', y: 8 }] },
 ]);
 
+// The same sprint, re-sent with the day counted again: the payload a page writes into the element when
+// the sprint's figures change under it.
+const REPLACED = chartData([
+  { id: 'remaining', label: REMAINING_LABEL, data: [{ x: '2026-10-12T23:59:59.999Z', y: 3 }] },
+]);
+
 // A sprint whose series were never sampled: the payload is well formed and holds nothing, which is the
 // chart's no-results decision rather than a defect.
 const NOTHING_TO_DRAW = chartData([]);
@@ -241,6 +247,33 @@ describe('a payload the widget sends', () => {
   });
 });
 
+describe('a payload the page replaces in place', () => {
+  it('draws the new payload in the chart it already mounted', async () => {
+    const element = createHost({ [CHART_DATA_ATTRIBUTE]: READY });
+
+    connect(element);
+
+    await vi.waitFor(() => expect(element.textContent).toContain(`${REMAINING_LABEL}: 8`));
+
+    const firstClient = queryClientOf(element);
+    const mountNode = mountNodeOf(element);
+
+    act(() => {
+      element.setAttribute(CHART_DATA_ATTRIBUTE, REPLACED);
+    });
+
+    // The attribute is observed, so the payload a page writes into the element reaches the chart
+    // without the element being replaced: one canvas, one mount node and one client throughout.
+    await vi.waitFor(() => expect(element.textContent).toContain(`${REMAINING_LABEL}: 3`));
+
+    expect(element.textContent).not.toContain(`${REMAINING_LABEL}: 8`);
+    expect(element.querySelectorAll('canvas[role="img"]')).toHaveLength(1);
+    expect(element.firstElementChild).toBe(mountNode);
+    expect(queryClientOf(element)).toBe(firstClient);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe('a payload holding nothing to draw', () => {
   it('shows the blankslate in place of the canvas, and reports nothing', async () => {
     const element = createHost({ [CHART_DATA_ATTRIBUTE]: NOTHING_TO_DRAW });
@@ -256,14 +289,13 @@ describe('a payload holding nothing to draw', () => {
 });
 
 describe('an element the server left without a payload', () => {
-  // An absent attribute, a blank one and one holding the empty JSON string are three spellings of a
-  // payload the chart cannot read: none of them parses into the object the payload has to be. The
-  // chart's own no-results state is the answer, and it is reported once.
+  // An absent attribute and a blank one are one thing to this host: no payload at all. There is no text
+  // to read, so the chart's own no-results state is the answer and there is no defect to report.
   it.each<[string, Record<string, string>]>([
     ['no chart-data attribute at all', {}],
     ['a blank chart-data attribute', { [CHART_DATA_ATTRIBUTE]: '   ' }],
-    ['a chart-data attribute holding the empty string', { [CHART_DATA_ATTRIBUTE]: '""' }],
-  ])('shows the blankslate and reports it once when the element carries %s', async (_description, attributeValues) => {
+    ['a chart-data attribute holding no text', { [CHART_DATA_ATTRIBUTE]: '' }],
+  ])('shows the blankslate and reports nothing when the element carries %s', async (_description, attributeValues) => {
     const element = createHost(attributeValues);
 
     connect(element);
@@ -271,13 +303,27 @@ describe('an element the server left without a payload', () => {
     await vi.waitFor(() => expect(element.querySelector('.blankslate')).not.toBeNull());
 
     expect(element.querySelector('canvas')).toBeNull();
-    // The host hands the attribute on unparsed, so the chart is the one place that reads it and the one
-    // place that reports it. A second entry would mean the host had parsed the payload too.
-    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+    // An attribute with no text is no payload rather than a malformed one, so nothing is reported -- and
+    // the host still hands the attribute on unparsed, so a second entry would mean it had parsed it.
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 });
 
 describe('a payload the chart cannot read', () => {
+  // The empty JSON string is text, and it is not the object a chart draws, so it is malformed like any
+  // other unreadable payload: the chart reports it once.
+  it('shows the blankslate and reports the empty JSON string exactly once', async () => {
+    const element = createHost({ [CHART_DATA_ATTRIBUTE]: '""' });
+
+    connect(element);
+
+    await vi.waitFor(() => expect(element.querySelector('.blankslate')).not.toBeNull());
+
+    expect(element.querySelector('canvas')).toBeNull();
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+    expect(String(consoleErrorSpy.mock.calls[0][0])).toContain('The chart data cannot be drawn');
+  });
+
   it('shows the blankslate in place of the canvas and reports the payload exactly once', async () => {
     const element = createHost({ [CHART_DATA_ATTRIBUTE]: NOT_JSON });
 

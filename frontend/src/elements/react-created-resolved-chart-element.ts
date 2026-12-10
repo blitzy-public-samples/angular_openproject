@@ -36,10 +36,15 @@ interface CreatedResolvedChartElementProps {
 // The server renders the sprint report's two series and hands them over in one attribute, so the
 // payload crosses this host exactly as Rails wrote it: unparsed and unreported. The chart owns the
 // one diagnostic a malformed payload earns, and parsing here as well would both duplicate it and
-// change what the chart is given. The element's own class list belongs to the call site, which puts
-// `d-block` on it for the sprint chart's sizing, so nothing in this file touches it.
+// change what the chart is given. An attribute left blank is no payload rather than a broken one,
+// which the chart shows as its no-results state. The element's own class list belongs to the call
+// site, which puts `d-block` on it for the sprint chart's sizing, so nothing in this file touches it.
+//
+// `chart-data` is observed so that a page which replaces the sprint's payload in place re-renders the
+// chart with it: without that, only a replaced element would ever show a new payload.
 defineReactElement<CreatedResolvedChartElementProps>({
   tag: 'op-react-created-resolved-chart',
+  observedAttributes: ['chart-data'],
   readProps: (element) => ({ chartData: element.getAttribute('chart-data') ?? '' }),
   render: (props) => createElement(CreatedResolvedChart, { chartData: props.chartData }),
 });

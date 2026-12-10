@@ -38,7 +38,7 @@ import { defaultQueryPath, queryPath } from '../api/endpoints';
 import type { HalResourceShape } from '../api/hal';
 import { PageContextProvider } from '../context/pageContext';
 import { QueryProvider } from '../state/QueryProvider';
-import { MAX_DISPLAYED } from './useQueryProps';
+import { MAX_DISPLAYED, queryParamsFromProps } from './useQueryProps';
 import { deriveQueryPropsFromQuery, useQueryResource } from './useQueryResource';
 import type { QueryResourceOptions } from './useQueryResource';
 
@@ -167,7 +167,10 @@ const TIMELINE_QUERY = halDocument({
   },
 });
 
-/** A query highlighting attributes in the mode the API defaults to. */
+/**
+ * A query highlighting attributes in the mode the API defaults to, in the draft the API renders for a request
+ * that names no saved query: it carries no id, so it is not a persisted query.
+ */
 const INLINE_QUERY = halDocument({
   highlightingMode: 'inline',
   _embedded: {
@@ -176,6 +179,28 @@ const INLINE_QUERY = halDocument({
       { _links: { self: { href: '/api/v3/queries/columns/priority' } } },
     ],
   },
+});
+
+/** The same highlighting on a query the server stored, which is what `GET /api/v3/queries/:id` answers. */
+const PERSISTED_INLINE_QUERY = halDocument({
+  _type: 'Query',
+  id: 11,
+  name: 'Inline',
+  highlightingMode: 'inline',
+  _embedded: {
+    highlightedAttributes: [
+      { id: 'status', _links: { self: { href: '/api/v3/queries/columns/status' } } },
+      { _links: { self: { href: '/api/v3/queries/columns/priority' } } },
+    ],
+  },
+});
+
+/** A stored query whose inline mode highlights no attribute at all. */
+const PERSISTED_INLINE_QUERY_WITHOUT_ATTRIBUTES = halDocument({
+  _type: 'Query',
+  id: 12,
+  name: 'Inline without attributes',
+  highlightingMode: 'inline',
 });
 
 /** A query whose filters carry a boolean value and a window, neither of them a filter on records. */
@@ -382,11 +407,27 @@ describe('useQueryResource', () => {
       });
     });
 
-    it('leaves the default inline mode out and carries the attributes it highlights', () => {
+    it('leaves the inline mode of a document that is not a stored query out and carries the attributes it highlights', () => {
+      // INLINE_QUERY carries no id: it is the draft the API renders for a request that names no saved query,
+      // and the encoder omits the inline mode for a document that is not persisted, as Angular does.
       const props = deriveQueryPropsFromQuery(INLINE_QUERY, WINDOW_START, WINDOW_END);
 
       expect(props.hl).toBeUndefined();
       expect(props.hla).toEqual(['status', 'priority']);
+    });
+
+    // A stored query states its mode whether or not that mode is the API's default. Leaving `hl` out does not
+    // mean `inline` to the server: without the parameter the request renders the query in the instance's
+    // configured default highlighting mode, so a saved `inline` query would draw in another mode.
+    it.each([
+      ['with the attributes it highlights', PERSISTED_INLINE_QUERY, { hl: 'inline', hla: ['status', 'priority'] }],
+      ['with none highlighted', PERSISTED_INLINE_QUERY_WITHOUT_ATTRIBUTES, { hl: 'inline' }],
+    ])('writes the inline mode of a stored query back %s', (_case, query, expected) => {
+      const props = deriveQueryPropsFromQuery(query, WINDOW_START, WINDOW_END);
+
+      expect({ hl: props.hl, hla: props.hla }).toEqual(expected);
+      // Pinned at the request: this is the parameter the server reads the mode from.
+      expect(queryParamsFromProps(props).highlightingMode).toBe('inline');
     });
 
     it('reads a boolean filter value as the shorthand the parameter carries', () => {
@@ -441,8 +482,9 @@ describe('useQueryResource', () => {
       expect(result.current.query).toEqual(SAVED_QUERY);
       // And the settings the view renders are the ones that document stores, spelled out here by hand from
       // the fixture: its two columns, its sort, its three filters in the order it lists them — the stored
-      // window among them, because this case passes no window for the view to put in its place — and its
-      // timestamps. The pagination is the view's own, so the hook pins none of it.
+      // window among them, because this case passes no window for the view to put in its place — its
+      // timestamps, and the highlighting mode it stores, which a stored query writes back as `hl` even in the
+      // API's default inline mode. The pagination is the view's own, so the hook pins none of it.
       expect(result.current.queryProps).toEqual({
         c: ['id', 'subject'],
         hi: false,
@@ -450,6 +492,7 @@ describe('useQueryResource', () => {
         dr: 'cards',
         is: false,
         tv: false,
+        hl: 'inline',
         t: 'id:asc',
         f: [
           { n: 'status', o: '*', v: [] },
@@ -630,6 +673,7 @@ describe('useQueryResource', () => {
         dr: 'cards',
         is: false,
         tv: false,
+        hl: 'inline',
         t: 'id:asc',
         f: [
           { n: 'status', o: '*', v: [] },

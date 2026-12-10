@@ -60,11 +60,13 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error:Error, _errorInfo:ErrorInfo):void {
-    // React 19 also reports a caught error by itself, through the root's default
-    // onCaughtError, so a single exception produces more than one console.error
-    // entry in total. This one is the boundary's own, logged exactly once per
-    // caught exception. The second argument is deliberately unused, so no prop
-    // value, payload or component stack reaches the log.
+    // The one entry a caught exception produces: the host creates the element's React root with an
+    // `onCaughtError` that writes nothing, so React's own report of the same exception is dropped and
+    // this line is the only one the console receives. A root that supplies no such option — a spec's
+    // own, or a view mounted outside this element — adds React's entry beside this one.
+    //
+    // The second argument is deliberately unused, so no prop value, payload or component stack
+    // reaches the log.
     console.error('React planning view failed to render', error);
   }
 

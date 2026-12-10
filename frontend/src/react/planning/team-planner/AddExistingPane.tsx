@@ -107,6 +107,18 @@ const DRAGGED_ITEM_CLASS = 'op-add-existing-pane--wp_dragging';
 /** Where a dragged card's title is read from. */
 const SUBJECT_SELECTOR = '.op-wp-single-card--content-subject';
 
+/**
+ * The identity of the search field: the `id` it is addressed by and the `name` that travels with it.
+ *
+ * The field has no `<label>`, so its placeholder is its accessible name and both attributes exist
+ * only to give it an identity of its own — a form field that carries neither is what the
+ * accessibility audit the migrated pages are held to reports. The Angular `spot-text-field` this
+ * pane replaces gave the input it rendered a generated `name` for the same reason. The id belongs
+ * to the input, not to the wrapper that carries the test selector: the wrapper is what the page
+ * object finds, and an id on it would name the field twice in one document.
+ */
+const SEARCH_INPUT_ID = 'op-add-existing-pane--search';
+
 /** The illustration the untouched pane shows, below `frontend/src/assets/images`. */
 const EMPTY_STATE_IMAGE = 'team-planner/add-existing-pane--empty-state.gif';
 
@@ -864,6 +876,8 @@ export function AddExistingPane({
       <div className="spot-text-field" data-test-selector="op-add-existing-pane--search-input">
         <span className="icon-search" aria-hidden="true" />
         <input
+          id={SEARCH_INPUT_ID}
+          name={SEARCH_INPUT_ID}
           type="search"
           className="spot-text-field--input"
           value={search}

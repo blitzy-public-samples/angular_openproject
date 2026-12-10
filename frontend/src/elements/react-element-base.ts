@@ -80,6 +80,16 @@ export interface ReactElementDefinition<Props> {
   readonly tag:string;
 
   /**
+   * The attributes whose value change re-renders the mounted view, for a host whose payload a page
+   * can update in place rather than by replacing the element.
+   *
+   * Absent — the default — the element is a mount-only host and reads its attributes when it
+   * connects. An attribute the view itself writes belongs on no such list: re-rendering on it would
+   * feed the view's own write back to it as a new payload.
+   */
+  readonly observedAttributes?:readonly string[];
+
+  /**
    * Classes added to `document.body` while the element is connected, e.g.
    * `router--calendar`. The body is shared by every element on the page, so a
    * class stays until the last mounted element that added it disconnects.
@@ -97,13 +107,14 @@ export interface ReactElementDefinition<Props> {
   readonly styleSheets?:readonly StyleSheetDefinition[];
 
   /**
-   * Turn the element's attributes into the view's props. Called once per mount.
+   * Turn the element's attributes into the view's props. Called when the element connects, and again
+   * whenever one of `observedAttributes` changes.
    */
   readProps(element:HTMLElement):Props;
 
   /**
-   * Build the view for one mount. Providers belong to the host, so this returns
-   * the view element only.
+   * Build the view for one render. Providers belong to the host, so this returns the view element
+   * only.
    */
   render(props:Props, context:ReactElementHostContext):ReactElement;
 }
@@ -240,6 +251,20 @@ export function readJsonStringAttribute(element:HTMLElement, attributeName:strin
 }
 
 /**
+ * What the root does with an error a boundary inside this tree caught: nothing.
+ *
+ * React 19 reports a caught render error itself unless the root is given this option, so the boundary
+ * that caught it and React would each write one entry for one exception. The boundary is the single
+ * reporter — it names the exception in one labelled line and is what the reader of the console looks
+ * for — so React's own entry is dropped here rather than duplicated beside it. Nothing is silenced
+ * beyond that: an exception no boundary caught still reaches the console through `onUncaughtError`.
+ */
+function reportNothing():void {
+  // Deliberately empty: `ErrorBoundary#componentDidCatch` is the one place that reports a caught
+  // render error for a mounted view.
+}
+
+/**
  * The query client of a mounted element, or `undefined` once it has disconnected.
  */
 export function queryClientOf(element:Element):QueryClient|undefined {
@@ -268,22 +293,38 @@ export function queryClientOf(element:Element):QueryClient|undefined {
  * A definition that names stylesheets gets them installed in `document.head`
  * before the first render, which is how a view receives the page-layout rules its
  * Angular predecessor's component-scoped sheet supplied.
+ *
+ * A definition that observes attributes re-reads its props and re-renders into the
+ * root it already holds, so a page that replaces an element's payload in place
+ * keeps its query cache, its page context and its view state instead of waiting
+ * for a new element to be written.
  */
 export function defineReactElement<Props>(definition:ReactElementDefinition<Props>):void {
   const { tag } = definition;
   const bodyClasses = definition.bodyClasses ?? [];
   const styleSheets = definition.styleSheets ?? [];
+  const observedAttributeNames = definition.observedAttributes ?? [];
 
   if (customElements.get(tag)) {
     return;
   }
 
   const HostElement = class extends HTMLElement {
+    /**
+     * Read by the browser when it decides which attribute changes to report, so it is answered from
+     * the definition rather than held per element.
+     */
+    static get observedAttributes():string[] {
+      return [...observedAttributeNames];
+    }
+
     private mountNode:HTMLDivElement|null = null;
 
     private reactRoot:Root|null = null;
 
     private queryClient:QueryClient|null = null;
+
+    private pageContext:PageContext|null = null;
 
     connectedCallback():void {
       // A second connect without a disconnect — React re-attaching, or a browser
@@ -292,7 +333,7 @@ export function defineReactElement<Props>(definition:ReactElementDefinition<Prop
         return;
       }
 
-      const mountNode = this.mountNode ?? this.appendMountNode();
+      const mountNode = this.mountNodeForRender();
 
       // Before the first render, so the rules the view lays itself out with are in
       // the document by the time it measures the page.
@@ -306,25 +347,22 @@ export function defineReactElement<Props>(definition:ReactElementDefinition<Prop
 
       // Read once per mount: a Turbo visit or a reconnect is a fresh mount and a
       // fresh read, while re-renders inside one mount keep the same page context.
-      const pageContext = readPageContext();
-      const props = definition.readProps(this);
+      this.pageContext = readPageContext();
 
-      this.reactRoot = createRoot(mountNode);
-      this.reactRoot.render(
-        createElement(
-          ErrorBoundary,
-          null,
-          createElement(
-            QueryProvider,
-            { client: queryClient },
-            createElement(
-              PageContextProvider,
-              { value: pageContext },
-              definition.render(props, { queryClient, pageContext }),
-            ),
-          ),
-        ),
-      );
+      this.reactRoot = createRoot(mountNode, { onCaughtError: reportNothing });
+      this.renderView();
+    }
+
+    /**
+     * An attribute the definition observes has a new value.
+     *
+     * Only a mounted element re-renders: a value that changes before the element connects or after
+     * it has disconnected is read by the connect that follows, so this is a no-op then. Every prop is
+     * re-read rather than the named attribute alone, because a definition's props can draw on several
+     * attributes and one value can settle what another one's absence meant.
+     */
+    attributeChangedCallback():void {
+      this.renderView();
     }
 
     disconnectedCallback():void {
@@ -345,26 +383,81 @@ export function defineReactElement<Props>(definition:ReactElementDefinition<Prop
       this.queryClient = null;
       queryClients.delete(this);
 
+      this.pageContext = null;
+
       if (queryClient) {
         void teardownQueryClient(queryClient);
       }
 
-      // The empty mount node stays in place, so a reconnect renders into it again.
+      // The empty mount node stays in place as the element's only child, so a
+      // reconnect renders into it again.
     }
 
     /**
-     * Create and keep the node the React tree lives in.
+     * Render the tree into the root the element mounted.
+     *
+     * One path for the mount and for every re-render an observed attribute change causes: the same
+     * root, the same query client and the same page context, so a new payload replaces the view's
+     * props without emptying the cache or mounting a second tree.
+     */
+    private renderView():void {
+      const root = this.reactRoot;
+      const queryClient = this.queryClient;
+      const pageContext = this.pageContext;
+
+      if (root === null || queryClient === null || pageContext === null) {
+        return;
+      }
+
+      root.render(
+        createElement(
+          ErrorBoundary,
+          null,
+          createElement(
+            QueryProvider,
+            { client: queryClient },
+            createElement(
+              PageContextProvider,
+              { value: pageContext },
+              definition.render(definition.readProps(this), { queryClient, pageContext }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    /**
+     * The node the React tree lives in, as the element's only child.
+     *
+     * The node is created on the first connect and reused afterwards, so a DOM
+     * move or a reconnect renders into the same place.
+     *
+     * Every other child is removed first, because the element that connects is
+     * not always an empty one: a history traversal hands the browser a snapshot
+     * of the page it left, so a fresh instance can arrive carrying the node an
+     * earlier mount left behind. Rendering beside it would leave that stale copy
+     * above the view — one more of them on every traversal, each as tall as the
+     * view was, which is what pushed the calendar out of reach of the page.
      *
      * Deliberately not done in the constructor: a custom element reached through
      * `document.createElement` must come back childless, and a constructor that
      * appends throws `NotSupportedError` for every programmatic consumer — every
-     * spec included. The node is created on the first connect and reused
-     * afterwards, so a DOM move re-renders into the same place.
+     * spec included.
      */
-    private appendMountNode():HTMLDivElement {
-      const mountNode = document.createElement('div');
+    private mountNodeForRender():HTMLDivElement {
+      const mountNode = this.mountNode ?? document.createElement('div');
+
       this.mountNode = mountNode;
-      this.appendChild(mountNode);
+
+      Array.from(this.childNodes).forEach((child) => {
+        if (child !== mountNode) {
+          child.remove();
+        }
+      });
+
+      if (mountNode.parentNode !== this) {
+        this.appendChild(mountNode);
+      }
 
       return mountNode;
     }

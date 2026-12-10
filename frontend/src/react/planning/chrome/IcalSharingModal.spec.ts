@@ -635,6 +635,46 @@ describe('IcalSharingModal', () => {
     },
   );
 
+  // The refusal is about the name the user has just replaced, so it cannot outlive the edit that
+  // replaces it: the replaced dialog re-ran its validators on every keystroke, which cleared the
+  // message with the first one.
+  it('clears the API refusal from the field as soon as the name is corrected', async () => {
+    let answer:(url:string) => Promise<Response> = () => Promise.resolve(
+      jsonResponse(422, { message: NAME_MANDATORY }),
+    );
+
+    stubFetch((url) => answer(url));
+
+    const clipboard = stubClipboard();
+    const { onClose } = mountModal();
+
+    // The empty field, as pressing "Copy URL" without typing leaves it.
+    submitDialog();
+
+    await waitFor(() => {
+      expect(document.body.querySelector('.spot-form-field--error')).not.toBeNull();
+    });
+
+    expect(tokenNameInput().getAttribute('aria-invalid')).toBe('true');
+    expect(tokenNameInput().getAttribute('aria-describedby')).toContain('ical-sharing-token-name-error');
+
+    // The corrected name is what the next submission asks for, and the API mints the token for it.
+    answer = () => Promise.resolve(jsonResponse(201, mintedBody()));
+    enterTokenName(TOKEN_NAME);
+
+    expect(document.body.querySelector('.spot-form-field--error')).toBeNull();
+    expect(tokenNameInput().getAttribute('aria-invalid')).toBe('false');
+    expect(tokenNameInput().getAttribute('aria-describedby')).not.toContain('ical-sharing-token-name-error');
+
+    submitDialog();
+
+    await waitFor(() => { expect(onClose).toHaveBeenCalledTimes(1); });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(requestAt(1).init.body).toBe(JSON.stringify({ token_name: TOKEN_NAME }));
+    expect(clipboard.copied).toEqual([SHARING_ADDRESS]);
+  });
+
   it('refuses a second submission while the first is still in flight', async () => {
     const pending = deferred<Response>();
     stubFetch(() => pending.promise);

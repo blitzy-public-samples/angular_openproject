@@ -48,14 +48,15 @@ type AngularCustomElementDataAttributes = Record<`data-${string}`, string | numb
 type AngularCustomElementProps = DetailedHTMLProps<HTMLAttributes<HTMLElement>, HTMLElement>
   & AngularCustomElementDataAttributes;
 
-// Only the elements the chrome actually hosts are declared. The zen mode
-// toggle, for one, is rendered as React instead, so declaring it here would
-// only hide that decision. The date-time picker is hosted by the filter value
-// row, whose date-time value types have no date-only equivalent.
+// The tags below are the Angular elements the React tree hosts: `opce-autocompleter` by the filter
+// rows and the planner's assignee search, and `opce-range-date-picker`,
+// `opce-basic-single-date-picker` and `opce-basic-single-datetime-picker` by the filter value rows.
+// The project include and the zen mode toggle are composed in React instead, so declaring them here
+// would only hide that decision. The date-time picker sits beside the date-only one because its value
+// types have no date-only equivalent.
 declare module 'react' {
   namespace JSX {
     interface IntrinsicElements {
-      'opce-project-autocompleter':AngularCustomElementProps;
       'opce-autocompleter':AngularCustomElementProps;
       'opce-range-date-picker':AngularCustomElementProps;
       'opce-basic-single-date-picker':AngularCustomElementProps;

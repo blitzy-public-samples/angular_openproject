@@ -76,8 +76,9 @@ interface ProvidedContext {
 
 /**
  * What each mount of {@link HOST_TAG} and {@link BODY_CLASS_TAG} was built with. Recorded in the
- * definition's `render`, which the host calls exactly once per mount, so the count is the number of
- * trees mounted rather than the number of React renders.
+ * definition's `render`, which the host calls once per mount and again for every observed-attribute
+ * change that re-renders the mounted view, so the count is the number of trees React was handed
+ * rather than the number of React renders it committed.
  */
 const mounts:MountRecord[] = [];
 const bodyClassMounts:MountRecord[] = [];
@@ -141,6 +142,8 @@ function PendingQueryView():ReactElement {
 
 defineReactElement<ProbeProps>({
   tag: HOST_TAG,
+  // The label is the host's payload: a page that replaces it in place expects the view to show it.
+  observedAttributes: ['data-label'],
   readProps: (element) => ({
     label: element.getAttribute('data-label') ?? 'no label',
     queryId: readJsonStringAttribute(element, 'data-query-id'),
@@ -254,9 +257,8 @@ describe('react element host', () => {
   let consoleErrorSpy:MockInstance<typeof console.error>;
 
   beforeEach(() => {
-    // React reports a caught render error through the root as well, and the
-    // malformed-attribute cases log one entry each. Silencing keeps the output
-    // readable; the assertions below count the entries they care about.
+    // The malformed-attribute cases log one entry each and a view that throws is reported by the error
+    // boundary, so the output is silenced while the assertions count the entries they care about.
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     mounts.length = 0;
@@ -525,6 +527,130 @@ describe('react element host', () => {
     });
   });
 
+  describe('an observed attribute change', () => {
+    it('re-renders the mounted view with the new props, into the same root and the same context', () => {
+      writePageMetaTags();
+
+      const element = createHost(HOST_TAG, { 'data-label': 'Sprint 12' });
+
+      connect(element);
+
+      const mountNode = element.firstElementChild;
+      const firstClient = queryClientOf(element);
+      const firstContext = mounts[0].context;
+
+      expect(element).toHaveTextContent('Sprint 12 42');
+
+      act(() => {
+        element.setAttribute('data-label', 'Sprint 13');
+      });
+
+      // The props are read again from the element and the tree already mounted renders them: a second
+      // mount would arrive with a client of its own and an emptied cache.
+      expect(mounts).toHaveLength(2);
+      expect(mounts[1].props.label).toBe('Sprint 13');
+      expect(mounts[1].context.queryClient).toBe(firstClient);
+      expect(mounts[1].context.pageContext).toBe(firstContext.pageContext);
+      expect(element).toHaveTextContent('Sprint 13 42');
+      expect(element.children).toHaveLength(1);
+      expect(element.firstElementChild).toBe(mountNode);
+      expect(queryClientOf(element)).toBe(firstClient);
+      // The view kept its state: its provider effect is keyed on the client and the page context, so a
+      // second run would mean the tree had been torn down and mounted again.
+      expect(providedContexts).toHaveLength(1);
+      expect(viewCleanups).toHaveLength(0);
+    });
+
+    it('renders nothing for a change before the element connects, which the connect then reads', () => {
+      const element = createHost(HOST_TAG, { 'data-label': 'Before the connect' });
+
+      act(() => {
+        element.setAttribute('data-label', 'Settled before the connect');
+      });
+
+      // No root is mounted to render into, so the change costs no tree at all.
+      expect(mounts).toHaveLength(0);
+
+      connect(element);
+
+      expect(mounts).toHaveLength(1);
+      expect(mounts[0].props.label).toBe('Settled before the connect');
+      expect(element).toHaveTextContent('Settled before the connect global');
+    });
+
+    it('renders nothing for a change after the element disconnects, which the next connect reads', () => {
+      const element = createHost(HOST_TAG, { 'data-label': 'Mounted' });
+
+      connect(element);
+      disconnect(element);
+
+      act(() => {
+        element.setAttribute('data-label', 'Changed after the teardown');
+      });
+
+      // The mount is gone: rendering now would write into a tree nothing owns, and the connect that
+      // follows reads the value from the element itself.
+      expect(mounts).toHaveLength(1);
+      expect(queryClientOf(element)).toBeUndefined();
+      expect(element.firstElementChild?.childElementCount).toBe(0);
+
+      connect(element);
+
+      expect(mounts).toHaveLength(2);
+      expect(element).toHaveTextContent('Changed after the teardown global');
+    });
+  });
+
+  describe('an element a page snapshot restored', () => {
+    /**
+     * The markup a history traversal brings back: the host carrying the node an earlier mount left in
+     * it, with the view that mount drew still inside.
+     */
+    function restoredSnapshotContent():HTMLDivElement {
+      const staleMountNode = document.createElement('div');
+      const staleView = document.createElement('div');
+
+      staleView.className = 'op-test-stale-view';
+      staleView.style.height = '900px';
+      staleMountNode.appendChild(staleView);
+
+      return staleMountNode;
+    }
+
+    it('ends up with its own mount node as its only child, with the earlier mount left behind', () => {
+      const element = createHost(HOST_TAG, { 'data-label': 'Restored' });
+      const restored = restoredSnapshotContent();
+
+      element.appendChild(restored);
+
+      connect(element);
+
+      const mountNode = element.firstElementChild;
+
+      // One child, the node this mount renders into: a second one would be the snapshot's copy, which
+      // sits above the view and grows the page by its height on every traversal.
+      expect(element.children).toHaveLength(1);
+      expect(mountNode).toBeInstanceOf(HTMLDivElement);
+      expect(mountNode).not.toBe(restored);
+      expect(restored.isConnected).toBe(false);
+      expect(element.querySelector('.op-test-stale-view')).toBeNull();
+      expect(mountNode?.firstElementChild).toHaveClass('op-test-probe-label');
+      expect(element).toHaveTextContent('Restored global');
+
+      // The next traversal restores a snapshot into a fresh instance the same way, and the node the
+      // element already holds is the one the view is rendered into again.
+      disconnect(element);
+      element.appendChild(restoredSnapshotContent());
+
+      connect(element);
+
+      expect(element.children).toHaveLength(1);
+      expect(element.firstElementChild).toBe(mountNode);
+      expect(element.querySelector('.op-test-stale-view')).toBeNull();
+      expect(element).toHaveTextContent('Restored global');
+    });
+  });
+
   describe('two elements on one page', () => {
     it('gives each element its own client and keeps their caches apart', async () => {
       const first = createHost(HOST_TAG, { 'data-label': 'First' });
@@ -611,7 +737,7 @@ describe('react element host', () => {
   });
 
   describe('failure containment', () => {
-    it('shows the fallback inside the element when a view throws while rendering', () => {
+    it('shows the fallback inside the element and reports the exception exactly once', () => {
       const element = createHost(THROWING_TAG);
       const sibling = createHost(HOST_TAG, { 'data-label': 'Sibling' });
 
@@ -620,6 +746,12 @@ describe('react element host', () => {
       expect(element.querySelector('.op-planning-error')).toHaveTextContent('view exploded');
       expect(sibling).toHaveTextContent('Sibling');
       expect(queryClientOf(sibling)).toBeDefined();
+
+      // One exception, one entry: the boundary inside the tree is the reporter, and the host creates
+      // the root with an `onCaughtError` that writes nothing, so React's own report of the same
+      // exception never reaches the console beside it.
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+      expect(consoleErrorSpy.mock.calls[0][0]).toBe('React planning view failed to render');
     });
 
     it('keeps the first definition when the same tag is defined again', () => {

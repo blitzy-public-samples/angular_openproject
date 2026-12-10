@@ -38,14 +38,18 @@ interface BurndownChartElementProps {
 // passes it as a top-level option, and it is handed on exactly as it is written: unparsed and
 // unreported, because the chart owns the one diagnostic a malformed payload earns and the element
 // must not add a second. A sprint with nothing to burn down is not an error either -- Rails renders
-// its blankslate instead of the element, and a payload holding no series reaches the chart's own
-// no-results state.
+// its blankslate instead of the element, an attribute left blank is a payload the chart shows as its
+// no-results state without a diagnostic, and a payload holding no series reaches the same state.
+//
+// `chart-data` is observed so that a page which replaces the sprint's payload in place re-renders the
+// chart with it: without that, only a replaced element would ever show a new payload.
 //
 // The element's own class list belongs to the call site, which puts `d-block` there, so nothing here
 // reads or writes it: the view renders into the child node the base appends and the host element
 // keeps the classes its styling hangs off.
 defineReactElement<BurndownChartElementProps>({
   tag: 'op-react-burndown-chart',
+  observedAttributes: ['chart-data'],
   readProps: (element) => ({ chartData: element.getAttribute('chart-data') ?? '' }),
   render: (props) => createElement(BurndownChart, { chartData: props.chartData }),
 });

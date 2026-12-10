@@ -207,6 +207,7 @@ export function ViewSelectMenu({
         type="button"
         className={TRIGGER_CLASSES}
         title={label}
+        aria-label={label}
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={disabled}
@@ -214,8 +215,8 @@ export function ViewSelectMenu({
         data-test-selector={VIEW_SELECT_ID}
         data-tour-selector={VIEW_SELECT_ID}
       >
-        {/* The Angular trigger hides both of its spans from assistive technology and names the
-            button through its title, which is what the `title` above still supplies. */}
+        {/* Both spans stay hidden from assistive technology, so the `aria-label` above is what
+            names the button; the `title` above remains the pointer tooltip it always was. */}
         <span className={TRIGGER_TEXT_CLASSES} aria-hidden="true">{label}</span>
         <span className={TRIGGER_ICON_CLASSES} aria-hidden="true" />
       </button>

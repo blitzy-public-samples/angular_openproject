@@ -31,6 +31,18 @@ import { Controller } from '@hotwired/stimulus';
 import RecaptchaPerformController from './perform.controller';
 import { setupStimulusTest, type StimulusTestContext } from 'core-stimulus/test-helpers';
 
+declare global {
+  /**
+   * The build's own module enumeration, used below to resolve the controller
+   * identifier through the module graph. `vite/client`'s declaration is not part
+   * of this project's spec types, so the one member this file calls is declared
+   * here.
+   */
+  interface ImportMeta {
+    glob:<TModule>(pattern:string) => Record<string, () => Promise<TModule>>;
+  }
+}
+
 /**
  * The `render` arguments Cloudflare Turnstile's loader is driven with. The widget
  * invokes the `callback` it is handed with the token the visitor solved, which is
@@ -142,6 +154,13 @@ const MISSING_FIELD_HTML = `
       data-recaptcha--perform-captcha-type-value="v2">
 </form>`;
 
+/**
+ * The one diagnostic a captcha area that could not be filled reports, kept here
+ * verbatim: the controller emits it from a single place, and the challenge page
+ * offers nothing else a visitor could act on.
+ */
+const TURNSTILE_MISSING_MESSAGE = 'recaptcha--perform: the Turnstile loader or its container is missing, so the widget was not rendered.';
+
 /** The controller on a wrapper, with no element carrying the captcha form id. */
 const MISSING_FORM_HTML = `
 <div data-controller="recaptcha--perform"
@@ -203,6 +222,21 @@ describe('PerformController', () => {
     return element;
   };
 
+  /**
+   * The document's readiness, held at one value for the length of a case. The
+   * runner's document has finished by the time a fixture mounts, so a loader that
+   * is still in flight — the state the controller waits in — cannot be represented
+   * without putting the document back into `loading` first.
+   */
+  const holdDocumentLoading = ():void => {
+    Object.defineProperty(document, 'readyState', { configurable: true, get: () => 'loading' });
+  };
+
+  /** Hands the document's readiness back to the browser. */
+  const releaseDocumentLoading = ():void => {
+    delete (document as unknown as Record<string, unknown>).readyState;
+  };
+
   beforeEach(async () => {
     ctx = await boot();
   });
@@ -216,6 +250,9 @@ describe('PerformController', () => {
     delete window.submitTurnstileForm;
     delete window.onloadTurnstileCallback;
     delete window.turnstile;
+    // The stubbed document readiness goes the same way, so a case that failed
+    // before restoring it cannot hide the real one from a later case.
+    releaseDocumentLoading();
     // The stub of the gem's own bootstrap goes the same way, so a spy one case
     // installs cannot be observed by another.
     vi.unstubAllGlobals();
@@ -325,7 +362,12 @@ describe('PerformController', () => {
     it('renders the widget once the loader announces itself, then submits its token', async () => {
       const submitSpy = spyOnFormSubmit();
       const consoleError = spyOnConsoleError();
+      // A loader in flight, which a document that has already finished cannot show
+      // on its own: the controller takes the document's load event as the end of
+      // the attempt, so the attempt has to be open while the fixture mounts.
+      holdDocumentLoading();
       await ctx.mount(TURNSTILE_HTML);
+      releaseDocumentLoading();
       expect(window.turnstile).toBeUndefined();
 
       // Nothing is rendered and nothing is reported while the loader is in flight:
@@ -438,6 +480,23 @@ describe('PerformController', () => {
       expect(window.submitTurnstileForm).toBeUndefined();
       expect(window.onloadTurnstileCallback).toBeUndefined();
     });
+
+    it('stops waiting on the document load event when the controller disconnects', async () => {
+      const consoleError = spyOnConsoleError();
+      // Connected while the load attempt was still open, which is the only state
+      // that leaves a listener on the document to be taken off again.
+      holdDocumentLoading();
+      await ctx.mount(TURNSTILE_HTML);
+      expect(consoleError).not.toHaveBeenCalled();
+
+      // What a Turbo visit away from the captcha page does: unload disconnects synchronously.
+      ctx.application.unload([CONTROLLER_IDENTIFIER]);
+      window.dispatchEvent(new Event('load'));
+
+      // The listener went with the controller, so a page that no longer shows the
+      // challenge reports nothing about it.
+      expect(consoleError).not.toHaveBeenCalled();
+    });
   });
 
   describe('missing targets', () => {
@@ -466,12 +525,60 @@ describe('PerformController', () => {
     it('logs one error and submits nothing when the Turnstile loader never arrived', async () => {
       const submitSpy = spyOnFormSubmit();
       const consoleError = spyOnConsoleError();
+      holdDocumentLoading();
+      await ctx.mount(TURNSTILE_HTML);
+      expect(window.turnstile).toBeUndefined();
+      // Still in flight, so the failure has not happened yet and nothing is reported.
+      expect(consoleError).not.toHaveBeenCalled();
+
+      // What an unreachable vendor host produces: the loader's own failure event.
+      turnstileLoader().dispatchEvent(new Event('error'));
+
+      expect(consoleError).toHaveBeenCalledOnce();
+      expect(String(consoleError.mock.calls[0][0])).toBe(TURNSTILE_MISSING_MESSAGE);
+      expect(submitSpy).not.toHaveBeenCalled();
+
+      // The document's load event describes the same attempt, so the settled
+      // failure is not reported a second time.
+      window.dispatchEvent(new Event('load'));
+
+      expect(consoleError).toHaveBeenCalledOnce();
+      expect(submitSpy).not.toHaveBeenCalled();
+    });
+
+    it('reports a loader that had already failed before the controller connected', async () => {
+      const submitSpy = spyOnFormSubmit();
+      const consoleError = spyOnConsoleError();
+
+      // The browser's own sequence when the vendor host is unreachable: the page has
+      // finished, so every script has run or failed, and the loader's `error` is
+      // long past by the time this lazily fetched controller attaches anything.
+      expect(document.readyState).toBe('complete');
       await ctx.mount(TURNSTILE_HTML);
       expect(window.turnstile).toBeUndefined();
 
-      expect(() => window.onloadTurnstileCallback!()).not.toThrow();
+      expect(consoleError).toHaveBeenCalledOnce();
+      expect(String(consoleError.mock.calls[0][0])).toBe(TURNSTILE_MISSING_MESSAGE);
+      expect(turnstileContainer().childElementCount).toBe(0);
+      expect(submitSpy).not.toHaveBeenCalled();
+    });
+
+    it('reports a loader that settled without announcing itself while the controller was connected', async () => {
+      const submitSpy = spyOnFormSubmit();
+      const consoleError = spyOnConsoleError();
+      holdDocumentLoading();
+      await ctx.mount(TURNSTILE_HTML);
+
+      // The attempt is still open, so the controller waits rather than reporting.
+      expect(consoleError).not.toHaveBeenCalled();
+
+      // It then concluded without the loader saying so: its own event is past and
+      // the document's load event is the only signal the browser still offers.
+      window.dispatchEvent(new Event('load'));
 
       expect(consoleError).toHaveBeenCalledOnce();
+      expect(String(consoleError.mock.calls[0][0])).toBe(TURNSTILE_MISSING_MESSAGE);
+      expect(turnstileContainer().childElementCount).toBe(0);
       expect(submitSpy).not.toHaveBeenCalled();
     });
 
@@ -493,37 +600,26 @@ describe('PerformController', () => {
 
   describe('the identifier the lazy loader resolves', () => {
     /**
-     * The path the loader imports an identifier from, relative to the folder the
-     * controllers live in: ApplicationController#derivePath() turns every double
-     * dash into a path separator and its dynamic import completes the result with
-     * `.controller.ts` (op-application.controller.ts:86-110).
+     * The folder the controllers live in, as the build's module graph names it:
+     * ApplicationController#derivePath() turns every double dash of an identifier
+     * into a path separator, and its dynamic import reads the result from this
+     * folder with `.controller.ts` appended (op-application.controller.ts:92,108-110).
      */
-    const loaderModulePath = (identifier:string):string => `dynamic/${identifier.replace(/--/g, '/')}.controller.ts`;
-
-    /** This spec's own URL, without the query and hash a dev server hangs off it. */
-    const specUrl = ():URL => {
-      const url = new URL(import.meta.url);
-      url.search = '';
-      url.hash = '';
-      return url;
-    };
+    const CONTROLLER_TREE = '/src/stimulus/controllers/dynamic';
 
     /**
-     * The folder the controller tree hangs off. This spec is colocated inside that
-     * tree, beneath the same `dynamic/` folder the loader imports from, so its own
-     * URL names that folder without restating the identifier being checked.
+     * Every controller in that tree, keyed by the path the build holds it under.
+     * The pattern is written out in full, because a literal is the only form the
+     * build evaluates at compile time; its keys are therefore exactly the modules a
+     * visitor's page can reach, which is what the case below reads instead of a URL
+     * this spec derives for itself.
      */
-    const controllersFolder = ():string => `${specUrl().pathname.split('/dynamic/')[0]}/`;
+    const controllerModules = import.meta.glob<{ default:unknown }>(
+      '/src/stimulus/controllers/dynamic/**/*.controller.ts',
+    );
 
-    /** The module URL the loader imports for an identifier. */
-    const controllerModuleUrl = (identifier:string):URL => new URL(`${controllersFolder()}${loaderModulePath(identifier)}`, specUrl().origin);
-
-    /** This spec's own module, which is the controller it exists to test. */
-    const moduleUnderTestUrl = ():URL => {
-      const url = specUrl();
-      url.pathname = url.pathname.replace(/\.spec\.ts$/, '.ts');
-      return url;
-    };
+    /** The key the loader imports for an identifier, as `derivePath()` builds it. */
+    const controllerModuleKey = (identifier:string):string => `${CONTROLLER_TREE}/${identifier.replace(/--/g, '/')}.controller.ts`;
 
     it('exports a Stimulus controller as its default', () => {
       // A default export that is not a Controller registers nothing, leaving the
@@ -531,11 +627,22 @@ describe('PerformController', () => {
       expect(RecaptchaPerformController.prototype instanceof Controller).toBe(true);
     });
 
-    it('is the identifier that maps onto the folder and file name holding this controller', () => {
-      // The derived URL is the chunk a visitor's page loads for this identifier, so
-      // any drift between the identifier and the file name shows up here as a
-      // different module rather than passing on a restated regex.
-      expect(controllerModuleUrl(CONTROLLER_IDENTIFIER).href).toBe(moduleUnderTestUrl().href);
+    it('is the identifier that maps onto the folder and file name holding this controller', async () => {
+      // One half of the contract: the identifier names a module the build holds, so
+      // any drift between the identifier and the file name shows up as a missing
+      // key rather than passing on a restated regex.
+      const key = controllerModuleKey(CONTROLLER_IDENTIFIER);
+      expect(Object.keys(controllerModules)).toContain(key);
+
+      // The other half: the module behind that key is this controller. It is
+      // deliberately not compared by identity with the class imported at the top of
+      // this file — a coverage run serves the same source from an instrumented
+      // module URL, so the two imports evaluate as separate module records and
+      // identity fails even when the mapping is right.
+      const moduleUnderTest = await controllerModules[key]();
+      const controllerClass = moduleUnderTest.default as typeof RecaptchaPerformController;
+      expect(controllerClass.prototype).toBeInstanceOf(Controller);
+      expect(controllerClass.name).toBe(RecaptchaPerformController.name);
     });
   });
 });

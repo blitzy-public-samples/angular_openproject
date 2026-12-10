@@ -57,8 +57,8 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import {
-  capabilitiesPath, encodeFilters, nonWorkingDaysPath, statusesPath, weekDaysPath, workPackageFormPath,
-  workPackagePath, workPackagesPath,
+  capabilitiesPath, encodeFilters, nonWorkingDaysPath, principalsPath, statusesPath, weekDaysPath,
+  workPackageFormPath, workPackagePath, workPackagesPath,
 } from '../api/endpoints';
 import { ToastProvider } from '../components/Toast';
 import { PageContextProvider } from '../context/pageContext';
@@ -231,6 +231,14 @@ const PAGE_CONTEXT:PageContext = {
   globalMode: false,
 };
 
+/**
+ * The same page without a project, which is the global planner.
+ *
+ * `/team_planners/…` is not a project page, so the field that searches for an assignee has no project
+ * of the page's to search in: a query that belongs to one states it itself.
+ */
+const GLOBAL_PAGE_CONTEXT:PageContext = { ...PAGE_CONTEXT, project: undefined, globalMode: true };
+
 /** A HAL collection document holding the given elements. */
 function collection(elements:unknown[]):unknown {
   return { count: elements.length, total: elements.length, _embedded: { elements } };
@@ -281,8 +289,12 @@ function pathnameOf(url:string):string {
 const WEEK_DAYS_PATH = pathnameOf(weekDaysPath());
 const NON_WORKING_DAYS_PATH = pathnameOf(nonWorkingDaysPath({ from: '2000-01-01', to: '2000-12-31' }));
 const WORK_PACKAGES_PATH = pathnameOf(workPackagesPath(undefined, PROJECT_ID));
+
+/** The same collection for a planner that runs on no project, which is the global page's own address. */
+const GLOBAL_WORK_PACKAGES_PATH = pathnameOf(workPackagesPath(undefined, null));
 const CAPABILITIES_PATH = pathnameOf(capabilitiesPath());
 const STATUSES_PATH = pathnameOf(statusesPath());
+const PRINCIPALS_PATH = pathnameOf(principalsPath());
 const FORM_PATH = pathnameOf(workPackageFormPath(WORK_PACKAGE_ID));
 const PATCH_PATH = pathnameOf(workPackagePath(WORK_PACKAGE_ID));
 const DROPPED_FORM_PATH = pathnameOf(workPackageFormPath(DROPPED_WORK_PACKAGE_ID));
@@ -533,6 +545,8 @@ interface StubOptions {
   workPackages?:unknown;
   workPackagesStatus?:number;
   workPackagesRoute?:Route;
+  /** The address the work packages are read from, for a view that runs on no project. */
+  workPackagesPath?:string;
   formRoute?:Route;
   patchRoute?:Route;
   weekDays?:unknown;
@@ -542,6 +556,8 @@ interface StubOptions {
   capabilitiesRoute?:Route;
   statuses?:unknown;
   statusesRoute?:Route;
+  principals?:unknown;
+  principalsRoute?:Route;
 }
 
 /** How many requests the stub has not answered yet. */
@@ -557,8 +573,10 @@ function stubApi(options:StubOptions = {}):void {
   const weekDaysBody = options.weekDays ?? WEEKDAYS;
   const nonWorkingDaysBody = options.nonWorkingDays ?? [];
   const workPackagesBody = options.workPackages ?? collection(workPackagesFixture());
+  const workPackagesAddress = options.workPackagesPath ?? WORK_PACKAGES_PATH;
   const capabilitiesBody = options.capabilities ?? collection([]);
   const statusesBody = options.statuses ?? collection(statusesFixture());
+  const principalsBody = options.principals ?? collection([]);
 
   /**
    * Counts one request as outstanding until its answer has arrived.
@@ -591,10 +609,16 @@ function stubApi(options:StubOptions = {}):void {
       return tracked(Promise.resolve(jsonResponse(200, collection(nonWorkingDaysBody as unknown[]))));
     }
 
-    if (path === WORK_PACKAGES_PATH) {
+    if (path === WORK_PACKAGES_PATH || path === workPackagesAddress) {
       return tracked(Promise.resolve(options.workPackagesRoute !== undefined
         ? options.workPackagesRoute(request)
         : jsonResponse(options.workPackagesStatus ?? 200, workPackagesBody)));
+    }
+
+    if (path === PRINCIPALS_PATH) {
+      return tracked(Promise.resolve(options.principalsRoute !== undefined
+        ? options.principalsRoute(request)
+        : jsonResponse(200, principalsBody)));
     }
 
     if (path === STATUSES_PATH) {
@@ -638,6 +662,13 @@ function writeRequests():RecordedRequest[] {
 /** The requests that reached one pathname, in the order they were made. */
 function requestsTo(path:string):RecordedRequest[] {
   return requests.filter((request) => pathnameOf(request.url) === path);
+}
+
+/** The filters one recorded request carried, decoded from the `filters` parameter it sent. */
+function filtersOfRequest(request:RecordedRequest|undefined):unknown {
+  const filters = new URL(request?.url ?? window.location.href, window.location.origin).searchParams.get('filters');
+
+  return JSON.parse(filters ?? 'null') as unknown;
 }
 
 /** The last request that reached one pathname, or `undefined` when none did. */
@@ -724,6 +755,8 @@ function currentCalendar():Calendar {
 interface MountOptions {
   /** The props to override, merged over the defaults. */
   props?:Partial<PlannerProps>;
+  /** The page to inject, for a case about the global planner the default project page is not. */
+  context?:PageContext;
   /** Let the provider own the client, so unmounting tears the client down (AAP 0.12.3). */
   ownClient?:boolean;
 }
@@ -750,7 +783,7 @@ function mountView(options:MountOptions = {}):ReturnType<typeof render> {
   });
 
   const providers = createElement(PageContextProvider, {
-    value: PAGE_CONTEXT,
+    value: options.context ?? PAGE_CONTEXT,
     children: createElement(ToastProvider, { children: planner }),
   });
 
@@ -1385,6 +1418,40 @@ describe('Planner', () => {
           CONTEXT_MENU_DELETE_KEY,
           CREATE_CHILD_KEY,
         ]);
+    });
+  });
+
+  describe('the add-assignee field', () => {
+    it('searches the project the query document belongs to, on a page that names none', async () => {
+      const queryProjectId = '5';
+
+      stubApi({
+        workPackagesPath: GLOBAL_WORK_PACKAGES_PATH,
+        principals: collection([]),
+      });
+
+      const { container } = mountView({
+        context: GLOBAL_PAGE_CONTEXT,
+        props: {
+          projectId: undefined,
+          query: { _links: { project: { href: `/api/v3/projects/${queryProjectId}` } } },
+          principals: [],
+          showAddAssigneeLane: true,
+        },
+      });
+
+      // The field the page object drives is mounted over the lane header the add-assignee control
+      // opened, once its candidates have arrived.
+      await waitUntil(
+        () => container.querySelector('[data-test-selector="tp-add-assignee"]') !== null,
+        'the add-assignee field',
+      );
+
+      // The page is global, so the field has no project of the page's to search in; the query's own
+      // project is what its `assignee` values are validated against, and that is what it searched.
+      expect(filtersOfRequest(lastRequestTo(PRINCIPALS_PATH))).toEqual([
+        { member: { operator: '=', values: [queryProjectId] } },
+      ]);
     });
   });
 
