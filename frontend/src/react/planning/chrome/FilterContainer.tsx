@@ -64,7 +64,9 @@ import type { FilterValueChange } from './FilterValue';
  * change as the next `QueryProps` and lets the view persist it, which is also what makes a refused
  * write roll back in one place. A change is reported once every filter it leaves behind can be
  * written: a filter that was just added demands a value it does not hold yet, and the API refuses a
- * query over one such filter, so the row of that filter is shown while the set is held.
+ * query over one such filter, so the row of that filter is shown while the set is held — and the
+ * names it holds are reported on their own, so the view counts the filters its toolbar button
+ * stands for rather than only the ones that have been written.
  *
  * The applied filters come from the query document's top-level `filters` array. The schemas of the
  * filters — which can be added, the operators each allows and where its values come from — come from
@@ -160,6 +162,15 @@ export interface FilterContainerProps {
   // repository's `unbound-method` lint rule rejects for methods.
   /** Reports the query settings that result from an edit of the panel. */
   onFiltersChange:(next:QueryProps) => void;
+  /**
+   * Reports the filters the panel holds while they differ from the ones the view has been told
+   * about, and `null` once it follows the view again.
+   *
+   * The panel holds an edit back until every filter it leaves behind can be written, so a filter the
+   * user has just added is shown as a row before the view knows it. The chrome counts the filters the
+   * panel holds, which is what keeps the badge and the rows describing one set.
+   */
+  onHeldFiltersChange?:(names:string[]|null) => void;
   /** Closes the panel; without it the panel offers no close control. */
   onCloseRequest?:() => void;
 }
@@ -246,6 +257,7 @@ export function FilterContainer({
   hiddenFilters,
   loading = false,
   onFiltersChange,
+  onHeldFiltersChange,
   onCloseRequest,
 }:FilterContainerProps):ReactElement {
   const { t } = useI18n();
@@ -284,6 +296,16 @@ export function FilterContainer({
       setDraft(null);
     }
   }, [query]);
+
+  // The names of the filters an edit of the panel holds, which is the set its rows describe while the
+  // view has not been told about them yet. The chrome counts them, because the badge counts what the
+  // panel holds: the replaced button counted the filters of the filter service, and a filter added
+  // there is counted before it carries a value.
+  const held = useMemo(() => (draft === null ? null : draft.map((filter) => filter.n)), [draft]);
+
+  useEffect(() => {
+    onHeldFiltersChange?.(held);
+  }, [held, onHeldFiltersChange]);
 
   /** The label of each filter the form publishes, which is the name a stand-in row shows. */
   const labels = useMemo(

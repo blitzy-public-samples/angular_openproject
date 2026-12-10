@@ -741,8 +741,13 @@ interface ProjectRowProps {
  * One project: its checkbox, its name and, for a portfolio or a program, the kind of
  * workspace it is.
  *
- * The checkbox carries the two attributes the feature specs drive the row by, and the
- * name and the hint are text children, so a project named like markup stays literal.
+ * The two attributes the feature specs drive the row by sit on the box that is drawn for the
+ * checkbox, which is the element the replaced page put them on: Angular's `spot-checkbox` host
+ * carried them, while the control it rendered was the visually hidden input inside it. A press
+ * at the drawn box's centre therefore lands on the box the user sees and toggles the row through
+ * its label, and a row whose input is disabled -- one an ancestor already covers -- is pressed
+ * without effect rather than refused. The name and the hint are text children, so a project
+ * named like markup stays literal.
  */
 function ProjectRow({ node, parentChecked, context }:ProjectRowProps):ReactElement {
   const { t } = useI18n();
@@ -762,14 +767,16 @@ function ProjectRow({ node, parentChecked, context }:ProjectRowProps):ReactEleme
         title={rowHint(node, isCurrentProject, checkedByAncestor, t)}
         data-list-disabled={node.disabled ? 'true' : undefined}
       >
-        <span className="spot-checkbox">
+        <span
+          className="spot-checkbox"
+          data-qa-project-include-id={node.id}
+          data-qa-project-include-checked={checked ? '1' : '0'}
+        >
           <input
             type="checkbox"
             className="spot-checkbox--input"
             checked={checked}
             disabled={node.disabled}
-            data-qa-project-include-id={node.id}
-            data-qa-project-include-checked={checked ? '1' : '0'}
             onChange={() => context.toggle(node.href)}
           />
           <span className="spot-checkbox--fake" aria-hidden="true" />
@@ -1254,11 +1261,12 @@ export function ProjectInclude({
                 <div className="spot-action-bar">
                   <div className="spot-action-bar--left">
                     <label className="op-project-include--include-all spot-action-bar--action">
-                      <span className="spot-checkbox">
+                      {/* The switch's own box carries the hook the page object presses, as the
+                          replaced `spot-checkbox` host did; the input inside it is the control. */}
+                      <span className="spot-checkbox" data-qa-project-include-all-subprojects="1">
                         <input
                           type="checkbox"
                           className="spot-checkbox--input"
-                          data-qa-project-include-all-subprojects="1"
                           checked={includeSubprojects}
                           onChange={() => setIncludeSubprojects((current) => !current)}
                         />

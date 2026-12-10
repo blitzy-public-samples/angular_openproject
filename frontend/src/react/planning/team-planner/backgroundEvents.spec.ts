@@ -32,11 +32,15 @@ import type { Mock } from 'vitest';
 import {
   PLANNER_BACKGROUND_SOURCE_ID,
   addBackgroundEvents,
+  addUnassignableLaneBackgrounds,
   buildBackgroundDays,
   plannerBackgroundEventSource,
   removeBackgroundEvents,
+  unassignableLanePrincipalHrefs,
+  unassignableLaneRange,
   type PlannerBackgroundDay,
   type PlannerCalendarHandle,
+  type PlannerLaneBackgroundEvent,
 } from './backgroundEvents';
 
 const isWeekend = (date:Date):boolean => date.getDay() === 0 || date.getDay() === 6;
@@ -46,14 +50,16 @@ interface FakeEvent {
   remove:() => void;
 }
 
+type FakeAddEvent = (event:PlannerBackgroundDay|PlannerLaneBackgroundEvent, sourceId:string) => void;
+
 interface FakeCalendar extends PlannerCalendarHandle {
-  addEvent:Mock<(event:PlannerBackgroundDay, sourceId:string) => void>;
+  addEvent:Mock<FakeAddEvent>;
 }
 
 function fakeCalendar(activeStart:Date, activeEnd:Date, events:FakeEvent[] = []):FakeCalendar {
   return {
     view: { activeStart, activeEnd },
-    addEvent: vi.fn<(event:PlannerBackgroundDay, sourceId:string) => void>(),
+    addEvent: vi.fn<FakeAddEvent>(),
     getEvents: () => events,
   };
 }
@@ -265,6 +271,123 @@ describe('removeBackgroundEvents', () => {
   });
 });
 
+describe('unassignableLaneRange', () => {
+  it('spans a month either side of the gesture', () => {
+    const range = unassignableLaneRange(new Date(2024, 5, 15, 10, 30));
+
+    expect(range.start).toEqual(new Date(2024, 4, 15, 10, 30));
+    expect(range.end).toEqual(new Date(2024, 6, 15, 10, 30));
+  });
+
+  it('clamps to the last day of the month it lands in, as the replaced planner did', () => {
+    const range = unassignableLaneRange(new Date(2024, 2, 31, 9, 0));
+
+    expect(range.start).toEqual(new Date(2024, 1, 29, 9, 0));
+    expect(range.end).toEqual(new Date(2024, 3, 30, 9, 0));
+  });
+
+  it('crosses the year boundary in both directions', () => {
+    const range = unassignableLaneRange(new Date(2024, 0, 10, 8, 0));
+
+    expect(range.start).toEqual(new Date(2023, 11, 10, 8, 0));
+    expect(range.end).toEqual(new Date(2024, 1, 10, 8, 0));
+  });
+
+  it('leaves the moment it was given untouched', () => {
+    const now = new Date(2024, 5, 15, 10, 30);
+    const before = now.getTime();
+
+    unassignableLaneRange(now);
+
+    expect(now.getTime()).toBe(before);
+  });
+});
+
+describe('unassignableLanePrincipalHrefs', () => {
+  const ADA = '/api/v3/users/7';
+  const GRACE = '/api/v3/users/8';
+
+  it('names every lane whose principal the project does not list as assignable', () => {
+    expect(unassignableLanePrincipalHrefs({
+      principalHrefs: [ADA, GRACE],
+      assignable: [ADA],
+    })).toEqual([GRACE]);
+  });
+
+  it('names no lane when every principal may be assigned', () => {
+    expect(unassignableLanePrincipalHrefs({
+      principalHrefs: [ADA, GRACE],
+      assignable: [GRACE, ADA],
+    })).toEqual([]);
+  });
+
+  it('names every lane when the project lists nobody as assignable', () => {
+    expect(unassignableLanePrincipalHrefs({
+      principalHrefs: [ADA, GRACE],
+      assignable: [],
+    })).toEqual([ADA, GRACE]);
+  });
+
+  it('names every lane when no list was stated for the project', () => {
+    expect(unassignableLanePrincipalHrefs({ principalHrefs: [ADA, GRACE] })).toEqual([ADA, GRACE]);
+  });
+
+  it('keeps the order of the lanes it was given', () => {
+    expect(unassignableLanePrincipalHrefs({
+      principalHrefs: [GRACE, ADA],
+      assignable: [],
+    })).toEqual([GRACE, ADA]);
+  });
+});
+
+describe('addUnassignableLaneBackgrounds', () => {
+  it('adds one lane-wide event per lane, on the source every other background event uses', () => {
+    const calendar = fakeCalendar(march2024(1), march2024(5));
+    const now = new Date(2024, 5, 15, 10, 30);
+
+    addUnassignableLaneBackgrounds(calendar, {
+      principalHrefs: ['/api/v3/users/7', '/api/v3/users/8'],
+      now,
+    });
+
+    expect(calendar.addEvent.mock.calls).toEqual([
+      [{ start: new Date(2024, 4, 15, 10, 30), end: new Date(2024, 6, 15, 10, 30), resourceId: '/api/v3/users/7' }, 'background'],
+      [{ start: new Date(2024, 4, 15, 10, 30), end: new Date(2024, 6, 15, 10, 30), resourceId: '/api/v3/users/8' }, 'background'],
+    ]);
+  });
+
+  it('adds nothing when every lane may take the dragged work package', () => {
+    const calendar = fakeCalendar(march2024(1), march2024(5));
+
+    addUnassignableLaneBackgrounds(calendar, { principalHrefs: [], now: new Date(2024, 5, 15) });
+
+    expect(calendar.addEvent).not.toHaveBeenCalled();
+  });
+
+  it('adds lane events on the source the release empties', () => {
+    const events:SeededEvent[] = [];
+    const calendar:FakeCalendar = {
+      view: { activeStart: march2024(1), activeEnd: march2024(5) },
+      addEvent: vi.fn<FakeAddEvent>((_event, sourceId) => {
+        events.push(seededEvent({ id: sourceId }, events));
+      }),
+      getEvents: () => events,
+    };
+
+    addUnassignableLaneBackgrounds(calendar, {
+      principalHrefs: ['/api/v3/users/7'],
+      now: new Date(2024, 5, 15),
+    });
+
+    expect(events).toHaveLength(1);
+
+    // The release removes every event of the shading source, which is what takes these away too.
+    removeBackgroundEvents(calendar);
+
+    expect(events).toEqual([]);
+  });
+});
+
 describe('planner background events side effects', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -312,9 +435,12 @@ describe('background events module surface', () => {
     expect(Object.keys(backgroundEventsModule).sort()).toEqual([
       'PLANNER_BACKGROUND_SOURCE_ID',
       'addBackgroundEvents',
+      'addUnassignableLaneBackgrounds',
       'buildBackgroundDays',
       'plannerBackgroundEventSource',
       'removeBackgroundEvents',
+      'unassignableLanePrincipalHrefs',
+      'unassignableLaneRange',
     ]);
   });
 });

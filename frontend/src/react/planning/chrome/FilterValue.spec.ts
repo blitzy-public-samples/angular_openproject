@@ -345,6 +345,21 @@ function hosted<T extends Element = HTMLElement>(container:HTMLElement, tagName:
 }
 
 /** A `data-*` input of a hosted element, parsed back into the value the element reads. */
+/**
+ * The options a hosted autocompleter was given, as the element itself holds them.
+ *
+ * A hosted element reads its `data-*` attributes once and takes the same names as properties from then
+ * on, so the property is what says which list the control it rendered offers.
+ */
+function hostedOptions(element:Element):unknown {
+  return (element as Element & { items?:unknown }).items;
+}
+
+/** The selection a hosted autocompleter was given, as the element itself holds it. */
+function hostedModel(element:Element):unknown {
+  return (element as Element & { model?:unknown }).model;
+}
+
 function jsonInput(element:Element, name:string):unknown {
   const value = element.getAttribute(`data-${name}`);
 
@@ -678,7 +693,40 @@ describe('FilterValue', () => {
     });
   });
 
-  it('reads a linked collection of allowed values once, before it creates the editor', async () => {
+  it('shows the value editor before the linked collection of allowed values has arrived', async () => {
+    const [first] = USERS;
+
+    vi.stubGlobal('fetch', vi.fn((input:unknown, init?:RequestInit) => {
+      const url = requestUrl(input);
+
+      if (url === SCHEMA_HREF) {
+        return Promise.resolve(halResponse(200, schemaFor('[]User', { href: USERS_HREF })));
+      }
+
+      if (url === `${USERS_HREF}?pageSize=-1`) {
+        // The collection stays on its way, which is the window a newly added filter is filled in.
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(init.signal?.reason as Error);
+          });
+        });
+      }
+
+      return Promise.reject(new Error(`Unexpected request: ${url}`));
+    }));
+
+    const { container } = mountRow(filterDocument({ values: [String(first.id)] }));
+
+    // The row's value editor is there from the first paint, holding the selection the filter carries: a row
+    // whose value cell waits for a collection is a row the filter page object finds nothing to type a value
+    // into, and the filter it adds keeps no value at all.
+    const autocompleter = await awaitHosted(container, 'opce-autocompleter');
+
+    expect(hostedOptions(autocompleter)).toEqual([]);
+    expect(hostedModel(autocompleter)).toEqual([{ id: String(first.id), href: '', name: String(first.id) }]);
+  });
+
+  it('applies a linked collection of allowed values to the editor already on the page', async () => {
     const [first, second] = USERS;
     const collectionUrl = `${USERS_HREF}?pageSize=-1`;
 
@@ -689,16 +737,17 @@ describe('FilterValue', () => {
 
     const { container } = mountRow(filterDocument({ values: [String(first.id)] }));
 
-    // The editor is not created before the collection it selects from has arrived: it would keep the empty
-    // list it was built with for as long as it lived.
-    expect(container.querySelector('opce-autocompleter')).toBeNull();
-
     const autocompleter = await awaitHosted(container, 'opce-autocompleter');
 
     // The schema href the row published, then the collection with the API's maximum page size — nothing else.
     expect(fetchMock.mock.calls.map(([url]) => requestUrl(url))).toEqual([SCHEMA_HREF, collectionUrl]);
-    expect(jsonInput(autocompleter, 'items')).toEqual([userOption(first), userOption(second)]);
-    expect(jsonInput(autocompleter, 'model')).toEqual([userOption(first)]);
+    // The element reads its attributes once, so the list that arrives is applied to it as its `items`
+    // input: the same element keeps the markup, and the selection is made of the options the list holds.
+    await waitFor(() => {
+      expect(hostedOptions(autocompleter)).toEqual([userOption(first), userOption(second)]);
+    });
+    expect(hosted(container, 'opce-autocompleter')).toBe(autocompleter);
+    expect(hostedModel(autocompleter)).toEqual([userOption(first)]);
   });
 
   it('removes the filter from the query when the remove icon is clicked', async () => {

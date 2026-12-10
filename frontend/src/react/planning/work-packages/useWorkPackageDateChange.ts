@@ -180,7 +180,12 @@ const EMPTY_FAILURE:DateChangeFailureState = {
  * match by prefix, so the first two segments are what identify the family
  * whatever a view asked for.
  */
-const WORK_PACKAGES_FAMILY_KEY = queryKeys.workPackages().slice(0, 2);
+/**
+ * The work package collections this path keeps in step with the document it wrote: every key under the
+ * first two segments of `queryKeys.workPackages()`, whatever parameters a list was read with. Exported
+ * because a page whose list has neither issued the write nor been re-mounted still has to re-read it.
+ */
+export const WORK_PACKAGES_FAMILY_KEY = queryKeys.workPackages().slice(0, 2);
 
 /**
  * The optimistic write path of the planning views.

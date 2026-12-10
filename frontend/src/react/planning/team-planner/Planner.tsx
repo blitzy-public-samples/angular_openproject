@@ -45,7 +45,7 @@ import type {
   EventResizeStartArg,
 } from '@fullcalendar/interaction';
 import type { ResourceInput, ResourceLabelContentArg } from '@fullcalendar/resource';
-import { createElement, useCallback, useEffect, useRef, useState } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
@@ -60,27 +60,33 @@ import { LoadingSkeleton } from '../components/LoadingSkeleton';
 import { useToast } from '../components/Toast';
 import { PageContextProvider, usePageContext } from '../context/pageContext';
 import type { PageContext } from '../context/pageContext';
+import { formatCalendarDate } from '../calendar/useCalendarNavigation';
 import { useI18n } from '../i18n/useI18n';
+import { WORK_PACKAGES_FAMILY_KEY } from '../work-packages/useWorkPackageDateChange';
+import { WorkPackageContextMenu } from './WorkPackageContextMenu';
+import type { ContextMenuAnchor } from './WorkPackageContextMenu';
 import {
   MAX_DISPLAYED, defaultQueryProps, queryParamsFromProps, queryPropsChecksum, replaceDatesInterval,
 } from '../query/useQueryProps';
 import type { QueryProps } from '../query/useQueryProps';
-import { readUrlState, visitSplitCreate } from '../query/useUrlState';
-import { useQuery } from '../state/QueryProvider';
+import { readUrlState, setViewState, visitSplitCreate } from '../query/useUrlState';
+import { useQuery, useQueryClient } from '../state/QueryProvider';
 import { queryKeys } from '../state/keys';
+import { isUpdateConflict, showConflictFlash } from '../work-packages/conflictFlash';
 import { useWorkPackageDateChange } from '../work-packages/useWorkPackageDateChange';
 import type { WorkPackageChangeValues } from '../work-packages/useWorkPackageForm';
 import { AddAssigneeButton, AssigneeAutocompleter, AssigneeRemoveButton } from './AddAssignee';
 import type { PlannerPrincipal } from './AddAssignee';
 import { buildPlannerDropValues } from './AddExistingPane';
 import type { PlannerWorkPackage } from './AddExistingPane';
-import { addBackgroundEvents, plannerBackgroundEventSource, removeBackgroundEvents } from './backgroundEvents';
+import { addBackgroundEvents, addUnassignableLaneBackgrounds, plannerBackgroundEventSource, removeBackgroundEvents, unassignableLanePrincipalHrefs } from './backgroundEvents';
 import type { PlannerCalendarHandle } from './backgroundEvents';
 import {
   PLANNER_SKELETON_SOURCE_ID, createSkeletonEvents, isSkeletonResourceId, skeletonResources,
 } from './loadingSkeletonData';
 import { createPlannerCalendarOptions, createPlannerViewOptions } from './plannerOptions';
 import type { TeamPlannerViewKey } from './plannerOptions';
+import { useAssignablePrincipals } from './useAssignablePrincipals';
 import { useTeamPlannerSelectDate } from './useTeamPlannerSelectDate';
 
 /*
@@ -167,6 +173,15 @@ export interface PlannerProps {
 
   /** Opens one work package, in the split view or as its own page. */
   onOpenWorkPackage:(workPackageId:string, mode:'split' | 'full') => void;
+
+  /**
+   * Reports the work packages the timeline draws, whenever that set changes.
+   *
+   * The "add existing" pane offers the work packages that are not on the planner yet, which is the
+   * one fact only the body knows: the replaced pane subtracted the ids the query space had rendered
+   * from its own search results, and the page passes the set straight back down to the pane.
+   */
+  onRenderedWorkPackagesChange?:(workPackageIds:string[]) => void;
 }
 
 /**
@@ -182,8 +197,18 @@ export interface PlannerCalendarWorkPackage extends PlannerWorkPackage {
   date?:string|null;
   /** Whether the work package may start or finish on a day nobody works. */
   ignoreNonWorkingDays?:boolean;
+  /** Whether the work package has no children, read from its `children` relation. */
   isLeaf?:boolean;
   scheduleManually?:boolean;
+  /**
+   * Whether the status the work package is in makes it read-only.
+   *
+   * The API states this itself: a work package in a read-only status is answered with `readonly: true`
+   * (`WorkPackageRepresenter`'s `readonly` property, published while read-only work packages are
+   * enabled), which is the per-attribute schema answer the Angular planner read for every card it drew
+   * through `WorkPackageSchemaProxy#isAttributeEditable`.
+   */
+  readOnly?:boolean;
   /** The version a change is based on, which the API checks the write against. */
   lockVersion?:unknown;
   /** The relations that decide whether the work package may be changed at all. */
@@ -275,6 +300,53 @@ const CARD_DETAILS_SELECTOR = 'op-wp-single-card--details-button';
 
 /** The test selector of the card's subject, which the split-view spec clicks. */
 const CARD_SUBJECT_SELECTOR = 'op-wp-single-card--content-subject';
+
+/**
+ * The work package whose split view the page's address holds open, or `undefined`.
+ *
+ * Read from the address rather than from any selection the page keeps: closing the pane changes the
+ * address without clearing a selection, so the address is the only statement of what is open. The
+ * details segment carries the work package's routing id, which is its id here and its display id on a
+ * page that routes by it.
+ */
+export function selectedWorkPackageId(pathname:string = window.location.pathname):string|undefined {
+  const match = /\/details\/([^/?#]+)/.exec(pathname);
+
+  if (match === null) {
+    return undefined;
+  }
+
+  const routingId = decodeURIComponent(match[1]);
+
+  return routingId === 'new' ? undefined : routingId;
+}
+
+/** Whether the card of this work package is the one the open split view shows. */
+function isCardSelected(workPackage:{ id:string; displayId?:string }):boolean {
+  const routingId = selectedWorkPackageId();
+
+  return routingId !== undefined && (routingId === workPackage.id || routingId === workPackage.displayId);
+}
+
+/**
+ * Mark the card of the work package whose split view is open, and clear the mark from every other.
+ *
+ * The replaced card subscribed to the selection service and to `turbo:frame-load` for exactly this:
+ * a frame navigation changes the address without re-rendering the events, so the mark is applied to
+ * the cards already on the page.
+ */
+function applyCardSelection(card:HTMLElement, workPackage:{ id:string; displayId?:string }):void {
+  const selected = isCardSelected(workPackage);
+
+  card.classList.toggle(`${CARD_CLASSES}_selected`, selected);
+
+  if (selected) {
+    card.dataset.qaSelected = 'true';
+  } else {
+    delete card.dataset.qaSelected;
+  }
+}
+
 
 /** The footer, its add control and the dropzone, class for class as the replaced template drew them. */
 const FOOTER_CLASSES = 'op-team-planner--footer';
@@ -370,17 +442,19 @@ export function isMilestoneWorkPackage(workPackage:PlannerCalendarWorkPackage):b
  * Whether the API lets this work package's dates be changed — the port of
  * `OpWorkPackagesCalendarService#dateEditable`.
  *
- * A work package is changed only when the API publishes an update relation for it and it schedules
- * itself: a parent derives its dates from its children, so neither dragging nor resizing it means
- * anything. The per-attribute schema check the Angular service performed is not reachable from a
- * document, so the relation stands in for it — and a change the schema would refuse still meets the
- * form endpoint before anything is written, which refuses it and rolls it back.
+ * A work package is changed only when the API publishes an update relation for it, it schedules
+ * itself and its status is not read-only: a parent derives its dates from its children, so neither
+ * dragging nor resizing it means anything, and a read-only status refuses every attribute change even
+ * though the update relation is published for the permission the user holds. The per-attribute schema
+ * check the Angular service performed is not reachable from a document, so those three facts stand in
+ * for it — and a change the schema would refuse still meets the form endpoint before anything is
+ * written, which refuses it and rolls it back.
  */
 export function workPackageDateEditable(workPackage:PlannerCalendarWorkPackage):boolean {
   const updatable = workPackage._links?.update ?? workPackage._links?.updateImmediately;
   const schedulesItself = workPackage.isLeaf === true || workPackage.scheduleManually === true;
 
-  return Boolean(updatable) && schedulesItself;
+  return workPackage.readOnly !== true && Boolean(updatable) && schedulesItself;
 }
 
 /** Whether the length of the event may be changed, which a milestone's one date cannot be. */
@@ -389,14 +463,18 @@ export function workPackageDurationEditable(workPackage:PlannerCalendarWorkPacka
 }
 
 /**
- * Whether the event may be dropped on another lane.
+ * Whether the event may be dropped on another lane — the port of the Angular planner's
+ * `eventResourceEditable`, which asked the schema whether `assignee` was writable.
  *
- * The Angular planner asked the schema whether the `assignee` attribute was writable. That is not
- * readable from a document either, so the same update relation decides it; a drop on a lane the user
- * may not assign is refused by the form endpoint before the patch, exactly as a refused date change is.
+ * That is not readable from a document, so the update relation decides it, and only that: a change of
+ * assignee is not a change of dates. A parent whose dates are derived from its children may still be
+ * handed to somebody else — the replaced planner allowed exactly that, and refused only a drop on a
+ * work package the user may not update at all, or one whose status is read-only.
  */
 export function workPackageResourceEditable(workPackage:PlannerCalendarWorkPackage):boolean {
-  return workPackageDateEditable(workPackage);
+  const updatable = workPackage._links?.update ?? workPackage._links?.updateImmediately;
+
+  return workPackage.readOnly !== true && Boolean(updatable);
 }
 
 /** The address of the principal the work package is assigned to, if it is assigned at all. */
@@ -553,6 +631,21 @@ export function readWorkPackages(collection:unknown):PlannerCalendarWorkPackage[
   }, []);
 }
 
+/**
+ * Whether the work package is a parent, read from the `children` relation the API publishes.
+ *
+ * The document carries no `isLeaf` member: the replaced resource computed it as "no child the
+ * relation names" (`WorkPackageResource#isLeaf`), and the API publishes `children` exactly for the
+ * work packages that have some. A parent derives its dates from its children, which is why the
+ * planner must not let one be dragged or resized.
+ */
+function hasChildren(element:unknown):boolean {
+  const links = recordOf(recordOf(element)?._links);
+  const children = links?.children;
+
+  return Array.isArray(children) && children.length > 0;
+}
+
 /** One work package of a collection, or `undefined` when it cannot be drawn. */
 function readWorkPackage(element:unknown):PlannerCalendarWorkPackage|undefined {
   const document = recordOf(element);
@@ -581,8 +674,9 @@ function readWorkPackage(element:unknown):PlannerCalendarWorkPackage|undefined {
     status: linkedSummary(element, 'status'),
     assignee: linkedSummary(element, 'assignee'),
     ignoreNonWorkingDays: document.ignoreNonWorkingDays === true,
-    isLeaf: document.isLeaf === true,
+    isLeaf: !hasChildren(element),
     scheduleManually: document.scheduleManually === true,
+    readOnly: document.readonly === true,
     lockVersion: document.lockVersion,
     _links: {
       update: findLink(element, 'update'),
@@ -608,6 +702,15 @@ function workPackageFromDroppedEvent(event:EventApi):PlannerCalendarWorkPackage|
 
   if (id === '') {
     return undefined;
+  }
+
+  // The drag carries the document the pane drew, which is the one the write is based on: its version
+  // is what the API checks the change against. A drag from elsewhere carries none, and the id and the
+  // title the mirror shows are then all the drop has to work with.
+  const { workPackage: dragged } = event.extendedProps as PlannerEventProps;
+
+  if (dragged !== undefined && textOf(dragged.id) !== undefined) {
+    return { ...dragged, duration: textOf(dragged.duration) ?? `P${droppedDayCount(event)}D` };
   }
 
   return {
@@ -901,6 +1004,13 @@ interface CardActions {
   /** The localised name of the action that opens the work package. */
   detailsLabel:string;
   open(workPackageId:string, mode:'split' | 'full'):void;
+  /**
+   * Opens the work package's context menu where the pointer asked for it.
+   *
+   * The replaced card answered a right-click with `WorkPackageViewContextMenu`; the grid around it
+   * kept the browser's own menu, and so does this card's host.
+   */
+  openContextMenu(workPackage:PlannerCalendarWorkPackage, anchor:ContextMenuAnchor):void;
 }
 
 /**
@@ -917,8 +1027,24 @@ interface CardActions {
 function createEventCardNodes(workPackage:PlannerCalendarWorkPackage, actions:CardActions):Node[] {
   const card = document.createElement('div');
 
-  card.className = `${CARD_CLASSES} ${CARD_CLASSES}-${workPackage.id}`;
+  // The classes the replaced card carried in the planner: the planner draws inline cards, and an
+  // inline card of this view lies horizontally in its lane.
+  card.className = [
+    CARD_CLASSES,
+    `${CARD_CLASSES}-${workPackage.id}`,
+    `${CARD_CLASSES}_inline`,
+    `${CARD_CLASSES}_horizontal`,
+  ].join(' ');
   card.dataset.workPackageId = workPackage.id;
+  // Both selectors the replaced card published: the specs find a card by the first, the onboarding
+  // tour walks to it by the second.
+  card.dataset.testSelector = CARD_CLASSES;
+  card.dataset.tourSelector = CARD_CLASSES;
+  card.setAttribute('role', 'button');
+  card.tabIndex = 0;
+  card.title = `${workPackage.subject} (${workPackage.status?.name ?? ''})`;
+  applyCardSelection(card, workPackage);
+
   card.addEventListener('click', () => {
     if (splitViewOpen()) {
       actions.open(workPackage.id, 'split');
@@ -926,6 +1052,20 @@ function createEventCardNodes(workPackage:PlannerCalendarWorkPackage, actions:Ca
   });
   card.addEventListener('dblclick', () => {
     actions.open(workPackage.id, 'full');
+  });
+  card.addEventListener('contextmenu', (event:MouseEvent) => {
+    // Only the card takes the browser's menu away: a right-click on the grid itself still opens it.
+    event.preventDefault();
+    actions.openContextMenu(workPackage, { x:event.clientX, y:event.clientY });
+  });
+  card.addEventListener('keydown', (event:KeyboardEvent) => {
+    // A card is a button: the two keys a button answers open the work package the way a click does.
+    if (event.key !== 'Enter' && event.key !== ' ') {
+      return;
+    }
+
+    event.preventDefault();
+    actions.open(workPackage.id, 'split');
   });
 
   const actionsRow = document.createElement('div');
@@ -1054,6 +1194,36 @@ function laneResources(principals:PlannerPrincipal[], showAddAssigneeLane:boolea
 }
 
 /**
+ * How long the planner waits before asking the grid again to make room for a lane's cards.
+ *
+ * A size update is what makes the grid re-measure its rows, and the grid ignores the ones it is asked
+ * for in a burst — it allows ten of them per half second, which a page load fills by itself before the
+ * cards are even drawn. A moment's wait outlives that burst and is short enough not to be seen.
+ */
+const LANE_MEASURE_INTERVAL_MS = 120;
+
+/** How many of those asks a lane that still cannot show its cards is worth — about a second of them. */
+const LANE_MEASURE_ATTEMPTS = 8;
+
+/**
+ * Whether a lane holds more card than the row the timeline drew for it.
+ *
+ * The timeline clips a lane to its row, and a card that does not fit is not just hidden: its text is
+ * outside the lane's visible area, which is what a reader — and the feature specs, which read a
+ * subject off a lane's own text — then cannot find. The cards live in the lane's
+ * `.fc-timeline-events` box and the row is the `.fc-timeline-lane-frame` around it, so the two heights
+ * are all this asks.
+ */
+function laneCannotShowItsCards(host:HTMLElement):boolean {
+  return Array.from(host.querySelectorAll<HTMLElement>('.fc-timeline-lane')).some((lane) => {
+    const row = lane.querySelector<HTMLElement>('.fc-timeline-lane-frame');
+    const cards = lane.querySelector<HTMLElement>('.fc-timeline-events');
+
+    return row !== null && cards !== null && cards.offsetHeight > row.offsetHeight;
+  });
+}
+
+/**
  * Take out the events FullCalendar created from a card dropped out of the add-existing pane.
  *
  * A drop creates an event of its own, and the work package the server returns afterwards is drawn from
@@ -1117,6 +1287,16 @@ interface PlannerRuntime {
   onAddAssignee:(principal:PlannerPrincipal) => void;
   onRemoveAssignee:(href:string) => void;
   onOpenWorkPackage:(workPackageId:string, mode:'split' | 'full') => void;
+  /** Opens the context menu of the work package a card was right-clicked on. */
+  onOpenContextMenu:(workPackage:PlannerCalendarWorkPackage, anchor:ContextMenuAnchor) => void;
+  /** The principals one project lists as assignable, which a drag marks the other lanes by. */
+  assignablesFor:(projectHref:string|undefined) => Promise<string[]|undefined>;
+}
+
+/** The menu a card opened, and where the pointer was when it did. */
+interface ContextMenuState {
+  workPackage:PlannerCalendarWorkPackage;
+  anchor:ContextMenuAnchor;
 }
 
 /** What one gesture asks the write path to send, and what to undo when it is refused. */
@@ -1141,7 +1321,7 @@ interface GestureWrite {
 export function Planner(props:PlannerProps):ReactElement {
   const {
     queryProps, projectId, principals, currentView, showAddAssigneeLane, isMobile,
-    onShowAddAssignee, onAddAssignee, onRemoveAssignee, onOpenWorkPackage,
+    onShowAddAssignee, onAddAssignee, onRemoveAssignee, onOpenWorkPackage, onRenderedWorkPackagesChange,
   } = props;
 
   const pageContext = usePageContext();
@@ -1153,6 +1333,7 @@ export function Planner(props:PlannerProps):ReactElement {
   const [initialDate] = useState(() => readUrlState().cdate);
   const [visibleWindow, setVisibleWindow] = useState<PlannerVisibleWindow>(NO_VISIBLE_WINDOW);
   const [dragging, setDragging] = useState<DraggingWorkPackage|null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState|null>(null);
   const [dropzoneHovered, setDropzoneHovered] = useState(false);
   const [calendar, setCalendar] = useState<Calendar|null>(null);
 
@@ -1160,6 +1341,14 @@ export function Planner(props:PlannerProps):ReactElement {
   const calendarRef = useRef<Calendar|null>(null);
   const laneHeaders = useRef(new Map<string, LaneHeaderRoot>());
   const reportedError = useRef<unknown>(undefined);
+  /*
+   * Whether a drag is under way right now.
+   *
+   * The lanes a drag marks are decided by an answer that arrives after it started, and that answer
+   * outlives the gesture when the pointer is released first: the flag is what keeps a finished drag
+   * from drawing shading nothing would then take away.
+   */
+  const dragUnderWay = useRef(false);
 
   const weekdaysResult = usePlannerWeekdays();
   const nonWorkingDaysResult = usePlannerNonWorkingDays(visibleWindow.start, visibleWindow.end);
@@ -1173,6 +1362,21 @@ export function Planner(props:PlannerProps):ReactElement {
   const { weekdays } = weekdaysResult;
   const { nonWorkingDays } = nonWorkingDaysResult;
   const { workPackages } = workPackagesResult;
+
+  /*
+   * The work packages the timeline draws, reported once per change of that set rather than once per
+   * render: the page holds them in state and hands them to the pane, so an unstable report would
+   * restart the pane's search on every render of the planner.
+   */
+  const renderedWorkPackageIds = useMemo(
+    () => workPackages.map((workPackage) => workPackage.id),
+    [workPackages],
+  );
+  const renderedWorkPackageKey = renderedWorkPackageIds.join(',');
+
+  useEffect(() => {
+    onRenderedWorkPackagesChange?.(renderedWorkPackageKey === '' ? [] : renderedWorkPackageKey.split(','));
+  }, [onRenderedWorkPackagesChange, renderedWorkPackageKey]);
   // The placeholder rows stay until the timeline has a window and the first answer for it, which is what
   // "loaded" means to the page object: a full calendar and no placeholder left.
   const isLoading = visibleWindow.start === undefined
@@ -1184,6 +1388,10 @@ export function Planner(props:PlannerProps):ReactElement {
     (date:Date | string):boolean => isNonWorkingDayDate(date, weekdays, nonWorkingDays),
     [weekdays, nonWorkingDays],
   );
+
+  // The assignability read a drag marks the lanes by. It asks the API only when a gesture needs the
+  // answer, and the view's own query client keeps it for the gestures that follow.
+  const { assignablesFor } = useAssignablePrincipals({ principals, queryProps, projectId });
 
   const detailsLabel = t(DETAILS_KEY);
 
@@ -1208,7 +1416,22 @@ export function Planner(props:PlannerProps):ReactElement {
   const { changeDates } = useWorkPackageDateChange({
     projectId,
     onSuccess:() => toast.showSuccess(t(SUCCESS_KEY)),
-    onError:(_error, message) => toast.showError(message),
+    onError:(error, message) => {
+      // A conflicting modification is reported through the server's own banner, the way the replaced
+      // planner reported it: the banner is where the reload the message asks for is offered. Anything
+      // else, and a banner that could not be rendered, is reported as the API worded it.
+      if (!isUpdateConflict(error)) {
+        toast.showError(message);
+
+        return;
+      }
+
+      void showConflictFlash().then((shown) => {
+        if (!shown) {
+          toast.showError(message);
+        }
+      });
+    },
   });
 
   const writeGesture = useCallback((gesture:GestureWrite):void => {
@@ -1222,6 +1445,31 @@ export function Planner(props:PlannerProps):ReactElement {
       gesture.revert();
     });
   }, [changeDates]);
+
+  const queryClient = useQueryClient();
+
+  /** Open the work package's context menu where the card was right-clicked. */
+  const onOpenContextMenu = useCallback(
+    (workPackage:PlannerCalendarWorkPackage, anchor:ContextMenuAnchor):void => {
+      setContextMenu({ workPackage, anchor });
+    },
+    [],
+  );
+
+  const closeContextMenu = useCallback(():void => {
+    setContextMenu(null);
+  }, []);
+
+  /*
+   * A deleted work package leaves the collections that drew it.
+   *
+   * The delete happens over the API, outside the query layer, so the family every planner and calendar
+   * list reads from is re-read rather than left showing a document the server no longer has.
+   */
+  const onContextMenuDeleted = useCallback(():void => {
+    setContextMenu(null);
+    void queryClient.invalidateQueries({ queryKey: WORK_PACKAGES_FAMILY_KEY });
+  }, [queryClient]);
 
   /*
    * The current props, in one place the callbacks registered on the calendar read through.
@@ -1242,6 +1490,8 @@ export function Planner(props:PlannerProps):ReactElement {
     onAddAssignee,
     onRemoveAssignee,
     onOpenWorkPackage,
+    onOpenContextMenu,
+    assignablesFor,
   });
 
   useEffect(() => {
@@ -1257,6 +1507,8 @@ export function Planner(props:PlannerProps):ReactElement {
       onAddAssignee,
       onRemoveAssignee,
       onOpenWorkPackage,
+      onOpenContextMenu,
+      assignablesFor,
     };
   });
 
@@ -1265,6 +1517,14 @@ export function Planner(props:PlannerProps):ReactElement {
     const current = runtime.current;
 
     if (laneId === NEW_ASSIGNEE_LANE_ID) {
+      // The lane's row outlives the search it was opened for: the diff that takes the row out waits for
+      // the view's data, and a field left behind over that wait would answer the "add assignee" control
+      // and the field's own lookups while the planner already holds the assignee it reported. The
+      // header follows the flag instead, so the field is gone the moment the search is over.
+      if (!current.showAddAssigneeLane) {
+        return null;
+      }
+
       return (
         <PageContextProvider value={current.pageContext}>
           <AssigneeAutocompleter
@@ -1306,6 +1566,11 @@ export function Planner(props:PlannerProps):ReactElement {
    * The node and the root are created once per lane and kept, so a calendar re-render — which asks for
    * the header's nodes again — appends the node it already has instead of replacing it. Replacing it
    * would tear down whatever the user was doing inside the lane, a search term included.
+   *
+   * The render is flushed rather than scheduled: FullCalendar measures the row the header sits in as
+   * soon as it has the node, and a header that arrives a tick later would grow that row under the
+   * pointer — taking the lanes with it, which is what made a coordinate-driven drag land on the
+   * column headers instead of the card it had just reached.
    */
   const renderLaneHeader = useCallback((laneId:string):void => {
     const entry = laneHeaders.current.get(laneId);
@@ -1314,6 +1579,30 @@ export function Planner(props:PlannerProps):ReactElement {
       entry.root.render(laneHeaderElement(laneId));
     }
   }, [laneHeaderElement]);
+
+  /**
+   * Take one lane's header root down with the lane it belonged to.
+   *
+   * A lane that leaves the timeline leaves nothing behind: without this, the root would keep rendering
+   * into a node FullCalendar has taken out of the document, and the controls inside that node — the
+   * assignee search field above all — would answer a lookup while being invisible and detached from the
+   * page they belong to. The unmount is deferred past the commit for the same reason the calendar's own
+   * teardown defers it: React refuses to unmount a nested root while the tree that holds it renders.
+   */
+  const dropLaneHeader = useCallback((laneId:string):void => {
+    const entry = laneHeaders.current.get(laneId);
+
+    if (entry === undefined) {
+      return;
+    }
+
+    laneHeaders.current.delete(laneId);
+
+    // The node leaves the document with the lane: a field inside it must not answer a lookup for as
+    // long as FullCalendar takes to drop the row it was drawn in.
+    entry.host.remove();
+    queueMicrotask(() => entry.root.unmount());
+  }, []);
 
   /** The node FullCalendar appends for one lane's header, with its React root mounted over it. */
   const laneHeaderHost = useCallback((laneId:string):HTMLElement => {
@@ -1345,6 +1634,14 @@ export function Planner(props:PlannerProps):ReactElement {
         ? current
         : { start, end }
     ));
+
+    /*
+     * The date and the view the timeline shows are recorded in the URL, the way the replaced service
+     * recorded them from its own `datesSet` handler: a reload, a shared link and browser-back all read
+     * `cdate` and `cview` from there, and the page object asserts both. The writer skips the write when
+     * the pair is already in the URL, and skips it entirely while a split view is open.
+     */
+    setViewState({ date: formatCalendarDate(arg.view.calendar.getDate()), view: arg.view.type });
   }, []);
 
   /** Open the split create form for the days the user selected on a lane. */
@@ -1381,6 +1678,37 @@ export function Planner(props:PlannerProps):ReactElement {
     }
   }, []);
 
+  /**
+   * Mark the lanes the dragged work package cannot be moved to.
+   *
+   * The assignable principals of the work package's own project decide it: every lane whose principal
+   * that project does not list gets a background event over the whole timeline, which is the visual aid
+   * the replaced planner drew. The answer arrives after the gesture has started, so the lanes are only
+   * marked while that same drag is still under way — a drag that ended first leaves nothing behind, and
+   * a read that failed leaves the lanes unmarked rather than marking every one of them.
+   */
+  const shadeUnassignableLanes = useCallback((workPackage:PlannerCalendarWorkPackage):void => {
+    const instance = calendarRef.current;
+
+    if (instance === null) {
+      return;
+    }
+
+    const principalHrefs = runtime.current.principals.map((principal) => principal.href);
+
+    void runtime.current.assignablesFor(workPackage.project?.href)
+      .then((assignable) => {
+        const hrefs = unassignableLanePrincipalHrefs({ principalHrefs, assignable });
+
+        if (calendarRef.current !== instance || !dragUnderWay.current) {
+          return;
+        }
+
+        addUnassignableLaneBackgrounds(asPlannerCalendar(instance), { principalHrefs:hrefs });
+      })
+      .catch(() => undefined);
+  }, []);
+
   /** Shade the days nobody works as soon as a resize starts, which is when the user needs to see them. */
   const handleResizeStart = useCallback((arg:EventResizeStartArg):void => {
     const workPackage = (arg.event.extendedProps as PlannerEventProps).workPackage;
@@ -1404,17 +1732,20 @@ export function Planner(props:PlannerProps):ReactElement {
 
     // Without this the pointer keeps selecting the text under the mirror for the length of the drag.
     arg.el.style.pointerEvents = 'none';
+    dragUnderWay.current = true;
     setDragging({
       event:arg.event,
       workPackage,
       canDrop:workPackageDateEditable(workPackage) && workPackageResourceEditable(workPackage),
     });
     shadeNonWorkingDays(workPackage);
-  }, [shadeNonWorkingDays]);
+    shadeUnassignableLanes(workPackage);
+  }, [shadeNonWorkingDays, shadeUnassignableLanes]);
 
   /** Release the gesture's shading and the pointer-events FullCalendar set for the drag. */
   const handleDragStop = useCallback((arg:EventDragStopArg):void => {
     arg.el.style.removeProperty('pointer-events');
+    dragUnderWay.current = false;
     setDragging(null);
     setDropzoneHovered(false);
     clearShading();
@@ -1509,6 +1840,7 @@ export function Planner(props:PlannerProps):ReactElement {
       domNodes:createEventCardNodes(workPackage, {
         detailsLabel:runtime.current.detailsLabel,
         open:(workPackageId, mode) => runtime.current.onOpenWorkPackage(workPackageId, mode),
+        openContextMenu:(target, anchor) => runtime.current.onOpenContextMenu(target, anchor),
       }),
     };
   }, []);
@@ -1518,6 +1850,79 @@ export function Planner(props:PlannerProps):ReactElement {
     (arg:ResourceLabelContentArg):{ domNodes:Node[] } => ({ domNodes:[laneHeaderHost(arg.resource.id)] }),
     [laneHeaderHost],
   );
+
+  /*
+   * Settle the lanes' heights on the cards the timeline draws in them.
+   *
+   * FullCalendar sizes each row to the tallest of the cell heights it measures, but it applies a
+   * measurement only while every row it has marked unstable has reported itself stable again. A lane
+   * that is replaced while its own measurement is in flight — the placeholder rows this planner swaps
+   * for the assignees' own are exactly that — leaves its row in that set, and the measurements that
+   * follow are then dropped: the rows keep the height of their assignee cell while the cards stacked in
+   * a lane need far more, so a lane shows only its first card and the timeline's own scroller clips the
+   * rest away. A forced size update recomputes the rows from the content in the DOM whatever that set
+   * holds, which is what a window resize does to the same grid.
+   *
+   * One is asked for from every style and child change in the grid's tree, because the cards are drawn,
+   * measured and laid out again over several of its own renders: a measurement taken with any but the
+   * last of them still sees the lane as the previous one filled it. The check reads the lanes' heights,
+   * so a change that left them fitting costs nothing, and one that did not is asked about again a
+   * moment later, since a page load keeps the grid busy measuring long after its cards are drawn.
+   */
+  const laneMeasureFrame = useRef<number|null>(null);
+  const laneMeasureTimer = useRef<number|null>(null);
+
+  /** Stop whatever measurement the planner still has queued, for a planner that is going away. */
+  const stopLaneMeasure = useCallback(():void => {
+    if (laneMeasureFrame.current !== null) {
+      cancelAnimationFrame(laneMeasureFrame.current);
+      laneMeasureFrame.current = null;
+    }
+
+    if (laneMeasureTimer.current !== null) {
+      clearTimeout(laneMeasureTimer.current);
+      laneMeasureTimer.current = null;
+    }
+  }, []);
+
+  /** Ask the grid for room for a lane's cards, and again a moment later while it has not made any. */
+  const measureLanes = useCallback((attemptsLeft:number):void => {
+    const calendar = calendarRef.current;
+
+    // The pointer owns the grid for the length of a drag: a measurement taken then moves the lanes under
+    // the card being dragged. The layout the drop leaves queues one for when the gesture is over.
+    if (dragUnderWay.current || calendar === null || !laneCannotShowItsCards(calendar.el)) {
+      return;
+    }
+
+    calendar.updateSize();
+
+    if (attemptsLeft <= 1) {
+      return;
+    }
+
+    laneMeasureTimer.current = window.setTimeout(() => {
+      laneMeasureTimer.current = null;
+      laneMeasureFrame.current = requestAnimationFrame(() => {
+        laneMeasureFrame.current = null;
+        measureLanes(attemptsLeft - 1);
+      });
+    }, LANE_MEASURE_INTERVAL_MS);
+  }, []);
+
+  /** Queue one check for the frame after a change to the grid's layout, never several at once. */
+  const scheduleLaneMeasure = useCallback(():void => {
+    if (laneMeasureFrame.current !== null || laneMeasureTimer.current !== null) {
+      return;
+    }
+
+    laneMeasureFrame.current = requestAnimationFrame(() => {
+      laneMeasureFrame.current = null;
+      measureLanes(LANE_MEASURE_ATTEMPTS);
+    });
+  }, [measureLanes]);
+
+  useEffect(() => stopLaneMeasure, [stopLaneMeasure]);
 
   /*
    * The calendar itself, built once per weekday configuration.
@@ -1536,12 +1941,21 @@ export function Planner(props:PlannerProps):ReactElement {
 
     const instance = new Calendar(host, {
       ...createPlannerCalendarOptions({
-        views:createPlannerViewOptions(t),
+        // The work-week view hides the weekdays nobody works, which is what makes it a work week: the
+        // replaced planner passed the same set of days, counted from Sunday the way FullCalendar counts
+        // them, while the API numbers its weekdays from Monday.
+        views:createPlannerViewOptions(t, nonWorkingWeekdays(weekdays).map((day) => day % 7)),
         initialView:currentView,
         initialDate,
         datesSet:handleDatesSet,
         locale:locale.locale,
         locales:allLocales,
+        // The week starts on Sunday, as it did in the replaced planner: that planner passed
+        // `ConfigurationService#startOfWeek()`, which reads a `startOfWeek` the configuration payload
+        // never carries and so hands FullCalendar `undefined`, leaving FullCalendar's own Sunday. The
+        // dates a drag lands on, the created work package's own day and every column the specs read
+        // are all taken off that Sunday-first grid, so passing the page's week setting here would move
+        // them by a day.
         nonWorkingDays:nonWorkingWeekdays(weekdays),
         nonWorkingDayDates:nonWorkingDays,
         isMobile,
@@ -1568,12 +1982,24 @@ export function Planner(props:PlannerProps):ReactElement {
     calendarRef.current = instance;
     setCalendar(instance);
 
+    // Every style and child change in the grid's tree is what candidates the check that keeps a lane
+    // tall enough for its cards; `scheduleLaneMeasure` does the deciding.
+    const laneLayout = new MutationObserver(scheduleLaneMeasure);
+
+    laneLayout.observe(instance.el, {
+      attributes: true,
+      attributeFilter: ['style'],
+      childList: true,
+      subtree: true,
+    });
+
     return () => {
       // The lane headers live in the calendar's own DOM, so their roots go with it. They are torn down
       // after this commit rather than inside it: React refuses to unmount a nested root synchronously
       // while the tree that holds it is still rendering.
       const laneRoots = [...laneHeaders.current.values()];
 
+      laneLayout.disconnect();
       laneHeaders.current.clear();
       instance.destroy();
       calendarRef.current = null;
@@ -1583,7 +2009,42 @@ export function Planner(props:PlannerProps):ReactElement {
     };
     // Every callback is stable for the life of the mount and reads the current props through the runtime
     // ref, so the instance is rebuilt only when the week whose days it hides changes.
-  }, [weekdays, locale.locale, isMobile]);
+  }, [weekdays, locale.locale, isMobile, scheduleLaneMeasure]);
+
+  /*
+   * Keep the card of the open work package marked.
+   *
+   * Opening or closing the split view is a Turbo frame navigation: the address changes and the events
+   * are not re-rendered, so the mark the card is created with would describe the page as it was when
+   * the events arrived. The replaced card answered the same frame navigation, and so does this one.
+   */
+  useEffect(() => {
+    const update = ():void => {
+      const routingId = selectedWorkPackageId();
+
+      calendarRef.current?.el
+        .querySelectorAll<HTMLElement>(`.${CARD_CLASSES}`)
+        .forEach((card) => {
+          const selected = routingId !== undefined && card.dataset.workPackageId === routingId;
+
+          card.classList.toggle(`${CARD_CLASSES}_selected`, selected);
+
+          if (selected) {
+            card.dataset.qaSelected = 'true';
+          } else {
+            delete card.dataset.qaSelected;
+          }
+        });
+    };
+
+    document.addEventListener('turbo:frame-load', update);
+    window.addEventListener('popstate', update);
+
+    return () => {
+      document.removeEventListener('turbo:frame-load', update);
+      window.removeEventListener('popstate', update);
+    };
+  }, []);
 
   /*
    * The work package events, replaced whenever the query's answer changes.
@@ -1610,18 +2071,47 @@ export function Planner(props:PlannerProps):ReactElement {
   /*
    * The lanes: the placeholder rows while the page loads, one row per assignee afterwards.
    *
-   * The skeleton source goes with them, which is what takes the loading placeholder out of the DOM once
-   * the timeline has something to show — the page object waits for exactly that absence.
+   * Only the lanes that changed are touched. Removing every resource and adding them all back would
+   * take each lane's header node out of the document and put it back, which is what made a search field
+   * that was open at the time disappear from the page it belonged to; a lane that stays keeps the node
+   * and the root it already has, and a lane that goes takes its root with it. The skeleton source goes
+   * with the lanes, which is what takes the loading placeholder out of the DOM once the timeline has
+   * something to show — the page object waits for exactly that absence.
+   *
+   * A read that is still running keeps the placeholder rows, because the assignees it answers with are
+   * not known yet; it does not hold back the lanes the view already knows, and it never keeps a row the
+   * view has closed. The add row closes the moment the search is over, and the lane it leaves behind is
+   * the row the page object counts as an assignee.
    */
   useEffect(() => {
-    if (calendar === null || isLoading) {
+    if (calendar === null) {
       return;
     }
 
-    calendar.getResources().forEach((resource) => resource.remove());
+    const wanted = laneResources(principals, showAddAssigneeLane);
+    const wantedIds = new Set(wanted.map((resource) => String(resource.id)));
+    const keptIds = new Set<string>();
+
+    calendar.getResources().forEach((resource) => {
+      if (wantedIds.has(resource.id) || (isLoading && isSkeletonResourceId(resource.id))) {
+        keptIds.add(resource.id);
+
+        return;
+      }
+
+      resource.remove();
+      dropLaneHeader(resource.id);
+    });
+
     calendar.getEventSourceById(PLANNER_SKELETON_SOURCE_ID)?.remove();
-    laneResources(principals, showAddAssigneeLane).forEach((resource) => calendar.addResource(resource));
-  }, [calendar, isLoading, principals, showAddAssigneeLane]);
+
+    wanted.forEach((resource) => {
+      if (!keptIds.has(String(resource.id))) {
+        calendar.addResource(resource);
+      }
+    });
+
+  }, [calendar, isLoading, principals, showAddAssigneeLane, dropLaneHeader]);
 
   /* The day shading follows the working week and the non-working days as they arrive. */
   useEffect(() => {
@@ -1700,6 +2190,17 @@ export function Planner(props:PlannerProps):ReactElement {
           </div>
         )
         : null}
+
+      {contextMenu === null
+        ? null
+        : (
+          <WorkPackageContextMenu
+            workPackage={contextMenu.workPackage}
+            anchor={contextMenu.anchor}
+            onClose={closeContextMenu}
+            onDeleted={onContextMenuDeleted}
+          />
+        )}
 
       <div className={FOOTER_CLASSES} data-test-selector="op-team-planner-footer">
         {showAddAssigneeLane || dragging !== null

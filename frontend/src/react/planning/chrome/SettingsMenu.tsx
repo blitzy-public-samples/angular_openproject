@@ -96,6 +96,9 @@ const SAVE_KEY = 'js.toolbar.settings.save';
 const SAVE_AS_KEY = 'js.toolbar.settings.save_as';
 const RENAME_KEY = 'js.toolbar.settings.page_settings';
 const DELETE_KEY = 'js.toolbar.settings.delete';
+
+/** The relation a stored query publishes when the caller may delete it. */
+const DELETE_REL = 'delete';
 const SHARE_CALENDAR_KEY = 'js.toolbar.settings.share_calendar';
 
 /** The query relation the calendar's sharing action is published under; the dialog's one write follows it. */
@@ -408,6 +411,18 @@ export function SettingsMenu({
     return null;
   }
 
+  /**
+   * Whether the delete entry may be used.
+   *
+   * The caller's decision, and where it withholds one for a query the API publishes the action for, the
+   * API's own answer: the replaced entry was disabled by the permission test
+   * `authorisationService.cannot('query', 'delete')`, and the server writes that same answer into the
+   * document, leaving the relation out of a query the caller may not delete rather than publishing one a
+   * request would refuse. A document the page has not stored yet is not deletable whatever it publishes.
+   */
+  const deleteAllowed = canDeleteQuery
+    || (isPersistedQuery(query) && publishesAction(query, DELETE_REL));
+
   const entries:MenuEntry[] = [
     {
       key: 'save', label: t(SAVE_KEY), icon: 'icon-save', inactive: false, activate: save,
@@ -419,7 +434,7 @@ export function SettingsMenu({
       key: 'rename', label: t(RENAME_KEY), icon: 'icon-edit', inactive: false, activate: rename,
     },
     {
-      key: 'delete', label: t(DELETE_KEY), icon: 'icon-delete', inactive: !canDeleteQuery, activate: remove,
+      key: 'delete', label: t(DELETE_KEY), icon: 'icon-delete', inactive: !deleteAllowed, activate: remove,
     },
   ];
 

@@ -115,6 +115,42 @@ describe('ToolbarTitle', () => {
     expect(TRIGGER_EDITING_EVENT).toBe('op:selectableTitle:trigger');
   });
 
+  it('lays the save button, the field and the shim out in the one row the replaced title used', () => {
+    const { container } = renderToolbarTitle({ showSaveButton: true });
+    const titleContainer = titleContainerOf(container);
+    const field = fieldOf(container);
+    const shim = mustFind<HTMLElement>(container, '.editable-toolbar-title--input-shim');
+    const save = saveButtonOf(container);
+
+    // The three columns the Angular component's own stylesheet declared. Without them the container is a
+    // block and the toolbar stands two or three rows tall, so it changes height with the title's state and
+    // moves the page below it — the planner's timeline, with the cards a pointer may already be aiming at.
+    expect(titleContainer.style.display).toBe('grid');
+    expect(titleContainer.style.alignItems).toBe('center');
+    expect(titleContainer.style.gridTemplateColumns).toBe('auto auto 1fr');
+    expect(field.style.gridArea).toBe('1 / 2');
+    expect(shim.style.gridArea).toBe('1 / 2');
+    expect(save.style.gridArea).toBe('1 / 1');
+  });
+
+  it('keeps the shim measuring like the field it shadows', () => {
+    const { container } = renderToolbarTitle();
+    const field = fieldOf(container);
+    const shim = mustFind<HTMLElement>(container, '.editable-toolbar-title--input-shim');
+
+    // The box the `<input-shim>` element selector gave it: a transparent frame outside the padding, and
+    // the field's own class rule for the left inset, which outranks that element rule in the cascade.
+    expect(shim.style.paddingTop).toBe('0.375rem');
+    expect(shim.style.paddingRight).toBe('0.375rem');
+    expect(shim.style.paddingBottom).toBe('0.375rem');
+    expect(shim.style.paddingLeft).toBe('5px');
+    expect(shim.style.border).toBe('1px solid transparent');
+    expect(shim.style.margin).toBe('0px');
+    expect(shim.style.display).toBe(field.style.display);
+    expect(shim.style.width).toBe(field.style.width);
+    expect(shim.style.minWidth).toBe(field.style.minWidth);
+  });
+
   it('renders the title as plain text when the view cannot be renamed', () => {
     const { container } = renderToolbarTitle({ editable: false });
     const fixed = mustFind<HTMLElement>(container, '.editable-toolbar-title--fixed');

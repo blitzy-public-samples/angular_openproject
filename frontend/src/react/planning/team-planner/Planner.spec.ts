@@ -57,7 +57,7 @@ import {
   afterEach, beforeEach, describe, expect, it, vi,
 } from 'vitest';
 import {
-  nonWorkingDaysPath, weekDaysPath, workPackageFormPath, workPackagePath, workPackagesPath,
+  capabilitiesPath, encodeFilters, nonWorkingDaysPath, weekDaysPath, workPackageFormPath, workPackagePath, workPackagesPath,
 } from '../api/endpoints';
 import { ToastProvider } from '../components/Toast';
 import { PageContextProvider } from '../context/pageContext';
@@ -67,8 +67,17 @@ import type { QueryProps } from '../query/useQueryProps';
 import { QueryProvider, createQueryClient } from '../state/QueryProvider';
 import type { QueryClient } from '../state/QueryProvider';
 import { buildPlannerDropValues } from './AddExistingPane';
+import {
+  CONTEXT_MENU_LABEL_KEY,
+  CREATE_CHILD_KEY,
+  DELETE_KEY as CONTEXT_MENU_DELETE_KEY,
+  DUPLICATE_KEY as CONTEXT_MENU_DUPLICATE_KEY,
+  LOG_TIME_KEY,
+  MOVE_TO_PROJECT_KEY,
+  OPEN_DETAILS_KEY,
+} from './WorkPackageContextMenu';
 import type { PlannerWorkPackage } from './AddExistingPane';
-import { Planner, buildDateChangeValues, mapWorkPackageToEvent } from './Planner';
+import { Planner, WORK_PACKAGES_SOURCE_ID, buildDateChangeValues, mapWorkPackageToEvent } from './Planner';
 import type { PlannerCalendarWorkPackage, PlannerProps } from './Planner';
 import { toFullCalendarHiddenDays } from './plannerOptions';
 
@@ -151,6 +160,9 @@ const DROPPED_START = '2024-06-11';
 const DROPPED_END = '2024-06-12';
 const SATURDAY = '2024-06-08';
 const SUNDAY_END = '2024-06-11';
+
+/** A day in milliseconds, so a lane-wide shading is told from the one-day shading of a weekend. */
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 /** A date moved by whole days, keeping the local wall-clock time across a daylight-saving change. */
 function addDays(date:Date, days:number):Date {
@@ -253,6 +265,7 @@ function pathnameOf(url:string):string {
 const WEEK_DAYS_PATH = pathnameOf(weekDaysPath());
 const NON_WORKING_DAYS_PATH = pathnameOf(nonWorkingDaysPath({ from: '2000-01-01', to: '2000-12-31' }));
 const WORK_PACKAGES_PATH = pathnameOf(workPackagesPath(undefined, PROJECT_ID));
+const CAPABILITIES_PATH = pathnameOf(capabilitiesPath());
 const FORM_PATH = pathnameOf(workPackageFormPath(WORK_PACKAGE_ID));
 const PATCH_PATH = pathnameOf(workPackagePath(WORK_PACKAGE_ID));
 const DROPPED_FORM_PATH = pathnameOf(workPackageFormPath(DROPPED_WORK_PACKAGE_ID));
@@ -342,6 +355,27 @@ function formAnswer(options:{ validationErrors?:Record<string, unknown> } = {}):
 }
 
 /**
+ * One capability as the API answers it: the assignment action of one principal in one project.
+ *
+ * The planner reads nothing else from the collection, so the fixture states nothing else — except the
+ * two relations the answer is folded by.
+ */
+function capabilityDocument(principal:string, project:string):unknown {
+  return {
+    _type: 'Capability',
+    id: `work_packages/assigned/${principal}`,
+    _links: {
+      action: { href: '/api/v3/actions/work_packages/assigned' },
+      context: { href: project, title: PROJECT_NAME },
+      principal: { href: principal, title: 'Assignee' },
+    },
+  };
+}
+
+/** The address of the project the fixture work packages belong to, as a capability names it. */
+const PROJECT_CAPABILITIES_HREF = `/api/v3/projects/${PROJECT_ID}`;
+
+/**
  * A work package as the planner reads one out of a collection, for the cases that hold a mapping or a
  * computed value rather than a request.
  *
@@ -423,13 +457,15 @@ interface StubOptions {
   patchRoute?:Route;
   weekDays?:unknown;
   nonWorkingDays?:unknown;
+  capabilities?:unknown;
+  capabilitiesRoute?:Route;
 }
 
 /** How many requests the stub has not answered yet. */
 let inFlight = 0;
 
 /**
- * Answers the five addresses the planner may reach, and fails on anything else.
+ * Answers the addresses the planner may reach, and fails on anything else.
  *
  * The failure is the point: a request outside those addresses is a behaviour change this tree must
  * not make, so it is recorded and rejected rather than answered with a plausible-looking document.
@@ -438,6 +474,7 @@ function stubApi(options:StubOptions = {}):void {
   const weekDaysBody = options.weekDays ?? WEEKDAYS;
   const nonWorkingDaysBody = options.nonWorkingDays ?? [];
   const workPackagesBody = options.workPackages ?? collection(workPackagesFixture());
+  const capabilitiesBody = options.capabilities ?? collection([]);
 
   /**
    * Counts one request as outstanding until its answer has arrived.
@@ -472,6 +509,12 @@ function stubApi(options:StubOptions = {}):void {
       return tracked(Promise.resolve(options.workPackagesRoute !== undefined
         ? options.workPackagesRoute(request)
         : jsonResponse(options.workPackagesStatus ?? 200, workPackagesBody)));
+    }
+
+    if (path === CAPABILITIES_PATH) {
+      return tracked(Promise.resolve(options.capabilitiesRoute !== undefined
+        ? options.capabilitiesRoute(request)
+        : jsonResponse(200, capabilitiesBody)));
     }
 
     const writeKind = writeKindOf(path);
@@ -725,6 +768,22 @@ function droppedGesture(assignee:string, dates:{ start:string; end:string }):Fab
 }
 
 /**
+ * A drag being picked up, as FullCalendar reports one.
+ *
+ * The library hands over the event and the element under the pointer, which is what the planner
+ * writes its pointer-events against for the length of the gesture.
+ */
+function dragStartGesture(workPackage:PlannerCalendarWorkPackage):{
+  event:{ source:{ id:string }; extendedProps:{ workPackage:PlannerCalendarWorkPackage } };
+  el:HTMLElement;
+} {
+  return {
+    event: { source: { id: WORK_PACKAGES_SOURCE_ID }, extendedProps: { workPackage } },
+    el: document.createElement('div'),
+  };
+}
+
+/**
  * The value of one option the calendar was built with.
  *
  * FullCalendar keeps the option object it was handed, so this returns the very value the component
@@ -743,10 +802,10 @@ function optionOf<T>(calendar:Calendar, name:string):T|undefined {
  */
 async function runGesture(
   calendar:Calendar,
-  name:'eventResize'|'eventDrop'|'eventReceive',
-  gesture:FabricatedGesture,
+  name:'eventResize'|'eventDrop'|'eventReceive'|'eventDragStart'|'eventDragStop',
+  gesture:FabricatedGesture|ReturnType<typeof dragStartGesture>,
 ):Promise<void> {
-  const callback = optionOf<(arg:FabricatedGesture) => void>(calendar, name);
+  const callback = optionOf<(arg:FabricatedGesture|ReturnType<typeof dragStartGesture>) => void>(calendar, name);
 
   if (callback === undefined) {
     throw new Error(`The calendar registered no ${name} callback.`);
@@ -869,11 +928,12 @@ describe('Planner', () => {
       expect(currentCalendar().view.type).toBe('resourceTimelineWorkWeek');
     });
 
-    it('reaches only the three collection addresses the builders produce, for the window it draws', async () => {
+    it('reaches only the four collection addresses the builders produce, for the window it draws', async () => {
       stubApi();
       const { container } = mountView();
 
       await waitForLoaded(container);
+      await waitUntil(() => requestsTo(CAPABILITIES_PATH).length === 1, 'the capabilities read');
 
       const { activeStart, activeEnd } = currentCalendar().view;
       const from = dayKeyOf(activeStart);
@@ -886,9 +946,21 @@ describe('Planner', () => {
         .toBe(workPackagesPath(queryParamsFromProps(props), PROJECT_ID));
       expect(lastRequestTo(WEEK_DAYS_PATH)?.url).toBe(weekDaysPath());
 
-      // Reach is closed: the three addresses above, and nothing else (AAP 0.10.2).
+      // The lanes' assignability, asked once the lanes and the projects are known, as the replaced
+      // planner's `assigneeCaps$` asked it: the capabilities of the assignment action, for the lanes'
+      // own ids, in the project the query names.
+      expect(lastRequestTo(CAPABILITIES_PATH)?.url).toBe(capabilitiesPath({
+        filters: encodeFilters([
+          ['action', '=', ['work_packages/assigned']],
+          ['principal', '=', PRINCIPALS.map((principal) => principal.id)],
+          ['context', '=', [`w${PROJECT_ID}`]],
+        ]),
+        pageSize: -1,
+      }));
+
+      // Reach is closed: the four addresses above, and nothing else (AAP 0.10.2).
       expect(new Set(requests.map((request) => pathnameOf(request.url))))
-        .toEqual(new Set([WEEK_DAYS_PATH, NON_WORKING_DAYS_PATH, WORK_PACKAGES_PATH]));
+        .toEqual(new Set([WEEK_DAYS_PATH, NON_WORKING_DAYS_PATH, WORK_PACKAGES_PATH, CAPABILITIES_PATH]));
     });
   });
 
@@ -960,6 +1032,41 @@ describe('Planner', () => {
       expect(handlers.onRemoveAssignee).toHaveBeenCalledWith(ADA);
     });
 
+    it('re-measures the timeline when a lane cannot show the cards it holds', async () => {
+      const measured:Calendar[] = [];
+      // The library's own `updateSize`, taken before the spy replaces it and applied the way the spy was
+      // invoked, so the measurement itself still runs.
+      // eslint-disable-next-line @typescript-eslint/unbound-method
+      const fullCalendarUpdateSize = Calendar.prototype.updateSize;
+
+      vi.spyOn(Calendar.prototype, 'updateSize').mockImplementation(function record(this:Calendar) {
+        measured.push(this);
+        fullCalendarUpdateSize.call(this);
+      });
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      // The row a lane was measured with before its cards were drawn: the timeline clips the lane to it,
+      // so only the cards that fit stay readable. `Pages::TeamPlanner#within_lane` reads a subject off a
+      // lane's visible text, and this is the state in which it cannot find one.
+      const row = requireElement(
+        requireElement(
+          container.querySelector<HTMLElement>(`.fc-timeline-lane[data-resource-id="${ADA}"]`),
+          "Ada's lane",
+        ).querySelector<HTMLElement>('.fc-timeline-lane-frame'),
+        "Ada's row",
+      );
+
+      row.style.height = '10px';
+
+      await waitUntil(() => measured.length > 0, 'the timeline to be re-measured');
+
+      // The instance on screen, which is the grid whose lanes the cards were drawn into.
+      expect(measured).toContain(currentCalendar());
+    });
+
     it('marks a changeable event draggable and resizable, and leaves a closed one unmarked', async () => {
       stubApi();
       const { container } = mountView();
@@ -995,6 +1102,49 @@ describe('Planner', () => {
       ));
 
       expect(handlers.onOpenWorkPackage).toHaveBeenCalledWith(String(WORK_PACKAGE_ID), 'split');
+    });
+
+    it('opens the work package menu on a right-click on the card, and leaves the grid its own', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const card = requireElement(
+        (await waitForEvent(container, WORK_PACKAGE_SUBJECT)).querySelector<HTMLElement>('.op-wp-single-card'),
+        "the event's card",
+      );
+
+      // The grid keeps the browser's menu: only the card answers a right-click with its own.
+      const onGrid = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+
+      container.querySelector('.fc-timeline-lane')!.dispatchEvent(onGrid);
+      expect(onGrid.defaultPrevented).toBe(false);
+
+      const onCard = new MouseEvent('contextmenu', {
+        bubbles: true, cancelable: true, clientX: 120, clientY: 240,
+      });
+
+      card.dispatchEvent(onCard);
+
+      expect(onCard.defaultPrevented).toBe(true);
+
+      await waitUntil(() => container.querySelector('[role="menu"]') !== null, 'the work package menu');
+
+      const menu = requireElement(container.querySelector<HTMLElement>('[role="menu"]'), 'the work package menu');
+
+      // The translator the page hands the view answers with the key, so the keys are what it renders.
+      expect(menu.getAttribute('aria-label')).toBe(CONTEXT_MENU_LABEL_KEY);
+      expect([...menu.querySelectorAll('[role="menuitem"]')]
+        .map((item) => (item.textContent ?? '').trim()))
+        .toEqual([
+          OPEN_DETAILS_KEY,
+          LOG_TIME_KEY,
+          MOVE_TO_PROJECT_KEY,
+          CONTEXT_MENU_DUPLICATE_KEY,
+          CONTEXT_MENU_DELETE_KEY,
+          CREATE_CHILD_KEY,
+        ]);
     });
   });
 
@@ -1312,6 +1462,114 @@ describe('Planner', () => {
 
       expect(drop.revert).toHaveBeenCalledTimes(1);
       expect(writeRequests()).toHaveLength(0);
+    });
+  });
+
+  describe('the lanes a drag marks', () => {
+    /** The lane-wide shading events the calendar holds for one lane. */
+    function laneShades(calendar:Calendar, laneId:string):number {
+      return calendar.getEvents()
+        .filter((event) => event.source?.id === 'background')
+        .filter((event) => (event.getResources()[0]?.id ?? '') === laneId)
+        .filter((event) => (event.end?.getTime() ?? 0) - (event.start?.getTime() ?? 0) > 7 * ONE_DAY_MS)
+        .length;
+    }
+
+    it('marks a lane whose principal the project cannot assign, and takes the mark away on release', async () => {
+      // Only Ada may be assigned a work package of the project, so the card's drag marks Grace's lane.
+      stubApi({ capabilities: collection([capabilityDocument(ADA, PROJECT_CAPABILITIES_HREF)]) });
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+      const gesture = dragStartGesture(workPackageOf(calendar));
+
+      await runGesture(calendar, 'eventDragStart', gesture);
+
+      await waitUntil(() => requestsTo(CAPABILITIES_PATH).length === 1, 'the capabilities read');
+      await waitUntil(() => laneShades(calendar, GRACE) === 1, 'the shading of the lane Grace cannot take');
+
+      // The lane Ada may take stays unmarked, and the shading is the one the release removes.
+      expect(laneShades(calendar, ADA)).toBe(0);
+      expect(container.querySelector(`.fc-timeline-lane[data-resource-id="${GRACE}"] .fc-bg-event`)).not.toBeNull();
+
+      await runGesture(calendar, 'eventDragStop', gesture);
+
+      await waitUntil(() => laneShades(calendar, GRACE) === 0, 'the shading to be taken away');
+      expect(container.querySelector(`.fc-timeline-lane[data-resource-id="${GRACE}"] .fc-bg-event`)).toBeNull();
+    });
+
+    it('asks which lanes are assignable as the timeline fills, and never again for a later gesture', async () => {
+      // The shading has to be there the instant a card is picked up, so the answer is asked for while
+      // the lanes are drawn — the moment the replaced planner's live `assigneeCaps$` asked.
+      stubApi({ capabilities: collection([capabilityDocument(ADA, PROJECT_CAPABILITIES_HREF)]) });
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+      await waitUntil(() => requestsTo(CAPABILITIES_PATH).length === 1, 'the capabilities read');
+
+      const calendar = currentCalendar();
+      const gesture = dragStartGesture(workPackageOf(calendar));
+
+      await runGesture(calendar, 'eventDragStart', gesture);
+      await waitUntil(() => laneShades(calendar, GRACE) === 1, 'the shading of the lane Grace cannot take');
+      await runGesture(calendar, 'eventDragStop', gesture);
+
+      await runGesture(calendar, 'eventDragStart', gesture);
+      await waitUntil(() => laneShades(calendar, GRACE) === 1, 'the shading of a second gesture');
+
+      // The answer is kept for the life of the page, so the second gesture's shading is not late.
+      expect(requestsTo(CAPABILITIES_PATH)).toHaveLength(1);
+
+      await runGesture(calendar, 'eventDragStop', gesture);
+    });
+
+    it('marks every lane when the project lists nobody as assignable', async () => {
+      stubApi({ capabilities: collection([]) });
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+
+      await runGesture(calendar, 'eventDragStart', dragStartGesture(workPackageOf(calendar)));
+      await waitUntil(() => laneShades(calendar, ADA) === 1 && laneShades(calendar, GRACE) === 1, 'both lanes marked');
+
+      // A project that lists nobody as assignable leaves no lane the card could be dropped on.
+      [ADA, GRACE].forEach((lane) => {
+        expect(container.querySelector(`.fc-timeline-lane[data-resource-id="${lane}"] .fc-bg-event`)).not.toBeNull();
+      });
+
+      await runGesture(calendar, 'eventDragStop', dragStartGesture(workPackageOf(calendar)));
+    });
+
+    it('marks no lane when the read fails, and leaves the drag itself working', async () => {
+      stubApi({ capabilitiesRoute: () => jsonResponse(500, { message: API_ERROR_MESSAGE }) });
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const calendar = currentCalendar();
+
+      await runGesture(calendar, 'eventDragStart', dragStartGesture(workPackageOf(calendar)));
+      await waitUntil(() => requestsTo(CAPABILITIES_PATH).length >= 1, 'the capabilities read');
+
+      // A failed read is not reported as a query failure: the lanes simply stay unmarked, and the
+      // gesture that asked continues to its drop.
+      expect(laneShades(calendar, ADA)).toBe(0);
+      expect(laneShades(calendar, GRACE)).toBe(0);
+
+      const drop = movedGesture(
+        workPackageOf(calendar),
+        { start: RESIZED_START, end: RESIZED_END },
+        { newResource: { id: GRACE } },
+      );
+
+      await runGesture(calendar, 'eventDrop', drop);
+      await waitUntil(() => requestsTo(PATCH_PATH).length === 1, 'the patch');
+
+      expect(toastText(container, 'error')).toBe('');
     });
   });
 

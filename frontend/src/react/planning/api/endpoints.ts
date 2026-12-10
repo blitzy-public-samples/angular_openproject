@@ -274,6 +274,18 @@ export function nonWorkingDaysPath({ from, to }:{ from:string; to:string }):stri
   return `${API_V3_BASE}/days/non_working?filters=${encodeURIComponent(filters)}`;
 }
 
+/**
+ * `GET /api/v3/capabilities` — the actions a principal may take in a workspace.
+ *
+ * The planner asks it one question: which principals may be assigned a work package of the projects its
+ * `project` filter names, so that it can shade the lanes of the ones who may not. The Angular planner
+ * reads the same resource through `CapabilitiesResourceService#fetchCapabilities` with an `action`, a
+ * `principal` and a `context` filter, and this builder carries that request's address.
+ */
+export function capabilitiesPath(params?:QueryParams):string {
+  return buildPath(`${API_V3_BASE}/capabilities`, params);
+}
+
 /** `GET /api/v3/principals` — the principal autocomplete's results. */
 export function principalsPath(params?:QueryParams):string {
   return buildPath(`${API_V3_BASE}/principals`, params);

@@ -420,6 +420,11 @@ export function createPlannerCalendarOptions(input:PlannerOptionsInput):Calendar
     editable: true,
     droppable: true,
     slotDuration: { days: 1 },
+    // The lanes are as tall as their cards, and the page scrolls the whole planner instead of the
+    // timeline scrolling inside it -- `content/modules/_team_planner.sass` makes the toolbar sticky for
+    // exactly that. Left to FullCalendar's own default the calendar fills the box it measured when it
+    // mounted, which draws every lane to that height and then scrolls the calendar on top of it.
+    height: 'auto',
   };
 
   // Presence, not truthiness, decides whether a configuration value reaches the option object: a key

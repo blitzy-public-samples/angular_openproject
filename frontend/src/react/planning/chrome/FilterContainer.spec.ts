@@ -363,6 +363,11 @@ function offeredFilters(container:HTMLElement):{ id:string; name:string }[] {
   return JSON.parse(element.getAttribute('data-items') ?? '[]') as { id:string; name:string }[];
 }
 
+/** The last set of held filter names the panel reported, which is `null` while it follows the view. */
+function lastHeld(onHeldFiltersChange:ReturnType<typeof vi.fn>):unknown {
+  return onHeldFiltersChange.mock.calls.at(-1)?.[0];
+}
+
 /** Reports a selection of the add-filter list, the way the hosted element reports one. */
 function selectOfferedFilter(container:HTMLElement, id:string):void {
   const element = container.querySelector(AUTOCOMPLETER);
@@ -776,6 +781,44 @@ describe('FilterContainer', () => {
     const [next] = onFiltersChange.mock.calls[0] as [QueryProps];
     expect(next.c).toEqual(['id']);
     expect(next.f).toEqual([{ n: 'author', o: '=', v: ['3'] }]);
+  });
+
+  it('reports the filters it holds while an edit cannot be written, and clears the report once it follows the view', async () => {
+    const onHeldFiltersChange = vi.fn();
+    const status = { id: 'status' };
+    const { container, rerender } = await mountContainer({
+      query: queryOf([status]),
+      queryProps: { c: ['id'], f: [{ n: 'status', o: 'o', v: [] }] },
+      onHeldFiltersChange,
+      schema: formOf([
+        { id: 'status', name: 'Status', operator: STATUS_OPERATOR },
+        {
+          id: 'type', name: 'Type', operator: IS_OPERATOR, valuesFor: IS_OPERATOR,
+        },
+      ]),
+    });
+
+    await waitFor(() => {
+      expect(offeredFilters(container)).toHaveLength(1);
+    });
+
+    // While the panel only renders the set the view holds, it has none of its own to report.
+    expect(lastHeld(onHeldFiltersChange)).toBeNull();
+
+    selectOfferedFilter(container, 'type');
+
+    // The filter that was just added is one of the panel's rows before the query carries it, so it is
+    // one of the filters the panel reports as its own — the toolbar counts what the button stands for.
+    expect(lastHeld(onHeldFiltersChange)).toEqual(['status', 'type']);
+    expect(container.querySelector('#filter_type')).not.toBeNull();
+
+    // The view answers with the settings that carry both filters, and the panel follows them again.
+    await rerender({
+      query: queryOf([status, { id: 'type', operator: IS_OPERATOR }]),
+      queryProps: { c: ['id'], f: [{ n: 'status', o: 'o', v: [] }, { n: 'type', o: '=', v: [] }] },
+    });
+
+    expect(lastHeld(onHeldFiltersChange)).toBeNull();
   });
 
   it('separates the applied rows from the add-filter row only while a search filter is in force', async () => {

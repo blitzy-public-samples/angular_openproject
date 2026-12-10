@@ -1,7 +1,7 @@
 <% html_title(t("team_planner.label_team_planner")) -%>
 
 <% content_for :content_body do %>
-  <%= angular_component_tag "opce-team-planner-view" %>
+  <%= react_component_tag "op-react-team-planner-view", controls: "react--team-planner" %>
 <% end %>
 
 <% content_for :content_body_right do %>

@@ -464,6 +464,12 @@ function stubApi(options?:{
       return Promise.resolve(jsonResponse(principalsStatus, principalsBody));
     }
 
+    // The lanes' assignability, asked as the timeline fills. No case here drags a card, so the answer
+    // can name nobody: no lane is marked, and the request itself is the only thing the view makes of it.
+    if (path === '/api/v3/capabilities') {
+      return Promise.resolve(jsonResponse(200, collection([])));
+    }
+
     // A page whose path names no stored query loads the project's default one. The path is matched
     // without its query string: the settings the URL carries are the case's to derive, and pinning a
     // whole address here would only repeat the builder under test.
@@ -823,7 +829,14 @@ describe('TeamPlannerView', () => {
 
       const props = parseQueryProps(new URLSearchParams(window.location.search).get('query_props'));
 
-      expect(props?.f).toEqual([{ n:'assignee', o:'=', v:[ASSIGNEE_IDS[0]] }]);
+      // The planner's own defaults are the settings a change is added to, which is what keeps the
+      // planner's "every status" filter on the settings it writes: the replaced page encoded the
+      // settings the view rendered with, not the table's default query. The visible window is not one
+      // of them -- the view adds it to the one request it sends.
+      expect(props?.f).toEqual([
+        { n:'status', o:'*', v:[] },
+        { n:'assignee', o:'=', v:[ASSIGNEE_IDS[0]] },
+      ]);
 
       // The lane that searched closes with the principal it reported: its control goes with it.
       await waitUntil(() => container.querySelector('opce-autocompleter') === null, 'the search lane to close');

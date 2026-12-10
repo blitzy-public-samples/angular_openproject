@@ -32,6 +32,7 @@ import type {
   CSSProperties, KeyboardEvent, ReactElement, RefObject,
 } from 'react';
 import { Draggable } from '@fullcalendar/interaction';
+import type { EventInput } from '@fullcalendar/core';
 import { apiGet } from '../api/client';
 import { encodeFilters, workPackagesPath } from '../api/endpoints';
 import type {
@@ -156,6 +157,13 @@ export interface PlannerWorkPackage {
   project?:{ name?:string; href?:string }|null;
   status?:{ name?:string; href?:string }|null;
   assignee?:{ href?:string }|null;
+  /**
+   * The version the document was read at, which the API checks a change against.
+   *
+   * A drop writes the work package it dragged, so the drag has to carry the version the card was
+   * rendered with: without it the form endpoint answers the write with a conflict.
+   */
+  lockVersion?:unknown;
 }
 
 /** The values a card dropped onto a lane sends, in the shape the work package's form takes them. */
@@ -276,6 +284,15 @@ export interface AddExistingDraggableOptions {
    * rendered now rather than the one that has already been replaced.
    */
   enabled?:boolean;
+
+  /**
+   * The documents the cards stand for, in the order the pane draws them.
+   *
+   * A drop writes one of them, so the drag carries the document itself rather than the id and the
+   * subject a mirror needs: the version the API checks the write against and the dates the drop is
+   * measured from are the ones the card was rendered with.
+   */
+  documents?:PlannerWorkPackage[];
 }
 
 /**
@@ -290,7 +307,7 @@ export function useAddExistingDraggable(
   containerRef:RefObject<HTMLElement|null>,
   options:AddExistingDraggableOptions = {},
 ):void {
-  const { enabled = true } = options;
+  const { enabled = true, documents = [] } = options;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -299,15 +316,16 @@ export function useAddExistingDraggable(
       return undefined;
     }
 
+    const documentsById = new Map(documents.map((document) => [document.id, document]));
     const draggable = new Draggable(container, {
       itemSelector: `.${RESULT_ITEM_CLASS}`,
-      eventData: dragMetaFor,
+      eventData: (card:HTMLElement):EventInput => dragMetaFor(card, documentsById),
     });
 
     return () => {
       draggable.destroy();
     };
-  }, [containerRef, enabled]);
+  }, [containerRef, enabled, documents]);
 }
 
 /**
@@ -317,12 +335,23 @@ export function useAddExistingDraggable(
  * mistaken for an event the planner already holds; the drop reads the work package id off the card
  * itself. The span is the one the card publishes, so the mirror is as long as the work package is.
  */
-function dragMetaFor(card:HTMLElement):{ id:string; title:string; duration:{ days:number } } {
-  return {
-    id: `external-${card.dataset.workPackageId ?? ''}`,
+function dragMetaFor(
+  card:HTMLElement,
+  documentsById:Map<string, PlannerWorkPackage>,
+):EventInput {
+  const workPackageId = card.dataset.workPackageId ?? '';
+  const workPackage = documentsById.get(workPackageId);
+  const meta:EventInput = {
+    id: `external-${workPackageId}`,
     title: card.querySelector(SUBJECT_SELECTOR)?.textContent ?? '',
     duration: { days: dragDayCount(card) },
   };
+
+  if (workPackage !== undefined) {
+    meta.extendedProps = { workPackage };
+  }
+
+  return meta;
 }
 
 /** The number of days a dragged card covers, never less than one. */
@@ -419,6 +448,7 @@ function readWorkPackage(element:unknown):PlannerWorkPackage|undefined {
     project: linkedSummary(element, 'project'),
     status: linkedSummary(element, 'status'),
     assignee: linkedSummary(element, 'assignee'),
+    lockVersion: document.lockVersion,
   };
 }
 
@@ -706,7 +736,10 @@ export function AddExistingPane({
     [results, excludedIds],
   );
 
-  useAddExistingDraggable(resultsRef, { enabled: !loading && visibleResults.length > 0 });
+  useAddExistingDraggable(resultsRef, {
+    enabled: !loading && visibleResults.length > 0,
+    documents: visibleResults,
+  });
 
   const blankSearch = search.length === 0;
   const emptyStateText = blankSearch

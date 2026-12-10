@@ -40,7 +40,7 @@
 // dropped key still does.
 
 import {
-  act, cleanup, fireEvent, render, renderHook,
+  act, cleanup, fireEvent, render, renderHook, waitFor,
 } from '@testing-library/react';
 import { createElement } from 'react';
 import type { ComponentType, ReactElement, ReactNode } from 'react';
@@ -61,6 +61,7 @@ import type {
   AddAssigneeButtonProps, AssigneeAutocompleterProps, AssigneeRemoveButtonProps, PlannerPrincipal,
   UseAssigneeFilterSaveOptions,
 } from './AddAssignee';
+import { encodeFilters } from '../api/endpoints';
 import { ToastProvider, useToast } from '../components/Toast';
 import type { ToastApi } from '../components/Toast';
 // The search host reads the page's project through `usePageContext`, which throws without this
@@ -279,6 +280,29 @@ function pageElement(context:PageContext, child:ReactElement):ReactElement {
 
 let fetchMock:Mock;
 
+/** A principal document as `/api/v3/principals` sends one: the id, the name and the `self` link. */
+function principalDocument(id:string, name:string):unknown {
+  return { id: Number(id), name, _links: { self: { href: `/api/v3/users/${id}` } } };
+}
+
+/** The members of the project the field offers while nothing has been typed. */
+const MEMBER_DOCUMENTS = [
+  principalDocument(ASSIGNEE_ID, ASSIGNEE_NAME),
+  principalDocument(OTHER_ASSIGNEE_ID, 'Grace'),
+];
+
+/** The address the field reads its candidates from, and the only one it may reach. */
+const PRINCIPALS_PATH = '/api/v3/principals';
+
+/** The page's own CSRF tag, which every request of the API client is signed with. */
+const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
+
+/** Every value below is synthetic; the token only has to be a string the page's meta tag can hold. */
+const CSRF_TOKEN = 'test-csrf-token';
+
+/** The collection the stubbed API answers the candidate read with, for every project and exclusion. */
+let principalCollection:unknown = { _embedded: { elements: MEMBER_DOCUMENTS } };
+
 beforeEach(() => {
   // The translator every control reads its labels from is installed once for the browser session;
   // here it echoes the key back, so a case can name a key and still tell the labels apart.
@@ -286,9 +310,31 @@ beforeEach(() => {
   tMock.mockImplementation((key:string) => `t:${key}`);
   vi.stubGlobal('I18n', { t: tMock, locale: 'en' });
 
-  // These controls fetch nothing themselves — the one write they perform is injected — so a request
-  // would be a stray one (AAP 0.10.1 constraint 6).
-  fetchMock = vi.fn(() => Promise.reject(new Error('The assignee controls issue no request of their own.')));
+  principalCollection = { _embedded: { elements: MEMBER_DOCUMENTS } };
+
+  // The API client signs every request with the page's CSRF token, which the Rails page carries and
+  // the client refuses to send without. Every spec file shares one browser page, so a tag that
+  // outlived its case is removed first.
+  document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
+  const csrfMeta = document.createElement('meta');
+  csrfMeta.name = 'csrf-token';
+  csrfMeta.content = CSRF_TOKEN;
+  document.head.append(csrfMeta);
+
+  // The one read these controls perform is the candidate list of the search field, and the one write
+  // they perform is injected. Any other address would be a stray request (AAP 0.10.1 constraint 6).
+  fetchMock = vi.fn((input:unknown) => {
+    const url = String(input);
+
+    if (url.startsWith(PRINCIPALS_PATH)) {
+      return Promise.resolve(new Response(JSON.stringify(principalCollection), {
+        status: 200,
+        headers: { 'Content-Type': 'application/hal+json' },
+      }));
+    }
+
+    return Promise.reject(new Error(`The assignee controls reach no address but the principal search: ${url}`));
+  });
   vi.stubGlobal('fetch', fetchMock);
 });
 
@@ -297,6 +343,8 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  // The page is shared with every other spec file, so the token tag goes with the case that set it.
+  document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
 });
 
 /* -------------------------------------------------------------------------- */
@@ -426,19 +474,41 @@ interface RenderedAutocompleter {
 /**
  * Mounts the search host inside the page context it reads: a project page by default, and the global,
  * project-less page a planner may also run on.
+ *
+ * The field is created once the candidates have arrived — an element created without them could not
+ * be given them afterwards — so this waits for it, as the page object waits for the input it types
+ * into.
  */
-function renderAutocompleter(
+async function renderAutocompleter(
   props:AssigneeAutocompleterProps,
   context:PageContext = PAGE_CONTEXT,
-):RenderedAutocompleter {
+):Promise<RenderedAutocompleter> {
   const { container, unmount } = render(pageElement(context, createElement(AssigneeAutocompleter, props)));
 
-  return { container, host: elementOf<HTMLElement>(container, AUTOCOMPLETER_SELECTOR), unmount };
+  const host = await waitFor(() => elementOf<HTMLElement>(container, AUTOCOMPLETER_SELECTOR));
+
+  return { container, host, unmount };
 }
 
-/** The filters the hosted element was handed, decoded from the JSON attribute it reads them from. */
-function handedFilters(host:HTMLElement):unknown {
-  return JSON.parse(host.getAttribute('data-filters') ?? 'null') as unknown;
+/** The addresses the field asked the API for, in the order it asked. */
+function requestedUrls():string[] {
+  return (fetchMock.mock.calls as unknown[][]).map(([input]) => String(input));
+}
+
+/** The filters the candidate request carried, decoded from the `filters` parameter it sent. */
+function requestedFilters():unknown {
+  const request = requestedUrls().find((url) => url.startsWith('/api/v3/principals'));
+
+  if (request === undefined) {
+    throw new Error('The field asked the API for no principals.');
+  }
+
+  return JSON.parse(new URL(request, window.location.origin).searchParams.get('filters') ?? 'null') as unknown;
+}
+
+/** The inputs the hosted element was handed, decoded from the JSON attribute it reads them from. */
+function handedItems(host:HTMLElement):unknown {
+  return JSON.parse(host.getAttribute('data-items') ?? 'null') as unknown;
 }
 
 /** Dispatches the change the hosted element reports a picked principal with. */
@@ -511,8 +581,8 @@ describe('AddAssigneeButton', () => {
 });
 
 describe('AssigneeAutocompleter', () => {
-  it('renders exactly one search host, and it is the element the page object looks for', () => {
-    const { container, host } = renderAutocompleter(autocompleterProps());
+  it('renders exactly one search host, and it is the element the page object looks for', async () => {
+    const { container, host } = await renderAutocompleter(autocompleterProps());
 
     expect(container.querySelectorAll(AUTOCOMPLETER_SELECTOR)).toHaveLength(1);
     expect(host.tagName.toLowerCase()).toBe('opce-autocompleter');
@@ -523,52 +593,79 @@ describe('AssigneeAutocompleter', () => {
     expect(container.querySelector(AUTOCOMPLETER_INPUT_SELECTOR)).toBeNull();
     expect(host.childElementCount).toBe(0);
     expect(container.querySelectorAll(`${AUTOCOMPLETER_INPUT_SELECTOR}, input`)).toHaveLength(0);
+    // The options are drawn as principals, which is the markup the replaced field showed, and the
+    // element filters the list it is given on the field it labels them by.
+    expect(host.getAttribute('data-resource')).toBe(JSON.stringify('principals'));
+    expect(host.getAttribute('data-bind-label')).toBe(JSON.stringify('name'));
   });
 
-  it('searches the members of the project and excludes nothing yet', () => {
-    const { host } = renderAutocompleter(autocompleterProps({ projectId: PROJECT_ID }));
+  it('reads the members of the project from the principal collection, and excludes nothing yet', async () => {
+    await renderAutocompleter(autocompleterProps({ projectId: PROJECT_ID }));
 
-    expect(host.getAttribute('data-resource')).toBe(JSON.stringify('users'));
-    expect(host.getAttribute('data-fetch-data-directly')).toBe('true');
-    expect(handedFilters(host)).toEqual([{ name: 'member', operator: '=', values: [PROJECT_ID] }]);
+    expect(requestedUrls()).toEqual([
+      expect.stringContaining(`/api/v3/principals?filters=${encodeURIComponent(encodeFilters([['member', '=', [PROJECT_ID]]]))}`),
+    ]);
+    expect(requestedFilters()).toEqual(JSON.parse(encodeFilters([['member', '=', [PROJECT_ID]]])) as unknown);
+    // The whole collection, which is what the replaced search asked for as well.
+    expect(requestedUrls()[0]).toContain('pageSize=-1');
   });
 
-  it('keeps the principals the planner already holds out of the answer', () => {
-    const { host } = renderAutocompleter(autocompleterProps({
+  it('hands the element the principals the API answered with, as the candidates it offers', async () => {
+    const { host } = await renderAutocompleter(autocompleterProps({ projectId: PROJECT_ID }));
+
+    expect(handedItems(host)).toEqual([
+      { id: ASSIGNEE_ID, name: ASSIGNEE_NAME, href: ASSIGNEE_HREF },
+      { id: OTHER_ASSIGNEE_ID, name: 'Grace', href: OTHER_ASSIGNEE_HREF },
+    ]);
+  });
+
+  it('keeps the principals the planner already holds out of the answer', async () => {
+    await renderAutocompleter(autocompleterProps({
       projectId: PROJECT_ID,
       alreadySelectedIds: [ASSIGNEE_ID],
     }));
 
-    expect(handedFilters(host)).toEqual([
-      { name: 'member', operator: '=', values: [PROJECT_ID] },
-      { name: 'id', operator: '!', values: [ASSIGNEE_ID] },
-    ]);
+    expect(requestedFilters()).toEqual(JSON.parse(encodeFilters([
+      ['member', '=', [PROJECT_ID]],
+      ['id', '!', [ASSIGNEE_ID]],
+    ])) as unknown);
   });
 
-  it('falls back to the project of the page the planner is mounted on', () => {
-    const { host } = renderAutocompleter(autocompleterProps({ projectId: undefined }));
+  it('falls back to the project of the page the planner is mounted on', async () => {
+    await renderAutocompleter(autocompleterProps({ projectId: undefined }));
 
-    expect(handedFilters(host)).toEqual([{ name: 'member', operator: '=', values: [PROJECT_ID] }]);
+    expect(requestedFilters()).toEqual(JSON.parse(encodeFilters([['member', '=', [PROJECT_ID]]])) as unknown);
   });
 
-  it('searches every principal in global mode, which has no project to scope to', () => {
-    const { host } = renderAutocompleter(autocompleterProps({ projectId: undefined }), GLOBAL_PAGE_CONTEXT);
+  it('searches every principal in global mode, which has no project to scope to', async () => {
+    await renderAutocompleter(autocompleterProps({ projectId: undefined }), GLOBAL_PAGE_CONTEXT);
 
-    expect(handedFilters(host)).toEqual([]);
+    expect(requestedFilters()).toEqual([]);
   });
 
-  it('leaves an empty selection out of the exclusion filter', () => {
-    const { host } = renderAutocompleter(autocompleterProps({ alreadySelectedIds: ['', ASSIGNEE_ID] }));
+  it('leaves an empty selection out of the exclusion filter', async () => {
+    await renderAutocompleter(autocompleterProps({ alreadySelectedIds: ['', ASSIGNEE_ID] }));
 
-    expect(handedFilters(host)).toEqual([
-      { name: 'member', operator: '=', values: [PROJECT_ID] },
-      { name: 'id', operator: '!', values: [ASSIGNEE_ID] },
-    ]);
+    expect(requestedFilters()).toEqual(JSON.parse(encodeFilters([
+      ['member', '=', [PROJECT_ID]],
+      ['id', '!', [ASSIGNEE_ID]],
+    ])) as unknown);
   });
 
-  it('reports the principal a change names', () => {
+  it('leaves the field in place with nothing to offer when the read fails', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    fetchMock.mockImplementation(() => Promise.reject(new Error('The principals could not be read.')));
+
+    const { host } = await renderAutocompleter(autocompleterProps());
+
+    // The row the user opened does not disappear under them, and the failure is reported once.
+    expect(handedItems(host)).toEqual([]);
+    expect(consoleError).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports the principal a change names', async () => {
     const onSelect = vi.fn<(picked:PlannerPrincipal) => void>();
-    const { host } = renderAutocompleter(autocompleterProps({ onSelect }));
+    const { host } = await renderAutocompleter(autocompleterProps({ onSelect }));
 
     changeOn(host, { id: ASSIGNEE_ID, name: ASSIGNEE_NAME, href: ASSIGNEE_HREF });
 
@@ -576,9 +673,9 @@ describe('AssigneeAutocompleter', () => {
     expect(onSelect).toHaveBeenCalledWith({ id: ASSIGNEE_ID, name: ASSIGNEE_NAME, href: ASSIGNEE_HREF });
   });
 
-  it('reports a principal whose id arrives as a number as the id a filter carries', () => {
+  it('reports a principal whose id arrives as a number as the id a filter carries', async () => {
     const onSelect = vi.fn<(picked:PlannerPrincipal) => void>();
-    const { host } = renderAutocompleter(autocompleterProps({ onSelect }));
+    const { host } = await renderAutocompleter(autocompleterProps({ onSelect }));
 
     changeOn(host, { id: 7, name: ASSIGNEE_NAME, href: ASSIGNEE_HREF });
 
@@ -595,9 +692,9 @@ describe('AssigneeAutocompleter', () => {
     ['an empty address', { id: ASSIGNEE_ID, name: ASSIGNEE_NAME, href: '' }],
   ];
 
-  it.each(MALFORMED_DETAILS)('ignores a change carrying %s', (_label, detail) => {
+  it.each(MALFORMED_DETAILS)('ignores a change carrying %s', async (_label, detail) => {
     const onSelect = vi.fn();
-    const { host } = renderAutocompleter(autocompleterProps({ onSelect }));
+    const { host } = await renderAutocompleter(autocompleterProps({ onSelect }));
 
     changeOn(host, detail);
 
@@ -605,9 +702,9 @@ describe('AssigneeAutocompleter', () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
-  it('stops listening once the view is gone', () => {
+  it('stops listening once the view is gone', async () => {
     const onSelect = vi.fn();
-    const { host, unmount } = renderAutocompleter(autocompleterProps({ onSelect }));
+    const { host, unmount } = await renderAutocompleter(autocompleterProps({ onSelect }));
 
     unmount();
     host.dispatchEvent(new CustomEvent('change', {

@@ -98,6 +98,20 @@ const SAVED_QUERY = {
 const UNSAVED_QUERY = { name: '' } as HalResourceShape;
 
 /**
+ * The saved query as the API publishes it to a caller who may delete it: the relation the delete entry follows
+ * where the page hands the menu no decision of its own — the planner's page does not.
+ */
+const DELETABLE_QUERY = {
+  id: '7',
+  name: 'My planner',
+  public: false,
+  _links: {
+    update: { href: QUERY_FORM_URL, method: 'post' },
+    delete: { href: QUERY_WRITE_URL, method: 'delete' },
+  },
+} as HalResourceShape;
+
+/**
  * The same saved query once the server will mint a sharing token for it: the relation is what makes the sharing
  * entry pressable, and a query that publishes none — an unsaved one, one the caller may not share — cannot be.
  */
@@ -443,6 +457,28 @@ describe('SettingsMenu', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(onQueryDeleted).not.toHaveBeenCalled();
     expect(menu()).toBeNull();
+  });
+
+  it('offers delete for a query the API publishes the action for, when the caller passes no permission', async () => {
+    stubDeleteRequest();
+    const onQueryDeleted = vi.fn();
+
+    // The planner's page hands the menu no permission of its own, and the replaced menu's entry was decided
+    // by the permission test the server answers in the document rather than by the page.
+    mountMenu({ query: DELETABLE_QUERY, canDeleteQuery: false, onQueryDeleted });
+    openMenu();
+
+    const deleteEntry = entry(translationOf(DELETE_KEY));
+
+    expect(deleteEntry.classList.contains('inactive')).toBe(false);
+    expect(deleteEntry.getAttribute('aria-disabled')).toBe('false');
+
+    fireEvent.click(deleteEntry);
+
+    await screen.findByText(translationOf(DELETED_NOTICE_KEY));
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(onQueryDeleted).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the view in place and reports the API message when the delete is refused', async () => {

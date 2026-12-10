@@ -34,12 +34,13 @@ import type { HalLink } from './hal';
  * The endpoint module is the only producer of URLs in the React planning tree,
  * so this spec is the executable record of the closed set it covers: an exported
  * builder cannot be added, renamed or re-encoded without a failure here. The
- * sixteen endpoints the Angular views call are exactly the sixteen rows the
- * module answers — the saved query and the default query, the three query paths
+ * endpoints the Angular views call are exactly the rows the module answers — the
+ * saved query and the default query, the three query paths
  * that carry a HAL action or file the created query (the save form, the iCal
  * action and the view of the page's module), the work package
  * collection, form, resource and schema, the working week and non-working days,
- * the principal and user autocompletes, the status list, the application
+ * the capabilities the planner shades unassignable lanes from, the principal and
+ * user autocompletes, the status list, the application
  * configuration and the meetings.
  *
  * Nothing here issues a request: every case is a pure string function or a call
@@ -80,13 +81,14 @@ const ICAL_TEMPLATE = `${ICAL_HREF}{?token_name}`;
 type PathCase = [label:string, actual:string, expected:string];
 
 /**
- * Everything the module exports at runtime, and nothing else: the fifteen API
+ * Everything the module exports at runtime, and nothing else: the sixteen API
  * builders and the base they are rooted at, the filter and query-string
  * encoders, and the two functions that hand a HAL href back or expand it.
  */
 const EXPORTED_NAMES:string[] = [
   'API_V3_BASE',
   'buildQueryString',
+  'capabilitiesPath',
   'configurationPath',
   'defaultQueryPath',
   'encodeFilters',
@@ -212,6 +214,11 @@ const API_PATH_CASES:PathCase[] = [
     '/api/v3/days/week',
   ],
   [
+    'the capabilities collection',
+    endpoints.capabilitiesPath(),
+    '/api/v3/capabilities',
+  ],
+  [
     'the principal autocomplete',
     endpoints.principalsPath(),
     '/api/v3/principals',
@@ -331,6 +338,26 @@ describe('the planning api endpoints', () => {
       const path = endpoints.meetingsPath({ datesInterval: interval, pageSize: 20 });
 
       expect(parse(path).searchParams.get('pageSize')).toBe('20');
+    });
+  });
+
+  describe('capabilitiesPath', () => {
+    it('asks for one action, of the given principals, in the given workspaces, in one page', () => {
+      const path = endpoints.capabilitiesPath({
+        filters: endpoints.encodeFilters([
+          ['action', '=', ['work_packages/assigned']],
+          ['principal', '=', ['7', '8']],
+          ['context', '=', ['w1', 'w2']],
+        ]),
+        pageSize: -1,
+      });
+
+      expect(parse(path).searchParams.get('pageSize')).toBe('-1');
+      expect(filtersOf(path)).toEqual([
+        { action: { operator: '=', values: ['work_packages/assigned'] } },
+        { principal: { operator: '=', values: ['7', '8'] } },
+        { context: { operator: '=', values: ['w1', 'w2'] } },
+      ]);
     });
   });
 

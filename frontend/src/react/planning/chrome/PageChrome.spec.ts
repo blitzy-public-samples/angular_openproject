@@ -47,6 +47,7 @@ import { PageChrome } from './PageChrome';
 import type { PageChromeProps, ViewPartition } from './PageChrome';
 import { ToastProvider } from '../components/Toast';
 import { PageContextProvider } from '../context/pageContext';
+import type { QueryProps } from '../query/useQueryProps';
 import { QueryProvider } from '../state/QueryProvider';
 import type { HalResourceShape } from '../api/hal';
 
@@ -88,6 +89,8 @@ const CSRF_TOKEN = 'test-csrf-token';
 const QUERY_FORM_URL = '/api/v3/queries/form';
 const QUERY_CREATE_URL = '/api/v3/queries';
 const QUERY_UPDATE_URL = '/api/v3/queries/7';
+/** The record that files a query under the team planner's list of views. */
+const TEAM_PLANNER_VIEWS_URL = '/api/v3/views/team_planner';
 
 /**
  * A stored query: its name, the filters it applies and the form a save projects onto it.
@@ -128,7 +131,156 @@ const LANE_QUERY = {
   ],
 } as HalResourceShape;
 
-/** The query a planning page shows before it has been saved: no identifier, so only a name can save it. */
+/**
+ * The query a calendar page opens with: the project it is scoped to, which that view hides, and the
+ * status filter a query starts with. Every filter publishes the operator link the panel rebuilds a
+ * payload entry from, which is what the API answers with.
+ */
+const CALENDAR_QUERY = {
+  id: '7',
+  name: 'My calendar',
+  filters: [
+    {
+      _links: {
+        filter: { href: '/api/v3/queries/filters/project' },
+        operator: { href: '/api/v3/queries/operators/%3D' },
+        values: [{ href: '/api/v3/projects/1' }],
+      },
+    },
+    {
+      values: [],
+      _links: {
+        filter: { href: '/api/v3/queries/filters/status' },
+        operator: { href: '/api/v3/queries/operators/o' },
+      },
+    },
+  ],
+  _links: { update: { href: QUERY_FORM_URL, method: 'post' } },
+} as HalResourceShape;
+
+/** The operator a filter added from the add-filter row starts on, published percent-encoded as `=`. */
+const IS_OPERATOR = '/api/v3/queries/operators/%3D';
+/** The operator the status filter of a query starts with, which needs no value at all. */
+const STATUS_OPERATOR = '/api/v3/queries/operators/o';
+
+/** The filters the calendar view hides: the project its page is already scoped to. */
+const CALENDAR_HIDDEN_FILTERS = ['project'];
+
+/**
+ * The schema a query form publishes for one filter: the filter's own link, the operators it allows and
+ * the values each of those takes. It is the shape `POST /api/v3/queries/form` embeds under
+ * `_embedded.schema._embedded.filtersSchemas._embedded.elements`.
+ *
+ * The API publishes a `values` schema only for the operators that demand a value, which is how the panel
+ * tells an operator that needs one from an operator that takes none.
+ */
+function publishedFilterSchema(id:string, name:string, operators:string[], valued:string[]) {
+  return {
+    filter: {
+      _links: { allowedValues: [{ href: `/api/v3/queries/filters/${id}`, title: name }] },
+    },
+    operator: {
+      _links: { allowedValues: operators.map((href) => ({ href, title: href === IS_OPERATOR ? 'is' : 'open' })) },
+    },
+    _dependencies: [{
+      dependencies: Object.fromEntries(valued.map((href) => [href, {
+        values: {
+          type: '[1]Type',
+          _links: { allowedValues: [{ href: '/api/v3/types/1', title: 'Bug' }] },
+        },
+      }])),
+    }],
+  };
+}
+
+/** The query form publishing the two filters the calendar query carries and the one the case adds. */
+const CALENDAR_FILTER_FORM = {
+  _embedded: {
+    schema: {
+      _embedded: {
+        filtersSchemas: {
+          _embedded: {
+            elements: [
+              publishedFilterSchema('project', 'Project', [IS_OPERATOR], [IS_OPERATOR]),
+              publishedFilterSchema('status', 'Status', [STATUS_OPERATOR, IS_OPERATOR], [IS_OPERATOR]),
+              publishedFilterSchema('type', 'Type', [IS_OPERATOR], [IS_OPERATOR]),
+            ],
+          },
+        },
+      },
+    },
+  },
+};
+
+/** Answers the query form with the filter schemas of the calendar's own query, and nothing else. */
+function stubCalendarFilterSchemas():void {
+  vi.stubGlobal('fetch', vi.fn((input:string, init?:RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+
+    if (url === QUERY_FORM_URL && method === 'POST') {
+      return Promise.resolve(jsonResponse(200, CALENDAR_FILTER_FORM));
+    }
+
+    return Promise.reject(new Error(`the chrome requested an address outside its endpoints: ${method} ${url}`));
+  }));
+}
+
+/** The text the filter button's badge shows. */
+function badgeTextOf(container:HTMLElement):string|undefined {
+  return container.querySelector(`#${FILTER_BUTTON_ID} .badge`)?.textContent ?? undefined;
+}
+
+/** The filters an edit of the panel reported, which is the part of the settings every panel edit touches. */
+function reportedFilters(onFiltersChange:ReturnType<typeof vi.fn>, call = 0):unknown {
+  const [next] = onFiltersChange.mock.calls[call] as [QueryProps];
+
+  return next.f;
+}
+
+/** The filters the add-filter row offers, as the element it hosts is fed them. */
+function offeredFiltersOf(container:HTMLElement):{ id:string; name:string }[] {
+  const element = container.querySelector('.advanced-filters--add-filter-value opce-autocompleter');
+
+  return JSON.parse(element?.getAttribute('data-items') ?? '[]') as { id:string; name:string }[];
+}
+
+/** Reports a selection of the add-filter list, the way the hosted ng-select reports one. */
+async function selectFilterToAdd(container:HTMLElement, id:string):Promise<void> {
+  const element = container.querySelector('.advanced-filters--add-filter-value opce-autocompleter');
+
+  if (element === null) {
+    throw new Error('the filter panel rendered no add-filter element');
+  }
+
+  // The panel attaches its listener to the element in an effect, which runs one render after the row
+  // mounts, so the selection is reported after that turn rather than in the render that inserted it.
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  act(() => {
+    element.dispatchEvent(new CustomEvent('change', { detail: { id } }));
+  });
+}
+
+/** Reports the values of a row, the way the hosted ng-select of that row reports them. */
+function selectFilterValues(container:HTMLElement, id:string, values:{ id:string }[]):void {
+  const element = container.querySelector(`#filter_${id} opce-autocompleter`);
+
+  if (element === null) {
+    throw new Error(`the filter panel rendered no value editor for ${id}`);
+  }
+
+  act(() => {
+    element.dispatchEvent(new CustomEvent('change', { detail: values }));
+  });
+}
+
+/**
+ * The query a planning page shows before it has been saved: no identifier, so only a name can save it.
+ */
 const UNSAVED_QUERY = { name: '' } as HalResourceShape;
 
 const tMock = vi.fn();
@@ -182,6 +334,11 @@ function stubSaveRequests(
 
     if (url === write.url && method === write.method.toUpperCase()) {
       return Promise.resolve(jsonResponse(200, write.body));
+    }
+
+    // A creation files the query under the module's list of views, which is what makes the list offer it.
+    if (url === TEAM_PLANNER_VIEWS_URL && method === 'POST') {
+      return Promise.resolve(jsonResponse(201, { id: '1' }));
     }
 
     return Promise.reject(new Error(`the chrome requested an address outside its endpoints: ${method} ${url}`));
@@ -496,12 +653,84 @@ describe('PageChrome', () => {
       },
       '1',
     ],
+    [
+      'the filters the settings carry together with the saved query\'s own filter',
+      {
+        query: CALENDAR_QUERY,
+        hiddenFilters: CALENDAR_HIDDEN_FILTERS,
+        queryProps: {
+          f: [
+            { n: 'status', o: 'o', v: [] },
+            { n: 'type', o: '=', v: ['1'] },
+          ],
+        },
+      },
+      '2',
+    ],
   ];
 
   it.each(countCases)('counts %s', (_description, props, expected) => {
     const container = mountChrome(props);
 
     expect(container.querySelector(`#${FILTER_BUTTON_ID} .badge`)?.textContent).toBe(expected);
+  });
+
+  it('counts a filter the panel holds before the query carries it, as the replaced button counted its own filters', async () => {
+    // The page a user opens on a calendar: the query document carries the status filter every query
+    // starts with, the URL carries no settings of its own, and the view hides the project filter.
+    stubCalendarFilterSchemas();
+
+    const onFiltersChange = vi.fn();
+    const container = mountChrome({
+      query: CALENDAR_QUERY,
+      hiddenFilters: CALENDAR_HIDDEN_FILTERS,
+      onFiltersChange,
+    });
+
+    expect(badgeTextOf(container)).toBe('1');
+
+    fireEvent.click(container.querySelector<HTMLButtonElement>(`#${FILTER_BUTTON_ID}`)!);
+
+    // The add-filter row offers the filters the query form publishes, and the hosted element reports a
+    // selection through the `change` event the panel listens for.
+    await waitFor(() => {
+      expect(offeredFiltersOf(container).map((filter) => filter.id)).toContain('type');
+    });
+
+    await selectFilterToAdd(container, 'type');
+
+    // The row shows at once, and the badge counts it: the filter the user just added is one of the
+    // filters the toolbar button stands for, even though it holds no value yet and the API would refuse
+    // a query carrying it, so nothing has been written.
+    expect(container.querySelector('#filter_type')).not.toBeNull();
+    expect(badgeTextOf(container)).toBe('2');
+    expect(onFiltersChange).not.toHaveBeenCalled();
+
+    selectFilterValues(container, 'type', [{ id: '1' }]);
+
+    // With its value the panel reports the set, and the badge keeps counting the same two filters: the
+    // badge and the panel's rows describe one set, whichever of the two sources the view has reached.
+    expect(reportedFilters(onFiltersChange)).toEqual([
+      { n: 'project', o: '=', v: ['1'] },
+      { n: 'status', o: 'o', v: [] },
+      { n: 'type', o: '=', v: ['1'] },
+    ]);
+    expect(badgeTextOf(container)).toBe('2');
+
+    // The search field writes a filter of its own, and the badge never counts that one, whichever set
+    // it is counting from.
+    fireEvent.change(container.querySelector('#filter-by-text-input')!, { target: { value: 'bug' } });
+
+    await waitFor(() => {
+      expect(reportedFilters(onFiltersChange, onFiltersChange.mock.calls.length - 1)).toEqual([
+        { n: 'project', o: '=', v: ['1'] },
+        { n: 'status', o: 'o', v: [] },
+        { n: 'type', o: '=', v: ['1'] },
+        { n: 'search', o: '**', v: ['bug'] },
+      ]);
+    }, { timeout: 2000 });
+
+    expect(badgeTextOf(container)).toBe('2');
   });
 
   it('seeds the project include with the projects the query\'s project filter names as links', () => {
@@ -577,6 +806,77 @@ describe('PageChrome', () => {
     expect(save[0].body).toMatchObject({ name: 'My calendar' });
     expect(save[1].body).toMatchObject({ name: 'My calendar', public: false });
     expect(document.body.textContent).toContain(translationOf(CREATE_NOTICE_KEY));
+  });
+
+  it('files the query it created under the module\'s views and asks the side menu for it', async () => {
+    const onQuerySaved = vi.fn();
+    const created = { id: '9', name: 'My planner' };
+    // A plain element carrying the frame's id, `src` and query parameter: these cases read the address the
+    // reload writes, and a real `<turbo-frame>` would start a request of its own for it.
+    const frame = document.createElement('div');
+
+    // The list of the module's views is Rails-rendered into this frame and decides which entry is
+    // selected from the query it is requested for; the replaced view re-read it after every save.
+    frame.id = 'team_planner_sidemenu';
+    frame.setAttribute('src', '/projects/demo/team_planners/menu');
+    frame.setAttribute('data-query-param', 'id');
+    document.body.append(frame);
+    window.history.replaceState(null, '', '/projects/demo/team_planners/new');
+
+    stubSaveRequests(
+      queryForm({ create_new: { href: QUERY_CREATE_URL, method: 'post' } }, 'My planner'),
+      { url: QUERY_CREATE_URL, method: 'POST', body: created },
+    );
+
+    const container = mountChrome({ query: UNSAVED_QUERY, titleEditable: true, onQuerySaved });
+
+    renameView(container, 'My planner');
+
+    await waitFor(() => {
+      expect(frame.getAttribute('src')).toBe(`${window.location.origin}/projects/demo/team_planners/menu?id=${created.id}`);
+    });
+
+    // The list is built from those views, so the view that files the query is written before the list is
+    // asked for it: the request sequence is the one the replaced page made.
+    expect(saveRequests().map((request) => `${request.method} ${request.url}`)).toEqual([
+      `POST ${QUERY_FORM_URL}`,
+      `POST ${QUERY_CREATE_URL}`,
+      `POST ${TEAM_PLANNER_VIEWS_URL}`,
+    ]);
+
+    frame.remove();
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('reloads the module side menu when the saved query is the one it already shows', async () => {
+    const onQuerySaved = vi.fn();
+    const renamed = { id: '7', name: 'My planner (renamed)' };
+    const reload = vi.fn();
+    const frame = Object.assign(document.createElement('div'), { reload });
+
+    // Rails renders the frame's `src` as an absolute address carrying the query it shows, so a save that
+    // keeps the id asks for the address the frame already holds, which is the case that reloads it.
+    frame.id = 'team_planner_sidemenu';
+    frame.setAttribute('src', `${window.location.origin}/projects/demo/team_planners/menu?id=${renamed.id}`);
+    frame.setAttribute('data-query-param', 'id');
+    document.body.append(frame);
+    window.history.replaceState(null, '', '/projects/demo/team_planners/7');
+
+    stubSaveRequests(
+      queryForm({ commit: { href: QUERY_UPDATE_URL, method: 'patch' } }, renamed.name),
+      { url: QUERY_UPDATE_URL, method: 'PATCH', body: renamed },
+    );
+
+    const container = mountChrome({ query: SAVED_QUERY, titleEditable: true, onQuerySaved });
+
+    renameView(container, renamed.name);
+
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+
+    expect(frame.getAttribute('src')).toBe(`${window.location.origin}/projects/demo/team_planners/menu?id=${renamed.id}`);
+
+    frame.remove();
+    window.history.replaceState(null, '', '/');
   });
 
   it('renames the stored query by writing the name it was given, and reports the update', async () => {

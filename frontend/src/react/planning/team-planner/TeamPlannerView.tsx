@@ -46,10 +46,12 @@ import { useQueryResource } from '../query/useQueryResource';
 import { serializeQueryProps } from '../query/useQueryProps';
 import type { QueryProps } from '../query/useQueryProps';
 import { openFullView, useUrlState, visitSplitView } from '../query/useUrlState';
-import { useQuery } from '../state/QueryProvider';
+import { useQuery, useQueryClient } from '../state/QueryProvider';
 import { queryKeys } from '../state/keys';
+import { WORK_PACKAGES_FAMILY_KEY } from '../work-packages/useWorkPackageDateChange';
 import { ASSIGNEE_FILTER_NAME, useAssigneeFilterSave } from './AddAssignee';
 import type { PlannerPrincipal } from './AddAssignee';
+import { useSplitViewRefresh } from '../calendar/useSplitViewRefresh';
 import { AddExistingPane } from './AddExistingPane';
 import { Planner } from './Planner';
 import { ViewSelectMenu } from './ViewSelectMenu';
@@ -143,8 +145,26 @@ const ADD_EXISTING_KEY = 'js.team_planner.add_existing';
 const ADD_EXISTING_TITLE_KEY = 'js.team_planner.add_existing_title';
 const FAILURE_KEY = 'js.hal.error.general';
 
-/** The props a save of an unsaved planner is applied to before the URL carries any. */
-const NO_QUERY_PROPS:QueryProps = {};
+/**
+ * The settings the planner renders with while its URL carries none, which is the state every planner
+ * page opens in: its own query id, or the unsaved placeholder, and no settings beside it.
+ *
+ * They are the replaced planner's defaults (`OpWorkPackagesCalendarService#defaultQueryProps`): every
+ * status, so the closed work packages a team planner shows stay on the timeline, and the collection the
+ * timeline reads in id order. The window is not among them, because the view decides it from the
+ * timeline and replaces it on the one request it sends.
+ *
+ * The page's `default` query is not these settings. That document is the table's, and it filters to open
+ * work packages, which no team planner has ever applied; reading the badge and the writes from it hid a
+ * closed card the replaced page drew and counted a filter the timeline did not use.
+ */
+const PLANNER_DEFAULT_PROPS:QueryProps = {
+  c: ['id'],
+  t: 'id:asc',
+  f: [{ n: 'status', o: '*', v: [] }],
+  dr: 'cards',
+  hi: false,
+};
 
 /**
  * Whether the query the view shows may be changed by the user, read from the document alone.
@@ -284,17 +304,21 @@ function queryFiltersOf(query:HalResourceShape|undefined):unknown[] {
   return Array.isArray(filters) ? filters : [];
 }
 
-/** The name a filter document names itself by: its own `name`, else its `filter` link's last segment. */
+/**
+ * The filter a filter document stands for, named the way the API names it.
+ *
+ * That is the last segment of its `filter` link (`/api/v3/queries/filters/assigned_to_id` ->
+ * `assigned_to_id`); its `name` member is the label the filter is shown under, translated per locale,
+ * and is only a fallback for a document that carries no link.
+ */
 function filterNameOf(document:unknown):string {
-  const name = textOf(document, 'name');
-
-  if (name !== undefined) {
-    return name;
-  }
-
   const href = textOf(asRecord(asRecord(document)?._links)?.filter, 'href');
 
-  return href === undefined ? '' : lastSegmentOf(href);
+  if (href !== undefined) {
+    return lastSegmentOf(href);
+  }
+
+  return textOf(document, 'name') ?? '';
 }
 
 /**
@@ -319,18 +343,31 @@ function documentFilterValuesOf(query:HalResourceShape|undefined, name:string):u
 }
 
 /**
+ * The names the planner's lane filter is stored under: the one this view writes, and the one a query
+ * saved before the rename carries.
+ */
+const ASSIGNEE_FILTER_NAMES:string[] = [ASSIGNEE_FILTER_NAME, 'assigned_to_id'];
+
+/**
  * The principals the planner draws lanes for: the ids its `assignee` filter names.
  *
  * The filter is read from the settings the URL carries when it carries them, and from the query
  * document otherwise, because a saved planner opened without `query_props` names its assignees only
- * in the document.
+ * in the document. A stored query names the filter `assignee`, and older queries name the same filter
+ * `assigned_to_id`; the replaced planner read both through its filter model, so both are read here.
  */
 function assigneeIdsOf(props:QueryProps|undefined, query:HalResourceShape|undefined):string[] {
-  const filter = props?.f?.find((candidate) => candidate.n === ASSIGNEE_FILTER_NAME);
+  const filter = props?.f?.find((candidate) => ASSIGNEE_FILTER_NAMES.includes(candidate.n));
 
-  return distinctIdsOf(
-    filter === undefined ? documentFilterValuesOf(query, ASSIGNEE_FILTER_NAME) : filter.v,
-  );
+  if (filter !== undefined) {
+    return distinctIdsOf(filter.v);
+  }
+
+  const stored = ASSIGNEE_FILTER_NAMES
+    .map((name) => documentFilterValuesOf(query, name))
+    .find((values) => values.length > 0);
+
+  return distinctIdsOf(stored ?? []);
 }
 
 /** One principal in the three fields a lane needs, or `undefined` when the answer names none. */
@@ -483,10 +520,32 @@ function TeamPlannerScreen():ReactElement {
   const isMobile = useIsMobile();
   const { cview } = useUrlState();
   const [currentView, setCurrentView] = useState<TeamPlannerViewKey>(() => plannerViewOf(cview));
+  /*
+   * The work packages the timeline draws, as the planner reports them. The "add existing" pane offers
+   * what is not on the planner yet, and only the body knows what that is: the replaced pane subtracted
+   * the ids the query space had rendered from its own search results.
+   */
+  const [renderedWorkPackageIds, setRenderedWorkPackageIds] = useState<string[]>([]);
 
   const {
     query, queryProps, isLoading, error, refetch,
   } = useQueryResource();
+
+  /*
+   * Re-read the work packages the timeline draws whenever the split pane beside the planner loads.
+   *
+   * Creating a work package from a dragged day range, or closing one after an edit, changes that set
+   * while the planner has neither issued a request nor been re-mounted -- the pane is a Turbo frame,
+   * and the request behind the list belongs to the timeline, so nothing about the frame reaches it.
+   * Without this the work package the user just created never appears; the replaced page answered the
+   * same situation by re-reading on every query refresh.
+   */
+  const queryClient = useQueryClient();
+  const refreshWorkPackages = useCallback(():void => {
+    void queryClient.invalidateQueries({ queryKey: WORK_PACKAGES_FAMILY_KEY });
+  }, [queryClient]);
+
+  useSplitViewRefresh(refreshWorkPackages);
 
   const projectId = project?.id;
   const unsavedTitle = t(UNSAVED_TITLE_KEY);
@@ -503,8 +562,19 @@ function TeamPlannerScreen():ReactElement {
    * its own words and rolled back by the write path. No role is read and no permission is evaluated
    * here.
    */
+  // A read still in flight is not a document that withheld the link: the unsaved planner's own read
+  // states the permission a moment after it is issued, and the field it is recorded against would
+  // flicker in and out of editability on every reload. The write path does not depend on this flag --
+  // it reports the change the page shows and lets the API answer -- so the controls follow the last
+  // document that arrived.
   const canUpdateQuery = canUpdateQueryFrom(query) || (query === undefined && !isLoading);
-  const effectiveQueryProps = queryProps ?? NO_QUERY_PROPS;
+  /*
+   * The settings the view renders, the toolbar counts and every write builds on. A URL that carries
+   * `query_props` states them itself; one that carries only a query id does not, and the planner then
+   * renders with its own defaults -- the settings the replaced page opened the same URL with -- so the
+   * badge, the filter panel and the assignee write all describe the set the timeline is drawing.
+   */
+  const effectiveQueryProps = queryProps ?? PLANNER_DEFAULT_PROPS;
 
   const breadcrumbItems = useMemo(
     () => breadcrumbItemsFor(pageContext, title),
@@ -705,6 +775,7 @@ function TeamPlannerScreen():ReactElement {
                     query={query}
                     queryProps={effectiveQueryProps}
                     projectId={projectId}
+                    excludedWorkPackageIds={renderedWorkPackageIds}
                     onOpenWorkPackage={openWorkPackageInSplitView}
                   />
                 )
@@ -726,6 +797,7 @@ function TeamPlannerScreen():ReactElement {
           onAddAssignee={handleAddAssignee}
           onRemoveAssignee={handleRemoveAssignee}
           onOpenWorkPackage={openWorkPackage}
+          onRenderedWorkPackagesChange={setRenderedWorkPackageIds}
         />
       </div>
     </PageChrome>

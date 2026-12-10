@@ -330,13 +330,11 @@ export function FilterValue({
           />
         );
       default:
-        // The editor reads its options once, when it is created, so it is not created until the
-        // collection they come from has arrived: an editor built on an empty list would keep that
-        // empty list for as long as it lives.
-        if (allowedValues.kind === 'link' && collectionState.document === null) {
-          return null;
-        }
-
+        // The editor shows from the row's first paint, as the replaced one did: a row whose value cell
+        // was empty until a collection arrived is a row the filter panel's own page object finds
+        // nothing to type into, and the filter it adds then keeps no value at all. The options it is
+        // created with are the ones known at that moment — a linked collection that has not arrived is
+        // an empty list — and the editor applies the list to the element it already has once it does.
         return (
           <MultiSelectValueEditor
             key={editorKey}
@@ -463,9 +461,17 @@ interface MultiSelectValueEditorProps {
 function MultiSelectValueEditor({
   id, options, selected, placeholder, shouldFocus, onChange,
 }:MultiSelectValueEditorProps):ReactElement {
-  const { ref } = useCustomElementEvent<HTMLElement>('change', (detail) => {
+  const { ref, element } = useCustomElementEvent<HTMLElement>('change', (detail) => {
     onChange(idsOf(detail));
   });
+
+  // The element reads its attributes once, in its constructor, and takes the same inputs as properties
+  // from then on: the options a linked `allowedValues` collection resolves after the row was painted are
+  // applied to the element that is already there, and so is the selection those options resolve. Giving
+  // the editor a new identity instead would take the `.ng-input input` the filter page object types
+  // into, and the `.ng-value-label` it reads the chips of, out of the document under it.
+  useHostedInput(element, 'items', options, signatureOf(options));
+  useHostedInput(element, 'model', selected, `${signatureOf(selected)}/${signatureOf(options)}`);
 
   return (
     <div id={`div-values-${id}`} className="inline-label ng-select-container">
@@ -699,6 +705,40 @@ function useExternalValuesRevision(values:string[]):ExternalValuesRevision {
 interface CustomElementBinding<T extends HTMLElement> {
   ref:RefCallback<T>;
   element:T|null;
+}
+
+/** The entries of a list of options as one string, so a list is applied when its entries change. */
+function signatureOf(options:SelectOption[]):string {
+  return options.map((option) => option.id).join(VALUE_SEPARATOR);
+}
+
+/** The inputs the hosted autocompleter declares, which are the ones the row assigns in place. */
+interface HostedAutocompleter extends HTMLElement {
+  items?:SelectOption[];
+  model?:SelectOption[];
+}
+
+/**
+ * Applies one input of the hosted autocompleter to the element that is already in the document.
+ *
+ * `populateInputsFromDataset` reads the element's `data-*` attributes once, in the constructor, and the
+ * component treats the same names as `@Input`s afterwards: assigning one runs its `ngOnChanges`, which
+ * hands the value to the ng-select it renders. So a list that arrives after the row was painted reaches
+ * the control without the element being replaced, and the markup the page objects hold stays in place.
+ */
+function useHostedInput<K extends keyof HostedAutocompleter>(
+  element:HTMLElement|null,
+  name:K,
+  value:HostedAutocompleter[K],
+  signature:string,
+):void {
+  useEffect(() => {
+    if (element !== null) {
+      (element as HostedAutocompleter)[name] = value;
+    }
+    // The signature names the entries of the list being applied: the input is assigned when those change,
+    // and not on every render, where the row may hold a fresh array of the same entries.
+  }, [element, name, signature]);
 }
 
 /**

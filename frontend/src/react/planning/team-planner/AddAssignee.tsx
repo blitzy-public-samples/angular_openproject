@@ -29,6 +29,11 @@ import {
   useCallback, useEffect, useRef, useState,
 } from 'react';
 import type { ReactElement, RefCallback } from 'react';
+
+import { apiGet } from '../api/client';
+import { encodeFilters, principalsPath } from '../api/endpoints';
+import type { FilterOperator, FilterTuple } from '../api/endpoints';
+import { extractCollection } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
 import { saveQuery } from '../chrome/SaveQueryModal';
 import { useToast } from '../components/Toast';
@@ -45,10 +50,10 @@ import type { QueryProps, QueryPropsFilter } from '../query/useQueryProps';
  *
  *   AddAssigneeButton       the footer link and the empty state's primary button. Both open the add
  *                           row, so both are the same control told which shape to render.
- *   AssigneeAutocompleter   the search field shown while an assignee is being added. It hosts the
- *                           registered Angular element, which is the only thing that searches users:
- *                           a principal search needs the API client's filter building and the
- *                           ng-select markup the feature specs drive, and both live in that element.
+ *   AssigneeAutocompleter   the search field shown while an assignee is being added. It reads the
+ *                           principals the field offers from `/api/v3/principals` and hosts the
+ *                           registered Angular element, which renders the ng-select markup the
+ *                           feature specs drive and filters the list locally as the user types.
  *   AssigneeRemoveButton    the remove control of one lane, addressed by the principal's id.
  *
  * DOM contract. The planner's page object drives exactly these hooks, so they are the file's public
@@ -62,9 +67,9 @@ import type { QueryProps, QueryPropsFilter } from '../query/useQueryProps';
  * The write path. `useAssigneeFilterSave` owns the one write these controls perform, and it is a
  * query save through `../chrome/SaveQueryModal`: the query form projects the settings the view would
  * send, and the write follows the form's own actions, so no address is built here. No endpoint
- * beyond the element's principal search and that save is reached, and no permission is evaluated:
- * whether the query may be written is the `canUpdateQuery` the caller derived from the query's own
- * links.
+ * beyond the principal search that fills the add row and that save is reached, and no permission is
+ * evaluated: whether the query may be written is the `canUpdateQuery` the caller derived from the
+ * query's own links.
  *
  * Two things about the write are worth stating, because they are decisions rather than details:
  *
@@ -96,10 +101,10 @@ export interface PlannerPrincipal {
 }
 
 /** The operator a filter this file creates writes, the one the API reads as "equals". */
-const ASSIGNEE_OPERATOR = '=';
+const ASSIGNEE_OPERATOR:FilterOperator = '=';
 
 /** The operator that excludes the listed values, used to leave out the assignees already shown. */
-const EXCLUDE_OPERATOR = '!';
+const EXCLUDE_OPERATOR:FilterOperator = '!';
 
 /** The filter that limits a principal search to one project's members. */
 const MEMBER_FILTER_NAME = 'member';
@@ -147,16 +152,29 @@ const REMOVE_ICON_CLASSES = 'icon-remove';
 const AUTOCOMPLETER_SELECTOR = 'tp-add-assignee';
 
 /**
- * The resource the hosted element searches. `assignee` filter values are principals, and `users` is
- * the collection a planner's lanes are drawn from.
+ * The resource the hosted element renders its options as.
+ *
+ * The `assignee` filter holds principals, and `opce-autocompleter` draws the principal markup —
+ * avatar and name — for this resource, which is the markup the replaced component's field showed.
+ *
+ * The element does not search it. Its own search answers `[]` without asking the API as long as no
+ * term has been typed, and the recorded `expect_user_selectable` examples open this field and expect
+ * every member of the project to be offered before anything is typed, so the candidate list is read
+ * here and handed to the element as its `items`, which the element then filters locally as the user
+ * types. `users` is the wrong collection for the same read twice over: `/api/v3/users` is
+ * admin-only, so a project member's search answered 403 and the dropdown stayed empty, and the
+ * replaced component searched `apiV3Service.principals` itself.
  */
-const AUTOCOMPLETER_RESOURCE = 'users';
+const AUTOCOMPLETER_RESOURCE = 'principals';
+
+/** The field of a candidate the element labels it by, and the one it filters the list on. */
+const AUTOCOMPLETER_BIND_LABEL = 'name';
+
+/** `pageSize=-1` is the API's "whole collection" value, which the replaced search sent as well. */
+const CANDIDATE_PAGE_SIZE = -1;
 
 /** The change the element reports when a principal is picked, as Angular surfaces its outputs. */
 const CHANGE_EVENT = 'change';
-
-/** The `data-*` attributes of a hosted element are JSON, so `true` travels as the JSON value. */
-const TRUE_ATTRIBUTE = 'true';
 
 /**
  * The values of a filter as strings.
@@ -328,33 +346,26 @@ export interface AssigneeAutocompleterProps {
   onSelect:(principal:PlannerPrincipal) => void;
 }
 
-/** One filter of the search, in the shape the hosted element reads from its `filters` input. */
-interface AutocompleterFilter {
-  name:string;
-  operator:string;
-  values:string[];
-}
-
 /**
- * The filters the search is given: the project's members, less the principals already placed.
+ * The filters the candidate request carries: the project's members, less the principals already placed.
  *
  * The replaced Angular component dropped the principals it already held from the answer it received,
- * which is only possible while the view does the searching. Here the element searches, so the same
+ * which is only possible while the view does the searching. This view does the searching, so the same
  * exclusion is expressed where the API can apply it — as an `id !` filter — and the answer arrives
  * already narrowed. The `member` filter keeps the search inside the project the planner runs in, as
  * the Angular component's own filter did; a planner without a project searches every principal.
  */
-function assigneeSearchFilters(projectId:string, alreadySelectedIds:string[]):AutocompleterFilter[] {
-  const filters:AutocompleterFilter[] = [];
+function assigneeSearchFilters(projectId:string, alreadySelectedIds:string[]):FilterTuple[] {
+  const filters:FilterTuple[] = [];
 
   if (projectId !== '') {
-    filters.push({ name: MEMBER_FILTER_NAME, operator: ASSIGNEE_OPERATOR, values: [projectId] });
+    filters.push([MEMBER_FILTER_NAME, ASSIGNEE_OPERATOR, [projectId]]);
   }
 
   const excluded = alreadySelectedIds.filter((id) => id !== '');
 
   if (excluded.length > 0) {
-    filters.push({ name: ID_FILTER_NAME, operator: EXCLUDE_OPERATOR, values: excluded });
+    filters.push([ID_FILTER_NAME, EXCLUDE_OPERATOR, excluded]);
   }
 
   return filters;
@@ -377,6 +388,60 @@ function readString(record:Record<string, unknown>, key:string):string {
   const value = record[key];
 
   return typeof value === 'string' ? value : '';
+}
+
+/**
+ * One principal the search offers, in the shape the hosted element labels it by and reports it back.
+ *
+ * It is the same three fields a lane needs of a principal, which is why the element's `change` event
+ * needs no separate reading: the object it hands back is the object it was given.
+ */
+interface AssigneeCandidate {
+  /** The principal's id, which is what an `assignee` filter carries. */
+  id:string;
+  /** The principal's display name, which is the label the element filters the list on. */
+  name:string;
+  /** The principal's own API address, which is what a lane identifies it by. */
+  href:string;
+}
+
+/** The address a principal document carries in its `self` link, or `''` when it carries none. */
+function selfHrefOf(record:Record<string, unknown>):string {
+  const self = asRecord(asRecord(record._links)?.self);
+
+  return self === undefined ? '' : readString(self, 'href');
+}
+
+/**
+ * The candidate one principal document describes.
+ *
+ * A document without an id, or without an address to remove the principal by later, names nothing
+ * that could be filtered on or taken away again, so it is left out rather than turned into a
+ * half-known candidate.
+ */
+function candidateOf(document:unknown):AssigneeCandidate|undefined {
+  const record = asRecord(document);
+
+  if (record === undefined) {
+    return undefined;
+  }
+
+  const rawId = record.id;
+  const id = typeof rawId === 'number' ? String(rawId) : readString(record, 'id');
+  const href = selfHrefOf(record);
+
+  if (id === '' || href === '') {
+    return undefined;
+  }
+
+  return { id, href, name: readString(record, 'name') };
+}
+
+/** The candidates a `/api/v3/principals` answer carries, in the order the API wrote them. */
+function candidatesOf(collection:unknown):AssigneeCandidate[] {
+  return extractCollection<unknown>(collection)
+    .map((document) => candidateOf(document))
+    .filter((candidate):candidate is AssigneeCandidate => candidate !== undefined);
 }
 
 /**
@@ -456,22 +521,64 @@ function useCustomElementEvent<T extends HTMLElement>(
 /**
  * The search field the planner shows while an assignee is being added.
  *
- * The field itself is the registered `opce-autocompleter` element: it searches principals through
- * the API with the filters above and renders the ng-select markup the feature specs drive, so the
- * search is not reimplemented here. The element reads its inputs once, when it is created, which is
- * why the filter list is its `key` as well: a list that changes — because another assignee was
- * added from elsewhere, or the project changed — reaches the element as new inputs, i.e. as a new
- * element, instead of being silently ignored.
+ * The field itself is the registered `opce-autocompleter` element: it renders the ng-select markup the
+ * feature specs drive, so the field is not reimplemented here. What the element is not given is the
+ * search itself: it answers `[]` without asking the API while no term has been typed, and the recorded
+ * `expect_user_selectable` examples open this field and expect the project's members to be offered
+ * before anything is typed. The candidates are therefore read here, from the endpoint the replaced
+ * component searched — `/api/v3/principals`, narrowed by the filters above — and handed to the element
+ * as its `items`, which it filters locally by name as the user types.
+ *
+ * The element reads its inputs once, when it is created, which is why the candidate list is its `key`
+ * as well: a list that changes — because another assignee was added from elsewhere, or the project
+ * changed — reaches the element as new inputs, i.e. as a new element, instead of being silently
+ * ignored. It is also why the field is created once that list has arrived rather than before: an
+ * element created with no candidates could not be given them afterwards without losing what had been
+ * typed into it.
  */
 export function AssigneeAutocompleter({
   projectId, alreadySelectedIds, onSelect,
-}:AssigneeAutocompleterProps):ReactElement {
+}:AssigneeAutocompleterProps):ReactElement|null {
   const { project } = usePageContext();
   const scope = projectId ?? project?.id ?? '';
+  const excludedIds = alreadySelectedIds.filter((id) => id !== '');
+  const candidatesRequest = JSON.stringify(assigneeSearchFilters(scope, excludedIds));
+  const [candidates, setCandidates] = useState<AssigneeCandidate[]|null>(null);
 
-  // Compared as a string, so an array the caller rebuilt on this render does not remount the
-  // element while the filters it describes are the same.
-  const filters = JSON.stringify(assigneeSearchFilters(scope, alreadySelectedIds));
+  /*
+   * The candidate list is read per field, the way a filter row reads the values it offers: the read
+   * belongs to the row rather than to the view's server state, and its own `AbortController` cancels
+   * it when the row closes. A failed read leaves the field in place with nothing to offer and reports
+   * itself once, which is how the element reports a search the API refused; the row the user opened
+   * must not disappear under them.
+   */
+  useEffect(() => {
+    const controller = new AbortController();
+
+    setCandidates(null);
+
+    apiGet<unknown>(
+      principalsPath({
+        filters: encodeFilters(assigneeSearchFilters(scope, excludedIds)),
+        pageSize: CANDIDATE_PAGE_SIZE,
+      }),
+      { signal: controller.signal },
+    ).then(
+      (collection) => {
+        if (!controller.signal.aborted) {
+          setCandidates(candidatesOf(collection));
+        }
+      },
+      (error:unknown) => {
+        if (!controller.signal.aborted) {
+          console.error('The assignees could not be loaded.', error);
+          setCandidates([]);
+        }
+      },
+    );
+
+    return () => controller.abort();
+  }, [candidatesRequest]);
 
   const { ref } = useCustomElementEvent<HTMLElement>(CHANGE_EVENT, (detail) => {
     const principal = principalFromDetail(detail);
@@ -481,15 +588,23 @@ export function AssigneeAutocompleter({
     }
   });
 
+  if (candidates === null) {
+    return null;
+  }
+
+
+  // Compared as a string, so an array the caller rebuilt on this render does not remount the element
+  // while the candidates it holds are the same.
+  const items = JSON.stringify(candidates);
+
   return (
     <opce-autocompleter
       ref={ref}
-      key={filters}
+      key={items}
       data-test-selector={AUTOCOMPLETER_SELECTOR}
       data-resource={jsonAttribute(AUTOCOMPLETER_RESOURCE)}
-      data-fetch-data-directly={TRUE_ATTRIBUTE}
-      data-default-data={TRUE_ATTRIBUTE}
-      data-filters={filters}
+      data-bind-label={jsonAttribute(AUTOCOMPLETER_BIND_LABEL)}
+      data-items={items}
     />
   );
 }
@@ -638,12 +753,6 @@ export function useAssigneeFilterSave(options:UseAssigneeFilterSaveOptions):UseA
   }, [saveImpl, query, onChange, toast, t]);
 
   const apply = useCallback((change:(props:QueryProps) => QueryProps):Promise<void> => {
-    // A query the caller may not write is left exactly as it is: the decision is the caller's, read
-    // from the query's own links, and nothing here re-derives it.
-    if (!canUpdateQuery) {
-      return Promise.resolve();
-    }
-
     const previous = latestProps.current;
     const next = change(previous);
 
@@ -651,10 +760,21 @@ export function useAssigneeFilterSave(options:UseAssigneeFilterSaveOptions):UseA
       return Promise.resolve();
     }
 
+    const stored = persistedQueryId(query) !== undefined;
+
+    // A stored query the caller may not write is left exactly as it is: the decision is the caller's,
+    // read from the query's own links, and nothing here re-derives it. A planner that was never saved
+    // stores nothing -- its settings live in the URL and in the query the view reads from it -- so
+    // applying the change writes no query and needs no permission to write one. It is reported the
+    // way a written change is, which is what the replaced page did on the same page.
+    if (stored && !canUpdateQuery) {
+      return Promise.resolve();
+    }
+
     latestProps.current = next;
     onChange?.(next);
 
-    if (persistedQueryId(query) === undefined) {
+    if (!stored) {
       toast.showSuccess(t(SUCCESS_KEY));
 
       return Promise.resolve();

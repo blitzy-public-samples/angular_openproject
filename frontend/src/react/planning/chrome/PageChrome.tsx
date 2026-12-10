@@ -27,7 +27,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
+import type { FrameElement } from '@hotwired/turbo';
+import { apiPost } from '../api/client';
+import { queryPath, viewsPath } from '../api/endpoints';
 import type { HalResourceShape } from '../api/hal';
+import { findLink } from '../api/hal';
 import { useToast } from '../components/Toast';
 import { useI18n } from '../i18n/useI18n';
 import { useSaveButtonVisible } from '../query/useQueryProps';
@@ -122,6 +126,108 @@ const PROJECT_OPERATOR = '=';
  * which the filter panel owns instead of offering it as a row.
  */
 const UNCOUNTED_FILTERS = ['search', 'datesInterval'];
+
+/**
+ * The Turbo frame each planning module renders the list of its views into, keyed by the path segment
+ * the module is served under, as the replaced page's `SubmenuService` keys it.
+ */
+const SIDE_MENU_FRAMES:[string, string][] = [
+  ['/team_planners', 'team_planner_sidemenu'],
+  ['/calendars', 'calendar_sidemenu'],
+];
+
+/** The parameter a side menu marks its selected entry by, when the frame names none. */
+const SIDE_MENU_QUERY_PARAM = 'query_id';
+
+/**
+ * The view type a page files a query it created under, keyed by the same path segment.
+ *
+ * A module's list of views is built from the queries a view of that module's type points at, so a
+ * planner created on this page is stored and yet unlisted until that record exists. Only the team
+ * planner is named here: the calendar page files its own query from its save handler, and a second
+ * write from here would list every calendar twice.
+ */
+const CREATED_VIEW_TYPES:[string, string][] = [
+  ['/team_planners', 'team_planner'],
+];
+
+/** The relation a saved document names itself by. */
+const SELF_REL = 'self';
+
+/** The key the save path reports a failure the user has to read a message for with. */
+const SAVE_FAILURE_KEY = 'js.hal.error.general';
+
+/**
+ * Re-read the Turbo frame the page's module renders its list of views into, for `queryId`.
+ *
+ * The list is server-rendered and decides which entry is selected from the query id it is requested
+ * with, so a view the React tree created, saved or renamed reaches it only by asking the frame for it
+ * again. This is the reload the replaced page's `SubmenuService` performs: rewriting the frame's `src`
+ * makes Turbo fetch it, and a frame that already shows the address it is asked for is reloaded
+ * instead — which is what a rename, whose id does not change, needs to pick up its new name. A page
+ * that renders no such frame is left alone rather than given one of its own.
+ */
+export function reloadSideMenu(queryId:string, location:Pick<Location, 'pathname'> = window.location):void {
+  const frameId = SIDE_MENU_FRAMES.find(([segment]) => location.pathname.includes(segment))?.[1];
+  const frame = frameId === undefined
+    ? null
+    : document.getElementById(frameId) as FrameElement | null;
+  const source = frame?.getAttribute('src');
+
+  if (frame === null || source === null || source === undefined) {
+    return;
+  }
+
+  const address = new URL(source, window.location.origin);
+  const queryParam = frame.getAttribute('data-query-param') ?? SIDE_MENU_QUERY_PARAM;
+
+  address.search = `?${queryParam}=${encodeURIComponent(queryId)}`;
+
+  if (source === address.href) {
+    // A frame Turbo has not upgraded yet has no `reload`; the address it already shows is the one asked for.
+    if (typeof frame.reload === 'function') {
+      void frame.reload();
+    }
+
+    return;
+  }
+
+  const loaded = frame.hasAttribute('complete');
+
+  frame.setAttribute('src', address.href);
+
+  if (!loaded) {
+    // A frame that has never loaded ignores the address just written: Turbo fetches a lazy frame only
+    // once it has appeared in the viewport, and a module list that is off-canvas until the user opens it
+    // never has. Asking for it eagerly is what issues the request writing the address already makes on a
+    // frame that has loaded, so the list is re-read either way.
+    frame.setAttribute('loading', 'eager');
+  }
+}
+
+/**
+ * File a query a save created under the page's module's list of views.
+ *
+ * The module's list is server-rendered from those records, so it answers with the created query only
+ * once the record exists. This is the write the replaced list service made between creating the query
+ * and re-reading the list, and a page whose module is not named in `CREATED_VIEW_TYPES` needs none.
+ */
+async function fileUnderModuleList(
+  location:Pick<Location, 'pathname'>,
+  saved:HalResourceShape,
+  queryId:string,
+):Promise<void> {
+  const viewType = CREATED_VIEW_TYPES.find(([segment]) => location.pathname.includes(segment))?.[1];
+
+  if (viewType === undefined) {
+    return;
+  }
+
+  const self = findLink(saved, SELF_REL)?.href;
+  const href = typeof self === 'string' && self.trim() !== '' ? self : queryPath(queryId);
+
+  await apiPost(viewsPath(viewType), { _links: { query: { href } } });
+}
 
 /** The object view of a value of unknown shape, for reading a document by key. */
 function asRecord(value:unknown):Record<string, unknown>|undefined {
@@ -259,14 +365,24 @@ function selectedProjectHrefs(query:HalResourceShape|undefined):string[] {
 
 /**
  * How many filters the badge counts: the ones the view applies, less the ones it never offers and the
- * two the chrome owns. It is the count the replaced button read from its filter service.
+ * two the chrome owns. It is the count the replaced button read from its filter service, which counted
+ * the filters the panel held — so a set the panel reports as its own is counted as it stands, and the
+ * badge and the panel's rows describe one set of filters rather than two.
  */
 function appliedFilterCount(
   query:HalResourceShape|undefined,
   queryProps:QueryProps|undefined,
   hiddenFilters:string[],
+  heldFilters:string[]|null,
 ):number {
   const hidden = new Set([...UNCOUNTED_FILTERS, ...hiddenFilters]);
+
+  // The panel holds a set of its own while an edit of it cannot be written yet: the filter the user
+  // has just added is one of its rows before the query carries it, and the badge counts what the
+  // toolbar button stands for rather than only what the last write described.
+  if (heldFilters !== null) {
+    return heldFilters.filter((name) => !hidden.has(name)).length;
+  }
 
   if (queryProps?.f !== undefined) {
     return queryProps.f.filter((filter) => !hidden.has(filter.n)).length;
@@ -334,6 +450,8 @@ export function PageChrome({
 
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  // The filters the panel holds as its own set, or `null` while it follows the settings it is given.
+  const [heldFilters, setHeldFilters] = useState<string[]|null>(null);
   const mounted = useRef(true);
 
   // A save outlives the click that started it, so a view torn down meanwhile must not be written to.
@@ -348,10 +466,14 @@ export function PageChrome({
   const projectHrefs = useMemo(() => selectedProjectHrefs(query), [query]);
   const includeSubprojects = booleanField(query, 'includeSubprojects') ?? queryProps?.is;
   const filterCount = useMemo(
-    () => appliedFilterCount(query, queryProps, hiddenFilters ?? []),
-    [query, queryProps, hiddenFilters],
+    () => appliedFilterCount(query, queryProps, hiddenFilters ?? [], heldFilters),
+    [heldFilters, hiddenFilters, query, queryProps],
   );
   const loading = query === undefined;
+
+  const reportHeldFilters = useCallback((names:string[]|null):void => {
+    setHeldFilters(names);
+  }, []);
 
   const toggleFilters = useCallback(():void => {
     setFiltersOpen((open) => !open);
@@ -364,6 +486,37 @@ export function PageChrome({
   const applyProjectSelection = useCallback((selection:ProjectIncludeSelection):void => {
     onFiltersChange(withProjectSelection(queryProps, selection));
   }, [onFiltersChange, queryProps]);
+
+  /**
+   * Report a stored query to the view, and re-read the module's side menu for it.
+   *
+   * The list of the module's views is Rails-rendered into a Turbo frame of its own, and it decides
+   * which entry is selected from the query it was requested for, so a view created, saved or renamed
+   * in the React tree reaches the list only by asking the frame for it again. That is the reload the
+   * replaced page performed after every save, through its `SubmenuService`; without it the list keeps
+   * the entries it was rendered with and marks none of them, until the page is visited again.
+   */
+  const reportSavedQuery = useCallback((saved:HalResourceShape):void => {
+    const id = documentId(saved);
+    // A save that created a query leaves this page's own document behind, and a query the module does
+    // not list yet is what it is: the list is asked for it only once the view that files it exists.
+    const created = id !== undefined && id !== documentId(query);
+    const filed = created
+      ? fileUnderModuleList(window.location, saved, id).catch((error:unknown) => {
+        // The query is stored either way, so the failed filing is reported in the API's own words rather
+        // than the save being reported as unsuccessful.
+        toast.showApiError(error, t(SAVE_FAILURE_KEY));
+      })
+      : Promise.resolve();
+
+    void filed.then(() => {
+      if (id !== undefined) {
+        reloadSideMenu(id);
+      }
+    });
+
+    onQuerySaved?.(saved);
+  }, [onQuerySaved, query, t, toast]);
 
   const saveTitle = useCallback((name:string):void => {
     setSaving(true);
@@ -379,7 +532,7 @@ export function PageChrome({
         }
 
         toast.showSuccess(t(persisted ? UPDATE_NOTICE_KEY : CREATE_NOTICE_KEY));
-        onQuerySaved?.(saved);
+        reportSavedQuery(saved);
       })
       .catch((error:unknown) => {
         if (!mounted.current) {
@@ -394,7 +547,7 @@ export function PageChrome({
           setSaving(false);
         }
       });
-  }, [onQuerySaved, persisted, query, queryProps, t, toast]);
+  }, [persisted, query, queryProps, reportSavedQuery, t, toast]);
 
   const toolbarItemsClasses = toolbarItemsClass === undefined
     ? TOOLBAR_ITEMS_CLASSES
@@ -441,7 +594,7 @@ export function PageChrome({
                     canDeleteQuery={canDeleteQuery}
                     showCalendarSharing={showCalendarSharing}
                     canShareCalendar={canShareCalendar}
-                    onQuerySaved={onQuerySaved}
+                    onQuerySaved={reportSavedQuery}
                     onQueryDeleted={onQueryDeleted}
                   />
                 </li>
@@ -459,6 +612,7 @@ export function PageChrome({
           hiddenFilters={hiddenFilters}
           loading={loading}
           onFiltersChange={onFiltersChange}
+          onHeldFiltersChange={reportHeldFilters}
           onCloseRequest={closeFilters}
         />
       </div>

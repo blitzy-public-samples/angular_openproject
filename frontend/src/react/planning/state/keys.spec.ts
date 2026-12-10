@@ -90,6 +90,7 @@ const resourceKeys:NamedKey[] = [
   { name: 'principals', key: queryKeys.principals('ann') },
   { name: 'users', key: queryKeys.users('ann') },
   { name: 'statuses', key: queryKeys.statuses() },
+  { name: 'capabilities', key: queryKeys.capabilities('w1|7,8') },
   { name: 'meetings', key: queryKeys.meetings({ from: '2026-01-01', to: '2026-01-08' }) },
 ];
 
@@ -116,6 +117,7 @@ const repeatedKeys:RepeatedKey[] = [
   { name: 'principals', build: () => queryKeys.principals('ann') },
   { name: 'users', build: () => queryKeys.users('ann') },
   { name: 'statuses', build: () => queryKeys.statuses() },
+  { name: 'capabilities', build: () => queryKeys.capabilities('w1|7,8') },
   { name: 'meetings', build: () => queryKeys.meetings({ from: '2026-01-01', to: '2026-01-08' }) },
 ];
 

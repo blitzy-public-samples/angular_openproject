@@ -65,6 +65,11 @@
  *   a term; kept apart from `principals(term)` because the two autocomplete
  *   endpoints must never share one cache entry.
  * - `statuses()` — row 12, the status list.
+ * - `capabilities(scope)` — the actions a principal may take in a workspace, which the
+ *   planner reads to shade the lanes a dragged work package cannot move to. The Angular
+ *   planner reaches the same resource through `CapabilitiesResourceService#fetchCapabilities`;
+ *   the endpoint inventory was traced before that shading was ported, so this family has no
+ *   row of its own, and its builder was added to the `endpoints` module beside the rest.
  * - `meetings(interval)` — row 13, the meetings of a date interval.
  * - Row 14, creating an iCal sharing token, gets no key of its own: it is an
  *   action on the query resource, so `query(id)` and `queryForm()` cover it.
@@ -176,6 +181,15 @@ export const queryKeys = {
   users: (term:string) => [planningQueryKeyRoot, 'users', term] as const,
 
   statuses: () => [planningQueryKeyRoot, 'statuses'] as const,
+
+  /**
+   * The capabilities of one scope: the principals one request asked about, in the workspaces it named.
+   *
+   * The planner reads it to learn which principals may be assigned a work package of a project, which is
+   * what it shades the lanes of the others for. The scope string is that whole question, so two filter
+   * sets never share one entry.
+   */
+  capabilities: (scope:string) => [planningQueryKeyRoot, 'capabilities', scope] as const,
 
   meetings: (interval:MeetingsInterval) => [
     planningQueryKeyRoot,

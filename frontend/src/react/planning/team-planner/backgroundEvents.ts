@@ -26,13 +26,12 @@
 //++
 
 /**
- * Shading of non-working days in the Team Planner timeline.
+ * Shading of the planner timeline while a card is being dragged.
  *
- * The days are added to FullCalendar as all-day background events on a dedicated source, so that a
- * drag or a resize can reveal them and take them away again without touching any other event. Only
- * this set lives here: the second background set, which marks the lanes a dragged work package
- * cannot move to, depends on the assignable principals of each project and is built by the planner
- * component instead.
+ * Two sets share one source, so a drag's end takes both away at once: the days nobody works, and the
+ * lanes of the principals a dragged work package cannot be moved to. The second set depends on the
+ * assignable principals of the work package's project, which the planner component asks the API for
+ * and hands to the helpers below.
  */
 
 export const PLANNER_BACKGROUND_SOURCE_ID = 'background';
@@ -61,6 +60,19 @@ export interface PlannerBackgroundDay {
 }
 
 /**
+ * One lane's shading: a single background event placed on a resource, which is how a lane that the
+ * dragged work package cannot be moved to is marked.
+ *
+ * Its ends are dates rather than day keys because it spans months either side of the gesture, and the
+ * replaced planner handed FullCalendar date objects for exactly that reason.
+ */
+export interface PlannerLaneBackgroundEvent {
+  start:Date;
+  end:Date;
+  resourceId:string;
+}
+
+/**
  * The slice of a FullCalendar `Calendar` these helpers drive. Structural on purpose: the planner
  * passes its real calendar instance, and specs pass a fake without pulling FullCalendar in.
  */
@@ -69,7 +81,7 @@ export interface PlannerCalendarHandle {
     activeStart:Date;
     activeEnd:Date;
   };
-  addEvent(event:PlannerBackgroundDay, sourceId:string):void;
+  addEvent(event:PlannerBackgroundDay|PlannerLaneBackgroundEvent, sourceId:string):void;
   getEvents():{
     source?:{ id?:string } | null;
     remove():void;
@@ -141,4 +153,81 @@ export function removeBackgroundEvents(calendar:PlannerCalendarHandle):void {
     .forEach((event) => {
       event.remove();
     });
+}
+
+/**
+ * The principals a project lets its work packages be assigned to, keyed by the project's own API
+ * address — the shape `GET /api/v3/capabilities` answers in once it is folded by
+ * `readProjectAssignables`.
+ */
+export type PlannerProjectAssignables = Record<string, string[]>;
+
+/** How far either side of the gesture a lane's shading reaches, in months. */
+const LANE_SHADE_MONTHS = 1;
+
+/**
+ * A date moved by whole months, clamped to the last day of the month it lands in.
+ *
+ * The replaced planner shifted the range with `moment().subtract(1, 'month')` and
+ * `moment().add(1, 'month')`, which clamps the same way: 31 March less a month is 28 or 29 February,
+ * not 3 March, which is what `Date#setMonth` would produce.
+ */
+function shiftMonths(date:Date, months:number):Date {
+  const shifted = new Date(date.getTime());
+  const dayOfMonth = shifted.getDate();
+
+  shifted.setDate(1);
+  shifted.setMonth(shifted.getMonth() + months);
+
+  const lastDayOfMonth = new Date(shifted.getFullYear(), shifted.getMonth() + 1, 0).getDate();
+
+  shifted.setDate(Math.min(dayOfMonth, lastDayOfMonth));
+
+  return shifted;
+}
+
+/**
+ * The range one lane's shading spans: a month either side of the moment the drag started.
+ *
+ * A single wide event rather than one per visible day, which is what the replaced planner added: the
+ * shading is a statement about the lane, and it must not depend on how far the timeline happens to
+ * scroll while the card is under the pointer.
+ */
+export function unassignableLaneRange(now:Date = new Date()):{ start:Date; end:Date } {
+  return {
+    start: shiftMonths(now, -LANE_SHADE_MONTHS),
+    end: shiftMonths(now, LANE_SHADE_MONTHS),
+  };
+}
+
+/**
+ * The lanes to shade for a dragged work package: those whose principal the project's assignable list
+ * does not name.
+ *
+ * An absent list is read the way the replaced planner read it — nothing is known to be assignable, so
+ * every lane is marked — while an empty one means the same thing for the same reason. A caller that
+ * could reach no list at all says so by not calling this at all.
+ */
+export function unassignableLanePrincipalHrefs(options:{
+  principalHrefs:string[];
+  assignable?:string[];
+}):string[] {
+  const { principalHrefs, assignable } = options;
+
+  return principalHrefs.filter((href) => assignable?.includes(href) !== true);
+}
+
+/**
+ * Mark the lanes a dragged work package cannot be moved to, one background event per lane on the
+ * shading source every other background event uses.
+ */
+export function addUnassignableLaneBackgrounds(
+  calendar:PlannerCalendarHandle,
+  options:{ principalHrefs:string[]; now?:Date },
+):void {
+  const { start, end } = unassignableLaneRange(options.now);
+
+  options.principalHrefs.forEach((resourceId) => {
+    calendar.addEvent({ start, end, resourceId }, PLANNER_BACKGROUND_SOURCE_ID);
+  });
 }

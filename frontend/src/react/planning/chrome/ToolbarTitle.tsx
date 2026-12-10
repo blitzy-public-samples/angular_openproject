@@ -64,15 +64,51 @@ const INPUT_CLASSES = 'editable-toolbar-title--input -border-on-hover-only toolb
 const SHIM_CLASSES = 'editable-toolbar-title--input editable-toolbar-title--input-shim toolbar--editable-toolbar';
 
 /**
- * The two rules the shim needs and cannot get from a stylesheet here.
+ * The layout the replaced component's own stylesheet gave this markup.
  *
- * The Angular component carried them in its own scoped stylesheet, which never reaches this markup, and the two
- * are what make the shim a shim: `visibility` keeps its box — the cell stays wider than the text, so the field
- * ellipsises only once the title has really outgrown the toolbar — while taking it out of everything a reader or
- * a selector sees, because a visible second `.editable-toolbar-title--input` would be a second match for the
- * element the page objects type into. `white-space: pre` keeps its trailing spaces measurable.
+ * `editable-toolbar-title` carries these rules in `editable-toolbar-title.sass`, scoped to the Angular component
+ * that rendered them, so React's DOM receives none of them: the container would be a plain block and its three
+ * parts — the save button, the field and the shim — three stacked rows instead of the three columns of one row.
+ * The toolbar would then be 36px tall as the plain label, 72px with the field and 108px once the save button is
+ * shown, and every change of the title's state moves everything below it: the planner's timeline jumps by up to
+ * two rows' height after its cards are already drawn, and a press aimed at one of them lands on the one drawn
+ * there instead. The declarations are the component's own; the class rules the global stylesheets hold still
+ * write the colours, the font and the hover behaviour.
  */
-const SHIM_STYLE:CSSProperties = { visibility: 'hidden', whiteSpace: 'pre' };
+const CONTAINER_STYLE:CSSProperties = {
+  display: 'grid',
+  alignItems: 'center',
+  gridTemplateColumns: 'auto auto 1fr',
+};
+
+/** The save button's own column, so the field keeps the second one whether the button is shown or not. */
+const SAVE_STYLE:CSSProperties = { gridArea: '1 / 1' };
+
+/** The field's cell: the second column, sized by the wider of the field and the shim laid over it. */
+const FIELD_STYLE:CSSProperties = {
+  display: 'block', gridArea: '1 / 2', paddingLeft: '5px', width: 'auto', minWidth: '1em',
+};
+
+/**
+ * The shim: the field's box, laid over the field in the same cell, which keeps that cell a little wider than the
+ * text so a long title starts ellipsising only once it has really outgrown the toolbar. `visibility` keeps its
+ * box — the cell stays wider than the text — while taking it out of everything a reader or a selector sees,
+ * because a visible second `.editable-toolbar-title--input` would be a second match for the element the page
+ * objects type into. `white-space: pre` keeps its trailing spaces measurable, and the box rules are the ones the
+ * component's element selector gave the `<input-shim>` it rendered, so the shim measures like the field.
+ */
+const SHIM_STYLE:CSSProperties = {
+  display: 'block',
+  gridArea: '1 / 2',
+  width: 'auto',
+  minWidth: '1em',
+  padding: '0.375rem',
+  paddingLeft: '5px',
+  border: '1px solid transparent',
+  margin: 0,
+  visibility: 'hidden',
+  whiteSpace: 'pre',
+};
 
 /**
  * The hidden shim sits in the same grid cell as the field and keeps that cell a little wider
@@ -228,12 +264,14 @@ export function ToolbarTitle({
     <div
       ref={containerRef}
       className="editable-toolbar-title--container"
+      style={CONTAINER_STYLE}
       onBlur={handleFocusOut}
     >
       {showSaveButton && (
         <button
           type="button"
           className="spot-link editable-toolbar-title--save"
+          style={SAVE_STYLE}
           title={t('js.label_view_has_changed')}
           onClick={() => save(current, true)}
         >
@@ -247,6 +285,7 @@ export function ToolbarTitle({
         size={1}
         aria-required="true"
         className={inputClasses}
+        style={FIELD_STYLE}
         placeholder={placeholder}
         aria-label={`${t('js.work_packages.query.click_to_edit_query_name')} ${t('js.label_press_enter_to_save')}`}
         value={current}
@@ -259,8 +298,8 @@ export function ToolbarTitle({
       />
       {/* The Angular template uses an `<input-shim>` element so that its own rule carries
           lower specificity than the rules writing to this cell. React 19 rejects a tag the
-          typings do not declare, and the shim needs none of the element's box: it is hidden
-          and only lends the cell its width, which the class and the style below reproduce. */}
+          typings do not declare, so this is a span carrying that element's box rules and the
+          cell placement of the field it shadows. */}
       <span className={SHIM_CLASSES} style={SHIM_STYLE} aria-hidden="true">
         {current === '' ? placeholder : current}
         {current === '' ? null : SHIM_TRAILING_SPACES}

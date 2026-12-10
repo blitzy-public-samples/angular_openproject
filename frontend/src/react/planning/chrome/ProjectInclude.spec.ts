@@ -66,8 +66,8 @@ const BODY_SELECTOR = `${PORTAL_SELECTOR} .spot-drop-modal--body`;
 const LIST_SELECTOR = '[data-test-selector="project-include-list"]';
 const SEARCH_SELECTOR = '[data-test-selector="project-include-search"]';
 const SEARCH_INPUT_SELECTOR = 'input[name="project-include-search"]';
-const ROW_SELECTOR = 'input[data-qa-project-include-id]';
-const ALL_SUBPROJECTS_SELECTOR = 'input[data-qa-project-include-all-subprojects]';
+const ROW_SELECTOR = '[data-qa-project-include-id]';
+const ALL_SUBPROJECTS_SELECTOR = '[data-qa-project-include-all-subprojects]';
 const MODE_OPTION_SELECTOR = '[data-test-selector="spot-toggle--option"]';
 const LOADING_SELECTOR = '[data-test-selector="op-project-include--loading"]';
 const NO_RESULTS_SELECTOR = '.op-project-list-modal--no-results';
@@ -349,24 +349,29 @@ function openDropdown(container:HTMLElement):HTMLElement {
   return queryOrFail<HTMLElement>(container, BODY_SELECTOR);
 }
 
-function rowsOf(container:HTMLElement):HTMLInputElement[] {
-  return Array.from(container.querySelectorAll<HTMLInputElement>(ROW_SELECTOR));
+function rowsOf(container:HTMLElement):HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(ROW_SELECTOR));
 }
 
 function rowIdsOf(container:HTMLElement):string[] {
   return rowsOf(container).map((row) => row.getAttribute('data-qa-project-include-id') ?? '');
 }
 
-function rowOf(container:HTMLElement, id:string):HTMLInputElement {
-  return queryOrFail<HTMLInputElement>(container, `input[data-qa-project-include-id="${id}"]`);
+function rowOf(container:HTMLElement, id:string):HTMLElement {
+  return queryOrFail<HTMLElement>(container, `[data-qa-project-include-id="${id}"]`);
+}
+
+/** The checkbox of a row: the control inside the box the row is driven by. */
+function checkboxOf(row:HTMLElement):HTMLInputElement {
+  return queryOrFail<HTMLInputElement>(row, 'input.spot-checkbox--input');
 }
 
 /** The marker the Rails page object finds a row by: `0` unchecked, `1` checked. */
-function checkedMarkerOf(row:HTMLInputElement):string | null {
+function checkedMarkerOf(row:HTMLElement):string | null {
   return row.getAttribute('data-qa-project-include-checked');
 }
 
-function labelOf(row:HTMLInputElement):HTMLLabelElement {
+function labelOf(row:HTMLElement):HTMLLabelElement {
   const label = row.closest('label');
 
   if (label === null) {
@@ -384,7 +389,7 @@ function searchInputOf(container:HTMLElement):HTMLInputElement {
   return queryOrFail<HTMLInputElement>(container, SEARCH_INPUT_SELECTOR);
 }
 
-function allSubprojectsOf(container:HTMLElement):HTMLInputElement {
+function allSubprojectsOf(container:HTMLElement):HTMLElement {
   return queryOrFail<HTMLInputElement>(container, ALL_SUBPROJECTS_SELECTOR);
 }
 
@@ -512,13 +517,16 @@ describe('ProjectInclude', () => {
       expect(triggerOf(container).getAttribute('aria-expanded')).toBe('false');
     });
 
-    it('exposes each project row as a checkbox carrying the id and the checked marker', () => {
+    it('exposes each project row by the box of its checkbox, which carries the id and the checked marker', () => {
       const { container } = renderInclude({ projects: PROJECTS, selectedProjectHrefs: CURRENT_AND_BETA });
 
       openDropdown(container);
 
       rowsOf(container).forEach((row) => {
-        expect(row.getAttribute('type')).toBe('checkbox');
+        // The row is driven by the box that is drawn for the checkbox, as the replaced Angular host was:
+        // a press at its centre lands on the box the user sees and toggles the row through its label.
+        expect(row.classList.contains('spot-checkbox')).toBe(true);
+        expect(checkboxOf(row).getAttribute('type')).toBe('checkbox');
         expect(checkedMarkerOf(row)).toMatch(/^[01]$/);
       });
 
@@ -544,21 +552,21 @@ describe('ProjectInclude', () => {
 
       openDropdown(container);
 
-      expect(rowOf(container, BETA_ID).checked).toBe(false);
+      expect(checkboxOf(rowOf(container, BETA_ID)).checked).toBe(false);
       expect(checkedMarkerOf(rowOf(container, BETA_ID))).toBe('0');
 
-      fireEvent.click(rowOf(container, BETA_ID));
+      fireEvent.click(checkboxOf(rowOf(container, BETA_ID)));
 
-      expect(rowOf(container, BETA_ID).checked).toBe(true);
+      expect(checkboxOf(rowOf(container, BETA_ID)).checked).toBe(true);
       expect(checkedMarkerOf(rowOf(container, BETA_ID))).toBe('1');
       // The other rows are untouched: ticking one project is not a selection of all of them.
       expect(checkedMarkerOf(rowOf(container, ALPHA_ID))).toBe('0');
       // Only Apply reports the selection outwards.
       expect(onApply).not.toHaveBeenCalled();
 
-      fireEvent.click(rowOf(container, BETA_ID));
+      fireEvent.click(checkboxOf(rowOf(container, BETA_ID)));
 
-      expect(rowOf(container, BETA_ID).checked).toBe(false);
+      expect(checkboxOf(rowOf(container, BETA_ID)).checked).toBe(false);
       expect(checkedMarkerOf(rowOf(container, BETA_ID))).toBe('0');
     });
 
@@ -569,8 +577,8 @@ describe('ProjectInclude', () => {
 
       const row = rowOf(container, CURRENT_PROJECT_ID);
 
-      expect(row.checked).toBe(true);
-      expect(row.disabled).toBe(true);
+      expect(checkboxOf(row).checked).toBe(true);
+      expect(checkboxOf(row).disabled).toBe(true);
       expect(checkedMarkerOf(row)).toBe('1');
       expect(labelOf(row).getAttribute('title')).toBe(echoKey(CURRENT_PROJECT_HINT_KEY));
       expect(tMock).toHaveBeenCalledWith(CURRENT_PROJECT_HINT_KEY, {});
@@ -584,11 +592,11 @@ describe('ProjectInclude', () => {
 
       openDropdown(container);
 
-      expect(allSubprojectsOf(container).checked).toBe(true);
+      expect(checkboxOf(allSubprojectsOf(container)).checked).toBe(true);
 
-      fireEvent.click(allSubprojectsOf(container));
+      fireEvent.click(checkboxOf(allSubprojectsOf(container)));
 
-      expect(allSubprojectsOf(container).checked).toBe(false);
+      expect(checkboxOf(allSubprojectsOf(container)).checked).toBe(false);
 
       fireEvent.click(applyButtonOf(container));
 
@@ -632,7 +640,7 @@ describe('ProjectInclude', () => {
       const { container, onApply } = renderInclude({ projects: PROJECTS });
 
       openDropdown(container);
-      fireEvent.click(rowOf(container, BETA_ID));
+      fireEvent.click(checkboxOf(rowOf(container, BETA_ID)));
 
       expect(checkedMarkerOf(rowOf(container, BETA_ID))).toBe('1');
       expect(badgeOf(container).textContent).toBe('2');
@@ -801,7 +809,7 @@ describe('ProjectInclude', () => {
       });
 
       openDropdown(container);
-      fireEvent.click(rowOf(container, BETA_ID));
+      fireEvent.click(checkboxOf(rowOf(container, BETA_ID)));
       fireEvent.click(applyButtonOf(container));
 
       expect(onApply).toHaveBeenCalledTimes(1);
@@ -822,7 +830,7 @@ describe('ProjectInclude', () => {
       expect(badgeOf(container).textContent).toBe('1');
 
       openDropdown(container);
-      fireEvent.click(rowOf(container, BETA_ID));
+      fireEvent.click(checkboxOf(rowOf(container, BETA_ID)));
 
       expect(badgeOf(container).textContent).toBe('2');
 
@@ -845,7 +853,7 @@ describe('ProjectInclude', () => {
       expect(rowIdsOf(container)).toEqual([BETA_ID]);
       expect(badgeOf(container).textContent).toBe('1');
 
-      fireEvent.click(rowOf(container, BETA_ID));
+      fireEvent.click(checkboxOf(rowOf(container, BETA_ID)));
       fireEvent.click(applyButtonOf(container));
 
       expect(onApply).toHaveBeenCalledWith({
@@ -858,7 +866,7 @@ describe('ProjectInclude', () => {
       const { container, onApply, rerender } = renderInclude({ projects: PROJECTS });
 
       openDropdown(container);
-      fireEvent.click(rowOf(container, BETA_ID));
+      fireEvent.click(checkboxOf(rowOf(container, BETA_ID)));
       fireEvent.click(applyButtonOf(container));
 
       const applied = onApply.mock.calls[0][0];
@@ -1022,7 +1030,7 @@ describe('ProjectInclude', () => {
       });
 
       openDropdown(container);
-      fireEvent.click(rowOf(container, BETA_ID));
+      fireEvent.click(checkboxOf(rowOf(container, BETA_ID)));
       fireEvent.click(applyButtonOf(container));
 
       // Without this the assertions below would hold for a control that did nothing at all.
