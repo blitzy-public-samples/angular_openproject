@@ -524,8 +524,7 @@ describe('a payload the chart can draw', () => {
   });
 
   // The room a label has is the axis' width divided among the ticks it draws, measured rather than
-  // counted in characters: a sixteen-character sprint name in an axis with room for it used to be cut
-  // to fourteen characters, and this is the case that says it is drawn whole instead.
+  // counted in characters, and this axis has room for the whole name.
   it('leaves a sprint name whole when it fits the room its tick has', () => {
     const { container } = render(createElement(VelocityChart, { chartData: ready() }));
 

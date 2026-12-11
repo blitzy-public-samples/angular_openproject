@@ -75,25 +75,20 @@ import zhCn from '@fullcalendar/core/locales/zh-cn';
 import zhTw from '@fullcalendar/core/locales/zh-tw';
 
 /**
- * The FullCalendar locale packs the calendar and the planner hand to FullCalendar's `locales`
- * option, one module per locale from `@fullcalendar/core/locales`.
+ * The FullCalendar locale packs the calendar and the planner pass to FullCalendar's `locales` option, one
+ * module per locale from `@fullcalendar/core/locales` rather than the `locales-all` aggregate: the list has to
+ * be the locales OpenProject publishes JavaScript translations for, which the aggregate does not single out.
  *
- * The list carries a pack for every locale OpenProject publishes JavaScript translations for — the
- * codes `config/locales/js-en.yml` and `config/locales/crowdin/js-*.yml` name — under the code
- * FullCalendar's own lookup resolves for it. That lookup lowercases the locale and shortens it one
- * segment at a time until it finds a pack, so `zh-CN` reaches `zh-cn`, `pt-BR` reaches `pt-br` and
- * `pt-PT` reaches `pt`. These are the same packs the `locales-all` aggregate supplied for those
- * locales, which is why the month, week and timeline labels a page renders do not change.
+ * A locale code reaches its pack through FullCalendar's own lookup, which lowercases the code and shortens it
+ * one segment at a time, so `zh-CN` reaches `zh-cn`, `pt-BR` reaches `pt-br` and `pt-PT` reaches `pt`. `en`
+ * needs no entry: the built-in English is the pack every other one is merged over and the fallback of the
+ * `locale` option when no pack matches.
  *
- * `en` needs no entry: FullCalendar's built-in English is the pack every other one is merged over
- * and the fallback of the `locale` option when no pack matches.
- *
- * Nine OpenProject locales have no pack under their own code: `be`, `ckb-IR`, `fil`, `hy`, `li`,
- * `mn`, `no`, `rw` and `si`. FullCalendar ships Armenian only as `hy-am`, Norwegian as `nb` and
- * `nn`, Sinhala only as `si-lk`, and nothing for the other five, and its lookup shortens a code
- * rather than extending it — so those locales already rendered FullCalendar's English before this
- * change and keep rendering it. Importing a pack they cannot resolve to would change what they
- * render, which is why they are left out here rather than mapped onto a neighbouring language.
+ * Nine OpenProject locales have no pack under their own code: `be`, `ckb-IR`, `fil`, `hy`, `li`, `mn`, `no`,
+ * `rw` and `si`. FullCalendar ships Armenian only as `hy-am`, Norwegian as `nb` and `nn`, Sinhala only as
+ * `si-lk`, and nothing for the other five, and its lookup shortens a code rather than extending it, so those
+ * locales render FullCalendar's English. Mapping them onto a neighbouring language would change what they
+ * render, which is why they are left out.
  */
 export const FULL_CALENDAR_LOCALES:LocaleInput[] = [
   af,

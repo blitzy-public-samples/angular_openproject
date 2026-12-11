@@ -29,13 +29,9 @@ import { useEffect, useState } from 'react';
 import type { QueryParams } from '../api/endpoints';
 
 /*
- * The `query_props` vocabulary of the planning views.
- *
- * A query's settings travel in that one URL parameter as JSON, and the format is
- * shared with the Angular views these views replace: a query saved here has to
- * open unchanged there and the other way round. So this module parses and writes
- * that very format instead of one of its own, and it is the only module in the
- * React tree that knows how a props key becomes a request parameter.
+ * The `query_props` vocabulary of the planning views. A query's settings travel in that one URL parameter as JSON,
+ * in the format the Angular views share, so a query saved here opens there unchanged and the other way round;
+ * this is the only module in the React tree that knows how a props key becomes a request parameter.
  */
 
 /** The most work packages the planning views ask for in one request. */
@@ -49,49 +45,33 @@ export interface QueryPropsFilter {
 }
 
 /**
- * The settings `query_props` may carry.
- *
- * The index signature is deliberate: a query stored by an older or newer version
- * of the application may hold keys this one does not enumerate, and a round trip
- * has to hand them back untouched rather than drop them.
+ * The settings `query_props` may carry: `c` columns, `s` sums, `t` sort criteria (`id:asc`), `g` group by,
+ * `f` filters, `hi` hierarchies, `hl` highlighting mode, `hla` highlighted attributes, `dr` display representation,
+ * `is` include subprojects, `pa` offset, `pp` page size, `tv` timeline visible, `tzl`/`tll` timeline zoom and
+ * labels, `ts` timestamps. The index signature is deliberate: a query stored by an older or newer version of the
+ * application may hold keys this one does not enumerate, and a round trip has to hand them back untouched.
  */
 export interface QueryProps {
-  /** Columns. */
   c?:string[];
-  /** Sums enabled? */
   s?:boolean;
-  /** Sort by criteria, `id:asc`. */
   t?:string;
-  /** Group by criteria. */
   g?:string|null;
-  /** Filters. */
   f?:QueryPropsFilter[];
-  /** Hierarchies. */
   hi?:boolean;
-  /** Highlighting mode. */
   hl?:string;
-  /** Highlighted attributes. */
   hla?:string[];
-  /** Display representation. */
   dr?:string;
-  /** Include subprojects. */
   is?:boolean;
-  /** Pagination: offset and page size. */
   pa?:string|number;
   pp?:string|number;
-  /** Timeline options. */
   tv?:boolean;
   tzl?:string;
   tll?:string;
-  /** Timestamps options. */
   ts?:string;
   [key:string]:unknown;
 }
 
-/**
- * A parsed JSON value that is an object, or `undefined` for anything else — an
- * array, a primitive, `null`.
- */
+/** A parsed JSON value that is an object, or `undefined` for anything else — an array, a primitive, `null`. */
 function asRecord(value:unknown):Record<string, unknown>|undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return undefined;
@@ -101,9 +81,8 @@ function asRecord(value:unknown):Record<string, unknown>|undefined {
 }
 
 /**
- * A list of strings: `undefined` when the value is absent, `null` when it is
- * present but is not such a list. The caller decides what the two mean, because a
- * key whose value cannot be read is not the same thing as a missing key.
+ * A list of strings: `undefined` when the value is absent, `null` when it is present but is not such a list. A key
+ * whose value cannot be read is not the same thing as a missing key, so the caller decides what each means.
  */
 function asStringList(value:unknown):string[]|undefined|null {
   if (value === undefined) {
@@ -121,12 +100,9 @@ function asStringList(value:unknown):string[]|undefined|null {
 }
 
 /**
- * The payload the URL carries, decoded as far as it needs to be.
- *
- * The URL decoder unescapes the parameter once, and the page that wrote it
- * escaped the JSON a second time before putting it in the URL — which is why the
- * Angular list service decodes once more before parsing. A payload that already
- * starts like JSON is taken as it stands, so both forms parse identically.
+ * The payload the URL carries, decoded as far as it needs to be: the URL decoder unescapes the parameter once and
+ * the page that wrote it escaped the JSON a second time, so it is decoded once more before parsing. A payload that
+ * already starts like JSON is taken as it stands, so both forms parse identically.
  */
 function decodeQueryProps(raw:string):string|undefined {
   const trimmed = raw.trim();
@@ -148,10 +124,8 @@ function decodeQueryProps(raw:string):string|undefined {
 }
 
 /**
- * One filter of a parsed payload, with its values always in list form.
- *
- * A bare value is the form an older payload carried; the request builder still
- * reads it that way. An absent `v` stays absent, because a filter that was stored
+ * One filter of a parsed payload, with its values always in list form: a bare value is the form an older payload
+ * carried, and the request builder still reads it that way. An absent `v` stays absent, because a filter stored
  * without values has to reach the API without them.
  */
 function parseFilter(value:unknown):QueryPropsFilter|undefined {
@@ -172,8 +146,7 @@ function parseFilter(value:unknown):QueryPropsFilter|undefined {
     ? undefined
     : (Array.isArray(raw) ? [...raw as unknown[]] : [raw]);
 
-  // Spread rather than rebuilt from the three keys, so a filter carrying more than
-  // this version knows about keeps them in the order it was written with.
+  // Spread rather than rebuilt from the three keys, so a filter's key order and its unknown keys survive.
   return { ...source, n, o, v: values };
 }
 
@@ -199,11 +172,8 @@ function parseFilters(value:unknown):QueryPropsFilter[]|undefined {
 }
 
 /**
- * The props of a parsed payload.
- *
- * The source is spread rather than rebuilt from a fixed field list: the order its
- * keys were written in is what makes a round trip byte-identical, and a query
- * saved with one order has to be read back with the same one.
+ * The props of a parsed payload. The source is spread rather than rebuilt from a fixed field list: the order its
+ * keys were written in is what makes a round trip byte-identical.
  */
 function propsFrom(source:Record<string, unknown>, rawFilters:unknown):QueryProps|undefined {
   const columns = asStringList(source.c);
@@ -242,13 +212,9 @@ function propsFrom(source:Record<string, unknown>, rawFilters:unknown):QueryProp
 }
 
 /**
- * The props a `query_props` value describes, or `undefined` when it describes
- * none.
- *
- * A malformed payload is treated as absent and never thrown: a view has to render
- * the query its URL can still express rather than fail on the parameter. A bare
- * JSON array is the filter list the first version of the format wrote and is read
- * as `{ f: […] }`.
+ * The props a `query_props` value describes, or `undefined` when it describes none. A payload, or a member of one,
+ * that does not normalise is treated as absent rather than as an error: a view has to render the query its URL can
+ * still express. A bare JSON array is the filter list the first version of the format wrote, read as `{ f: […] }`.
  */
 export function parseQueryProps(raw:string|null|undefined):QueryProps|undefined {
   if (typeof raw !== 'string') {
@@ -278,11 +244,7 @@ export function parseQueryProps(raw:string|null|undefined):QueryProps|undefined 
   return source === undefined ? undefined : propsFrom(source, source.f);
 }
 
-/**
- * The `query_props` value of these props, with no sorting and no rewriting, so
- * that `serializeQueryProps(parseQueryProps(x))` gives `x` back for a well-formed
- * `x`.
- */
+/** The `query_props` value of these props: no sorting and no rewriting, so a well-formed value round-trips. */
 export function serializeQueryProps(props:QueryProps):string {
   return JSON.stringify(props);
 }
@@ -293,10 +255,8 @@ export function dateFilter(startDate:string, endDate:string):QueryPropsFilter {
 }
 
 /**
- * The props for a date window, with any window they already carried replaced.
- *
- * The window is the one thing the calendar and the planner always decide for
- * themselves, and the pagination is pinned to the first page of the largest
+ * The props for a date window, with any window they already carried replaced. The window is the one thing the
+ * calendar and the planner always decide themselves, and pagination is pinned to the first page of the largest
  * collection they display, so a saved query cannot open on a page it never had.
  */
 export function replaceDatesInterval(props:QueryProps, startDate:string, endDate:string):QueryProps {
@@ -336,9 +296,8 @@ interface EncodedQueryPropsFilter {
 }
 
 /**
- * The operator as the API reads it. The payload may carry it percent-encoded; one
- * that cannot be decoded is passed through as written, because a value the view
- * cannot make sense of must not take the request down with it.
+ * The operator as the API reads it: the payload may carry it percent-encoded, and one that cannot be decoded is
+ * passed through as written, because a value the view cannot make sense of must not take the request down with it.
  */
 function decodeOperator(operator:string):string {
   try {
@@ -364,27 +323,24 @@ function encodePropsFilters(filters:QueryPropsFilter[]):string {
 }
 
 /**
- * The filters that are a query's own bookkeeping rather than a condition on the work packages it selects,
- * in both spellings they reach this module in: `query_props` names a filter by the API's filter-instance id
- * (`manualSort`), while a filter document's key is the model's (`manual_sort`).
+ * The filters that are a query's own bookkeeping rather than a condition on the work packages it selects, in both
+ * spellings they reach this module in: `query_props` names one by the API's filter-instance id, a filter document by
+ * the model's (`manualSort` / `manual_sort`).
  */
 const BOOKKEEPING_FILTER_NAMES:ReadonlySet<string> = new Set(['manualSort', 'manual_sort']);
 
 /**
  * The props a work-package collection request carries: every filter of the query except its own bookkeeping.
  *
- * `manualSort` is the query's record of the order its rows were dragged into, not a condition on which work
- * packages it selects. The API evaluates it against the ordered work packages of that one query
- * (`app/models/queries/work_packages/filter/manual_sort_filter.rb:39-56`), and a plain
- * `/api/v3/work_packages` collection request carries no such context: the filter matches nothing, the
- * collection comes back `total: 0`, and a calendar over a query that lists work packages everywhere else
- * draws an empty grid. Its filter-instance schema states the same thing by publishing no operator for it
- * (`GET /api/v3/queries/filter_instance_schemas/manualSort` → `operators: []`).
+ * `manualSort` is the query's record of the order its rows were dragged into, not a condition on which work packages
+ * it selects. The API evaluates it against the ordered work packages of that one query, and a plain
+ * `/api/v3/work_packages` collection request carries no such context: the filter matches nothing, the collection
+ * comes back `total: 0`, and a calendar over a query that lists work packages everywhere else draws an empty grid.
+ * Its filter-instance schema says so: `GET /api/v3/queries/filter_instance_schemas/manualSort` → `operators: []`.
  *
- * Only the request is built without it. The props are handed back with the filter still in `f` — a copy, so
- * the caller's own object is untouched — which keeps `parseQueryProps`/`serializeQueryProps` round-tripping
- * the payload byte-identically and a query saved from this view in possession of it. Every other filter
- * travels unchanged, in its order.
+ * Only the request is built without it. The props come back with the filter still in `f` — a copy, so the caller's
+ * own object is untouched — which keeps the payload round-tripping byte-identically and a query saved from this view
+ * in possession of it. Every other filter travels unchanged, in its order.
  */
 export function collectionQueryProps(props:QueryProps):QueryProps {
   const filters = props.f;
@@ -397,14 +353,10 @@ export function collectionQueryProps(props:QueryProps):QueryProps {
 }
 
 /**
- * The request parameters this props object describes, in the order the API
- * parameters are declared in.
- *
- * The mapping and its order are the Angular page's, one parameter for one props
- * key: a request that differs from the one that page sends is a behaviour change,
- * so a key the table does not name is dropped rather than guessed at. Keys are
- * only set from a value that the API distinguishes from "not sent", which is why
- * the handler below checks for `undefined` where `false` is meaningful.
+ * The request parameters this props object describes, one parameter for one props key and in the order the API
+ * declares them: a request that differs from the one the Angular page sends is a behaviour change, so a key this
+ * table does not name is dropped rather than guessed at. Keys are only set from a value the API distinguishes from
+ * "not sent", which is why `undefined` is checked where `false` is meaningful.
  */
 export function queryParamsFromProps(props?:QueryProps):QueryParams {
   const params:QueryParams = {};
@@ -421,8 +373,7 @@ export function queryParamsFromProps(props?:QueryProps):QueryParams {
     params.showSums = props.s;
   }
 
-  // Set unconditionally, as the Angular parameter builder does; the query string
-  // builder drops a value that is undefined on the way into the request.
+  // Set unconditionally, as the Angular parameter builder does; the query string builder drops an undefined one.
   params.timelineVisible = props.tv;
 
   if (props.tv) {
@@ -481,37 +432,31 @@ export function queryParamsFromProps(props?:QueryProps):QueryParams {
 }
 
 /**
- * Whether the settings menu offers to save the query, which the URL decides: the
- * affordance is shown exactly while the page carries `query_props`, because that
- * parameter is the only sign that the query on screen differs from the saved one.
+ * Whether the settings menu offers to save the query, which the URL decides: the affordance shows exactly while the
+ * page carries `query_props`, that parameter being the only sign that the query on screen differs from the saved one.
  */
 export function saveButtonVisible(search?:string):boolean {
   return !!new URLSearchParams(search ?? window.location.search).get('query_props');
 }
 
 /**
- * A stable identity for a props object, so a caller can react to the props
- * changing without holding a "dirty" flag of its own: equal props give equal
- * checksums, and no props give the empty one.
+ * A stable identity for a props object, so a caller can react to the props changing without holding a "dirty" flag
+ * of its own: equal props give equal checksums, and no props give the empty one.
  */
 export function queryPropsChecksum(props?:QueryProps):string {
   return props === undefined ? '' : serializeQueryProps(props);
 }
 
 /**
- * Whether the save affordance belongs on screen for these props, re-read from the
- * URL whenever the props change and whenever the browser navigates through its
- * history.
- *
- * The listener is removed on teardown by the very reference that added it, so a
- * view that disconnects leaves nothing behind on `window`.
+ * Whether the save affordance belongs on screen for these props, re-read from the URL whenever the props change and
+ * whenever the browser navigates through its history. The listener is removed on teardown by the very reference that
+ * added it, so a view that disconnects leaves nothing behind on `window`.
  */
 export function useSaveButtonVisible(props?:QueryProps):boolean {
   const checksum = queryPropsChecksum(props);
   const [visible, setVisible] = useState(() => saveButtonVisible());
 
-  // The props changing is a reason to read the URL again, not a reason to believe
-  // the query is unsaved: the page writes the new settings to the URL first.
+  // The props changing is a reason to read the URL again, not a reason to believe the query is unsaved.
   useEffect(() => {
     setVisible(saveButtonVisible());
   }, [checksum]);

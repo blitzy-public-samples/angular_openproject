@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 #-- copyright
 # OpenProject is an open source project management software.
 # Copyright (C) the OpenProject GmbH
@@ -95,8 +97,16 @@ module Pages
       page.find(".fc-day[data-date='#{str}'] .fc-daygrid-day-frame")
     end
 
+    # The toolbar titles the page with the query's name in one of two ways: the plain label it keeps while no
+    # query document has answered or that document withholds the query's own update action, and the field the
+    # view is renamed in once the document publishes it. Both carry the same title, so the name is read from
+    # whichever the page rendered, with a budget that covers the round trip between them.
     def expect_title(title = "Unnamed calendar")
-      expect(page).to have_css ".editable-toolbar-title--fixed", text: title
+      Capybara.using_wait_time(20) do
+        expect(page)
+          .to have_css(".editable-toolbar-title--fixed", text: title, wait: 0)
+          .or(have_field("editable-toolbar-title", with: title, wait: 0))
+      end
     end
 
     def expect_event(work_package, present: true)

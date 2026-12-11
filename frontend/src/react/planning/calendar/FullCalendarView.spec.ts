@@ -38,7 +38,7 @@
  * What is stubbed is the network. The endpoint builders in `../api/endpoints` are the whole of this
  * view's reach — the four collections it read before a change and the form and patch a gesture writes
  * through — and a request to any other address is recorded and fails the case that made it, so the
- * closure the React tree promises (AAP 0.10.2) is checked rather than asserted in a comment. Everything
+ * closure the React tree promises is checked rather than asserted in a comment. Everything
  * else — the query client, the page context, the toast provider — is the injected real thing.
  *
  * The drag and the resize themselves are not driven from here: a pointer gesture the browser has to
@@ -110,7 +110,7 @@ const WORK_PACKAGE_SUBJECT = 'Fix the login flow';
 const MEETING_TITLE = 'Daily';
 
 // A subject, a meeting title and a project name that would create an element and run a handler if any
-// layer put them into the DOM as markup (AAP 0.11.4). The flag they would set is named once, so the
+// layer put them into the DOM as markup. The flag they would set is named once, so the
 // payload and the assertion that it never ran cannot drift apart.
 const PWNED_FLAG = '__pwned';
 const HOSTILE_TEXT = `<img src=x onerror=window.${PWNED_FLAG}=true>`;
@@ -333,7 +333,7 @@ const PAGE_CONTEXT:PageContext = {
  *
  * The transport classifies a throw out of `fetch` into a typed error the case may not inspect, so a
  * stray request is recorded here as well and the surrounding `afterEach` fails the case that left one
- * behind. That record is the closure check of AAP 0.10.2.
+ * behind. That record is the closure check.
  */
 const unexpectedRequests:string[] = [];
 
@@ -684,7 +684,7 @@ describe('FullCalendarView', () => {
       expect(container.querySelector('.fc-next-button')).not.toBeNull();
       expect(container.querySelector('.fc-prev-button')).not.toBeNull();
 
-      // Reach is closed: the three addresses of the rendered window, and nothing else (AAP 0.10.2).
+      // Reach is closed: the three addresses of the rendered window, and nothing else.
       await waitUntil(() => new Set(api.urls()).size >= 3, 'all three endpoint addresses');
       expect([...new Set(api.urls())].sort()).toEqual(expectedAddresses(visibleWindow(container)).sort());
     });
@@ -1002,7 +1002,7 @@ describe('FullCalendarView', () => {
       await waitUntil(() => shadedDays(container, 'fc-day-sat').length > 0, 'the shaded Saturdays');
 
       // Nothing is drawn, and nothing was asked for in the place of the query that failed: the default
-      // window the calendar builds without settings is not requested at all (AAP 0.12.1, failed load).
+      // window the calendar builds without settings is not requested at all.
       expect(container.querySelectorAll('.fc-event')).toHaveLength(0);
       expect(api.urls().filter((url) => pathnameOf(url) === WORK_PACKAGES_REQUEST_PATH)).toEqual([]);
       expect(api.urls().filter((url) => pathnameOf(url) === MEETINGS_REQUEST_PATH)).toEqual([]);
@@ -1366,8 +1366,9 @@ describe('FullCalendarView', () => {
    * was built with — the entry point the library's own hit testing reaches — and asserts what the
    * gesture then sends, request by request: the work package form first, the patch only if the form
    * accepted the change, and the event put back when the write fails. That is the calendar-level proof
-   * of the plan's "drag/resize validates then PATCHes, rejection rolls back and toasts", one layer above
-   * `work-packages/useWorkPackageDateChange.spec.ts`, which pins the write itself.
+   * of that sequence — a drag or a resize validates before it patches, and a refused write rolls the
+   * event back and reports it — one layer above `work-packages/useWorkPackageDateChange.spec.ts`,
+   * which pins the write itself.
    */
   describe('the gesture write path', () => {
     // The keys of the messages a case expects. A case compares a key, never a shipped sentence.
@@ -1471,7 +1472,7 @@ describe('FullCalendarView', () => {
     /**
      * Answers the four read addresses through the file's own stub, and adds the two write addresses —
      * the whole of this view's reach. Any other address still reaches the read stub's rejection, so the
-     * closure check of AAP 0.10.2 stays in force for a case that writes.
+     * closure check stays in force for a case that writes.
      */
     function stubWriteApi(routes:{ form?:WriteRoute; patch?:WriteRoute } = {}):void {
       stubApi({ workPackages: collection([gestureWorkPackage()]) });
@@ -1931,7 +1932,7 @@ describe('FullCalendarView', () => {
       // library's own wrapper performs on unmount: two calls, on the same instance.
       expect(destroy).toHaveBeenCalledTimes(2);
       expect(destroy.mock.instances[0]).toBe(destroy.mock.instances[1]);
-      // Nothing the calendar built outlives the mount (AAP 0.12.3).
+      // Nothing the calendar built outlives the mount.
       expect(container.querySelectorAll('[class*="fc-"]')).toHaveLength(0);
 
       // The pause would have run out by now: the measurement it was going to take never reached the

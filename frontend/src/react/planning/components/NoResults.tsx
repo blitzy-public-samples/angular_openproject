@@ -28,23 +28,14 @@
 import { useI18n } from '../i18n/useI18n';
 
 export interface NoResultsProps {
-  /** Replaces the default `js.label_no_data` heading. */
   title?:string;
 
-  /** Rendered under the heading as plain text. Omitted when absent or empty. */
   message?:string;
 }
 
-// Inlined rather than imported: the octicon data is published by the Angular
-// octicons package, which no module of the React tree may reach.
-//
-// These are the values the Angular blankslate renders, not a free choice of
-// size. `blankslate-icon` leaves the octicon's `size` at its `medium` default,
-// which `sizeMap` resolves to 32, and the octicon then takes the tallest glyph
-// whose natural height fits that box - 24px, not the 16px variant the same
-// icon name also publishes - and draws it in a 0 0 24 24 viewBox filled with
-// the current colour. So the 32 is the edge of the box, not the glyph's own
-// geometry, and the two paths below are the 24px artwork.
+// Inlined rather than imported: the octicon data is published by the Angular octicons package, which no
+// module of the React tree may reach. The 32 is the Angular blankslate's `medium` box, not the glyph's own
+// size: the octicon draws its 24px artwork here, not the 16px variant of the same name, in 0 0 24 24.
 const GRAPH_ICON_VIEW_BOX = '0 0 24 24';
 const GRAPH_ICON_SIZE = 32;
 const GRAPH_ICON_PATHS = [
@@ -53,15 +44,10 @@ const GRAPH_ICON_PATHS = [
 ];
 
 /**
- * The Primer blankslate the charts, calendar and planner show instead of their
- * own content when there is nothing to draw.
- *
- * Renders no chart surface of any kind, so a chart with no data shows this
- * state rather than an empty canvas.
+ * The Primer blankslate the pages select on — a heading, an optional line of text and no chart surface —
+ * shown where a view has nothing to draw, so a chart with no data shows this rather than an empty canvas.
  */
 export function NoResults({ title, message }:NoResultsProps) {
-  // Called unconditionally, so the hook order stays the same on every render
-  // even when the caller supplies its own title.
   const { t } = useI18n();
   const resolvedTitle = title ?? t('js.label_no_data');
 

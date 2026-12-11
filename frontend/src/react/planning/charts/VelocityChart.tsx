@@ -41,8 +41,6 @@ import { ChartControls, useChartTooltipKeyboard } from './chartControls';
 import { NoResults } from '../components/NoResults';
 import { useI18n } from '../i18n/useI18n';
 
-// The velocity of the last sprints as the server finished it: the sprint labels, one dataset per
-// counted series, and the words standing in for the drawing for a reader who cannot see it.
 export interface VelocityChartData {
   labels:string[];
   datasets:{ label:string; data:number[] }[];
@@ -54,50 +52,36 @@ export interface VelocityChartData {
 }
 
 interface VelocityChartProps {
-  /** The payload as the server rendered it into the element's `chart-data` attribute. */
   chartData:string;
 }
 
-// A name longer than the room its tick has is shortened to that room, and the whole of it is left to
-// the data table below the chart. The room is the axis' own width divided among the ticks it draws,
-// measured in the font those ticks are drawn in rather than counted in characters: a name the axis has
-// room for stays whole however long it is, and one that runs past its room is shortened until it fits
-// instead of overflowing into the label beside it.
+// A name is shortened to the room its tick has, never to a count of characters: the room is the axis'
+// own width divided among its ticks, and the width measured in the font the ticks are drawn in.
 const AVERAGE_GLYPH_WIDTH = 7;
 const ELLIPSIS = '…';
 
-// Committed, then completed: the order the datasets arrive in, and so the order their colors and
-// their legend entries appear in.
+// Committed, then completed: the order the datasets arrive in, and so the order their colors appear in.
 export const DATASET_COLORS = ['blue', 'green'] as const;
 
 export const LEGEND_SYMBOL_WIDTH = 40;
 
-// A bar shorter than this has no room for its value inside it and carries the value above it
-// instead.
 export const MIN_BAR_HEIGHT_FOR_INNER_LABEL = 24;
 
-// Handed to the one chart rather than registered globally: made global, the datalabels plugin
-// would relabel every other chart on the page, and the average line would be drawn twice over the
-// Angular charts, which bring their own copy of the same plugin. The legend's hit boxes are widened
-// here for the same reason: this chart does not go through the hook that registers it for the others.
+// Handed to the one chart rather than registered globally: made global, the datalabels plugin would
+// relabel every other chart on the page and the average line would be drawn twice over charts that
+// register the same plugin themselves.
 const CHART_PLUGINS:Plugin<'bar'>[] = [ChartDataLabels, AverageLinePlugin, LegendTouchTargetsPlugin];
 
-// react-chartjs-2 registers only the controller of the chart type it draws, leaving this chart to
-// supply the scales, elements, legend and tooltip it also needs.
+// `react-chartjs-2` registers only the controller of the chart type it draws, not the scales and
+// elements this chart also needs.
 Chart.register(...registerables);
 
-// The room one tick's label has: the axis divides its own width among the ticks it draws.
 function tickBudget(scale:Scale):number {
   return scale.width / Math.max(scale.ticks.length, 1);
 }
 
-// How wide the label is drawn, measured in the chart's own context with the ticks' own font set on it.
-// The tick font is the scale's own over the chart's, resolved the way chart.js resolves it, so a label
-// is measured in the typeface it will be drawn in. The tick font these charts write is a plain object;
-// one a caller scripted is not resolved here, and falls back to the chart's own base font through
-// `toFont`. A context that cannot measure text -- one with no 2d implementation behind it, which
-// answers no width at all -- is stood in for by an average glyph width, which turns the same room into
-// a count of characters.
+// Measured in the chart's own context in the ticks' own font, resolved the way chart.js resolves it; a
+// context that cannot measure text falls back to an average glyph width.
 function labelWidth(scale:Scale, label:string):number {
   const { ctx } = scale.chart;
   const tickOptions = (scale.options as CartesianScaleOptions).ticks;
@@ -111,8 +95,6 @@ function labelWidth(scale:Scale, label:string):number {
   return width > 0 ? width : label.length * AVERAGE_GLYPH_WIDTH;
 }
 
-// A sprint's name as the axis can draw it: whole where it fits the room its tick has, and otherwise
-// shortened by as little as it takes, with the ellipsis standing for the rest.
 export function fitTickLabel(scale:Scale, label:string):string {
   const budget = tickBudget(scale);
 
@@ -138,8 +120,6 @@ interface ChartIds {
 
 let chartInstanceCount = 0;
 
-// The ids the canvas points at have to be unique across the page and usable in a selector, which a
-// counter gives and React's generated ids do not.
 function nextChartIds():ChartIds {
   chartInstanceCount += 1;
 
@@ -194,10 +174,8 @@ function problemOf(error:unknown):string {
   return error instanceof Error ? error.message : 'an unknown error';
 }
 
-// The payload is the server's, so a shape this chart cannot draw is reported rather than drawn as
-// an empty chart: the reader is told there is nothing to show, and the reason is logged once. An
-// attribute carrying no text at all is not such a shape -- there is no payload to read and nothing
-// wrong to report -- so it takes the empty state, which is shown without the diagnostic.
+// A shape this chart cannot draw is reported rather than drawn as an empty chart, and logged once. An
+// attribute carrying no text is not such a shape: there is nothing to report, so it takes the empty state.
 function parseChartData(chartData:string):ChartPayload {
   if (chartData.trim() === '') {
     return { state: 'empty' };
@@ -256,8 +234,6 @@ function parseChartData(chartData:string):ChartPayload {
   return hasNothingToDraw(data) ? { state: 'empty' } : { state: 'ready', data };
 }
 
-// No sprints, or no value in any of them: the server has nothing to draw, which is not a defect
-// and so is shown without the diagnostic a malformed payload earns.
 function hasNothingToDraw({ labels, datasets }:VelocityChartData):boolean {
   return labels.length === 0 || datasets.every((dataset) => dataset.data.length === 0);
 }
@@ -271,10 +247,9 @@ function buildChartData(data:VelocityChartData|undefined, hidden:ReadonlySet<num
 
   return {
     labels,
-    // A series a reader switched off is marked rather than taken out: chart.js draws the rest and
-    // keeps the marked one, struck through, in the legend it draws -- which is what a chart that
-    // arrived with the same series hidden would read. `react-chartjs-2` assigns the new datasets
-    // onto the chart on the next render, as it does for a payload change.
+    // A series a reader switched off is marked rather than taken out, so chart.js keeps it struck through
+    // in the legend. Every dataset states its own `hidden`, because `react-chartjs-2` merges each new
+    // dataset onto the one it holds rather than replacing it.
     datasets: datasets.map((dataset, index) => ({
       ...dataset,
       hidden: hidden.has(index),
@@ -300,8 +275,6 @@ function buildChartOptions(
   const gridColor = getCSSVariable('--borderColor-muted');
   const averageColor = getCSSVariable('--fgColor-muted');
 
-  // The average the line reports, written the way the line's own label writes it: the payload's word
-  // for the line and one fraction digit, so the tooltip and the drawing spell it the same.
   const averageReading = average === null ? undefined : average.toLocaleString(locale, { maximumFractionDigits: 1 });
 
   const averageLegendItems = (chart:Chart):LegendItem[] => (average === null ? [] : [{
@@ -318,10 +291,8 @@ function buildChartOptions(
     responsive: true,
     maintainAspectRatio: false,
     color: fontColor,
-    // A bar the sprint counted nothing in has no height to be hit, and the reading of a zero bar is
-    // exactly the reading a reader needs. The whole slot of a sprint is therefore reported -- every
-    // dataset at that label, whether or not the cursor is over a bar -- as the burndown reports the
-    // instant its cursor is nearest to.
+    // The whole slot of a sprint is reported, every dataset at that label, because a bar the sprint
+    // counted nothing in has no height to be hit and its reading of zero is the reading a reader needs.
     interaction: { mode: 'index', intersect: false },
     hover: { mode: 'index', intersect: false },
     scales: {
@@ -343,16 +314,12 @@ function buildChartOptions(
       },
     },
     plugins: {
-      // Registered globally by other charts, it would otherwise reassign the colors this chart
-      // sets deliberately, on every layout.
+      // Registered globally by other charts, it would otherwise reassign the colors set here on every layout.
       'primer-colors': { enabled: false },
       legend: {
         position: 'bottom',
-        // A click on the legend the drawing carries is the same act as a press on the button beside it,
-        // so it takes the same path: the dataset clicked is reported to the component holding which
-        // datasets are drawn, and the average line -- a plugin's fact rather than a dataset's -- to the
-        // component that mirrors it. Nothing is flipped here either way, because chart.js's own toggle
-        // would be a second owner of a fact the buttons already report.
+        // A click on the legend the drawing carries takes the same path as a press on the button beside it:
+        // nothing is flipped here, because chart.js's own toggle would be a second owner of that fact.
         onClick(_event, item) {
           if (item.datasetIndex === undefined) {
             onToggleAverage();
@@ -384,8 +351,7 @@ function buildChartOptions(
       },
       tooltip: {
         callbacks: {
-          // The average line is a plugin's fact rather than a dataset's, so no tooltip item can report
-          // it: its reading is added to the body of the tooltip instead, while the line is drawn.
+          // The average line is a plugin's fact, so no tooltip item can report it: its reading is added here.
           afterBody() {
             if (averageReading === undefined || !isAverageLineVisible(this.chart)) {
               return [];
@@ -405,51 +371,30 @@ function buildChartOptions(
   };
 }
 
-// The name the chart gives itself, which is what names its canvas: the payload's own labels for the
-// series it counts, in the order the legend draws them. It is the same convention the created-resolved
-// chart names itself by, and it is deliberately not the summary: the summary is a sentence, and a
-// sentence read as an image's name is announced in full before the reader reaches the drawing it
-// describes -- which is what the description is for. The words are the payload's, Rails having
-// translated them into it, so nothing is translated here and no key is added: no `js.*` key names this
-// chart. A payload carrying no dataset has no series to be named after, and falls back to the title of
-// the axis, which is the unit the chart is counted in.
+// The name the canvas carries: the payload's own labels, Rails having translated them, and the axis title
+// for a payload with no dataset. It is deliberately not the summary, which belongs in the description.
 function chartNameOf(datasets:VelocityChartData['datasets'], fallback:string):string {
   const labels = datasets.map((dataset) => dataset.label);
 
   return labels.length === 0 ? fallback : labels.join(' / ');
 }
 
-/**
- * One sprint report's velocity, drawn where the Angular chart drew it.
- *
- * The drawing is never the only reading: the canvas is named for the series it counts and described by
- * the summary sentence, and the payload's own values are on offer beside it as a table. All three carry
- * the payload's own words rather than a translation of this component's, and the summary and the table
- * are hidden from sight. The legend the drawing offers is pictures too, so the same series are on offer
- * as controls beside it.
- */
 export function VelocityChart({ chartData }:VelocityChartProps) {
   const { locale } = useI18n();
   const idsRef = useRef<ChartIds|undefined>(undefined);
   const loggedReason = useRef<string|undefined>(undefined);
 
-  // The datasets a reader has switched off, by the place the payload gives them: this chart's
-  // datasets are the payload's own, so a place among them is the only identity a control has.
+  // The datasets a reader has switched off, by their place in the payload: their only identity here.
   const [hiddenDatasets, setHiddenDatasets] = useState<ReadonlySet<number>>(() => new Set());
 
-  // Whether the average line is drawn. The plugin keeps that fact on the chart instance, which no
-  // render reads; this is the same fact held where the control standing beside the drawing can
-  // report it, and it is taken back from the drawing whenever the control changes it.
+  // The same fact the plugin keeps on the chart instance, held where a render can read it.
   const [averageShown, setAverageShown] = useState(true);
 
-  // The handle the keys and the average line's control reach the drawing through. The instance is
-  // `react-chartjs-2`'s -- it creates it and releases it with the canvas -- and this holds it only
-  // for as long as it is there.
+  // A reading handle rather than an owner: `react-chartjs-2` creates and releases the chart.
   const chartRef = useRef<Chart<'bar'>|null>(null);
   const keyboard = useChartTooltipKeyboard(chartRef);
 
-  // Settled once rather than per render: an id that moved would leave the canvas pointing at
-  // nothing.
+  // Settled once rather than per render: an id that moved would leave the canvas pointing at nothing.
   idsRef.current ??= nextChartIds();
 
   const { summaryId, tableId } = idsRef.current;
@@ -457,8 +402,7 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
   const ready = parsed.state === 'ready' ? parsed.data : undefined;
   const barChartData = useMemo(() => buildChartData(ready, hiddenDatasets), [ready, hiddenDatasets]);
 
-  // A new set for every press, so that the datasets are rebuilt for it: a set changed in place
-  // would leave the drawing as it was.
+  // A new set for every press: a set changed in place would leave the drawing as it was.
   const toggleDataset = useCallback((index:number) => {
     setHiddenDatasets((hidden) => {
       const next = new Set(hidden);
@@ -473,9 +417,7 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
     });
   }, []);
 
-  // The average line is the plugin's rather than a dataset, so it is switched off on the instance
-  // itself. Nothing is drawn before the instance exists, so a press then has no line to switch; once
-  // it does, the state is read back off the drawing rather than assumed.
+  // The line is the plugin's, not a dataset, so it is switched on the instance; the state read back off it.
   const toggleAverage = useCallback(() => {
     const chart = chartRef.current;
 
@@ -487,19 +429,14 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
     setAverageShown(isAverageLineVisible(chart));
   }, []);
 
-  // The options are built once the two handlers exist, so that a click on the legend the drawing carries
-  // reaches the very same handlers the controls beside it call: one path for the drawn entry and one for
-  // its button, and one owner of what each reports.
+  // Built once the two handlers exist, so a click on the drawn legend reaches the handlers the controls call.
   const barChartOptions = useMemo(
     () => buildChartOptions(ready, locale, toggleDataset, toggleAverage),
     [ready, locale, toggleDataset, toggleAverage],
   );
 
-  // Reported after the render commits rather than in the render body: a render React discards under
-  // concurrent rendering would otherwise log for a payload the reader never saw, and the guard
-  // would then swallow the genuine report of the same payload. A re-render of a payload already
-  // reported must not pile up diagnostics either, so the reason logged is remembered; a different
-  // payload earns its own line.
+  // Reported after the render commits, so a render React discards under concurrent rendering logs
+  // nothing; the reason is remembered so a re-render does not report the same payload twice.
   useEffect(() => {
     if (parsed.state === 'malformed' && loggedReason.current !== parsed.reason) {
       loggedReason.current = parsed.reason;
@@ -515,13 +452,9 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
     labels, datasets, summary, sprintColumnTitle, average, averageLabel, yAxisTitle,
   } = parsed.data;
 
-  // The words that name the drawing and the words that describe it are two different readings of one
-  // payload: the name is the series, and the description is the sentence the server wrote about them.
   const chartName = chartNameOf(datasets, yAxisTitle);
 
-  // One control per entry the legend draws, in the order it draws them: the payload's datasets as it
-  // lists them, then the average line where the payload carries one. The average line is not a
-  // series of the payload's, so its label is the payload's own word for it rather than a dataset's.
+  // One control per legend entry, in the order it draws them, the average line last.
   const toggles = [
     ...datasets.map((dataset, index) => ({
       label: dataset.label,
@@ -548,20 +481,15 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
           role="img"
           aria-label={chartName}
           aria-describedby={summaryId}
-          // The canvas fills the box the container has already sized -- its height is the 320px above --
-          // so the first painted frame draws in the widget's own box instead of in the 300 by 150 canvas
-          // the browser gives one that carries no size. `maintainAspectRatio: false` leaves the drawing
-          // itself as it was.
+          // Fills the box the container has sized rather than the browser's 300 by 150 canvas default.
           style={{ width: '100%', height: '100%', display: 'block' }}
           {...keyboard}
         />
       </div>
-      {/* The controls are named the way the canvas is, so the group a reader lands in and the drawing it
-          acts on are called the same thing -- a sentence names neither. */}
+      {/* Named the way the canvas is, so the group a reader lands in and the drawing it acts on match. */}
       <ChartControls label={chartName} toggles={toggles} />
-      {/* The sentence the canvas describes itself with, and the values it can only spell out: the table
-          is the linear reading of the drawing, so it stays in the DOM for a reader walking the page
-          rather than being reached through the canvas' description. */}
+      {/* The sentence the canvas describes itself with, and the table that spells its values out: the table
+          is the linear reading, so it stays in the DOM rather than behind the canvas' description. */}
       <p id={summaryId} className="sr-only">{summary}</p>
       <table id={tableId} className="sr-only">
         <thead>

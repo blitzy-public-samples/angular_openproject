@@ -107,6 +107,54 @@ function fullscreenChangeHandler(spies:ScreenfullSpies):(event:Event) => void {
   return handler;
 }
 
+/**
+ * A fullscreen transition the browser refuses.
+ *
+ * A refusal rejects, and the body class is the page's contract, so the toggle has to settle that
+ * rejection itself rather than let it escape. The rejected promise is held behind this catch-only
+ * double rather than returned from the spy, because the runner settles every promise a spy returns,
+ * which would hide the unhandled rejection this double exists to expose. Left unsettled — a toggle
+ * without its own `catch` — the rejection reaches the page as an unhandled one.
+ */
+function refusedTransition(reason:Error):Promise<void> {
+  const refusal = Promise.reject(reason);
+  const refusalSeen = {
+    catch: (onRejected?:((reason:unknown) => unknown) | null) => refusal.catch(onRejected),
+  };
+
+  return refusalSeen as unknown as Promise<void>;
+}
+
+/**
+ * Clicks the toggle and returns every unhandled rejection the page reported while it ran.
+ *
+ * A refused fullscreen transition rejects, and the body class is the page's contract, so the
+ * rejection must be settled inside the component rather than escape to the page. The listener
+ * spans the click and the wait that follows it, and the wait crosses a macrotask boundary
+ * because a rejection is reported once the microtask queue has drained.
+ */
+async function clickAndWatchForUnhandledRejections(button:HTMLButtonElement):Promise<unknown[]> {
+  const reasons:unknown[] = [];
+  const listener = (event:PromiseRejectionEvent):void => {
+    reasons.push(event.reason);
+  };
+
+  window.addEventListener('unhandledrejection', listener);
+
+  try {
+    fireEvent.click(button);
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 0);
+      });
+    });
+  } finally {
+    window.removeEventListener('unhandledrejection', listener);
+  }
+
+  return reasons;
+}
+
 describe('ZenModeToggle', () => {
   let spies:ScreenfullSpies;
 
@@ -189,6 +237,78 @@ describe('ZenModeToggle', () => {
     expect(spies.exit).toHaveBeenCalledTimes(1);
     expect(spies.request).toHaveBeenCalledTimes(1);
     expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+  });
+
+  it('keeps zen mode when the fullscreen request is refused', async () => {
+    // A refused transition — no user gesture, an embedded frame — rejects, and the body class
+    // is what the page reacts to, so zen mode stands and nothing escapes to the page.
+    spies.request.mockImplementation(
+      () => refusedTransition(new DOMException('Fullscreen request denied.', 'NotAllowedError')),
+    );
+
+    const button = buttonOf(renderToggle());
+
+    const reasons = await clickAndWatchForUnhandledRejections(button);
+
+    expect(reasons).toEqual([]);
+    // The refusal was delivered: the component asked the browser for fullscreen once.
+    expect(spies.request).toHaveBeenCalledTimes(1);
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(true);
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+    expect(button.className).toBe('button toolbar-icon -active');
+    expect(button.getAttribute('title')).toBe(DEACTIVATE_KEY);
+    expect(button.getAttribute('aria-label')).toBe(DEACTIVATE_KEY);
+  });
+
+  it('leaves zen mode when the fullscreen exit is refused', async () => {
+    const button = buttonOf(renderToggle());
+
+    fireEvent.click(button);
+    expect(spies.request).toHaveBeenCalledTimes(1);
+
+    setFullscreenState({ enabled: true, element: document.body });
+    spies.exit.mockImplementation(
+      () => refusedTransition(new DOMException('Fullscreen exit denied.', 'NotAllowedError')),
+    );
+
+    const reasons = await clickAndWatchForUnhandledRejections(button);
+
+    expect(reasons).toEqual([]);
+    // The refusal was delivered: leaving zen mode asked the browser to leave fullscreen once.
+    expect(spies.exit).toHaveBeenCalledTimes(1);
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    expect(button.className).toBe('button toolbar-icon');
+    expect(button.getAttribute('title')).toBe(ACTIVATE_KEY);
+    expect(button.getAttribute('aria-label')).toBe(ACTIVATE_KEY);
+  });
+
+  it('settles a refused request and a refused exit in one visit to zen mode', async () => {
+    // Both transitions refuse, one after the other, so neither settle can account for the other.
+    const refusal = new DOMException('Fullscreen transition denied.', 'NotAllowedError');
+    spies.request.mockImplementation(() => refusedTransition(refusal));
+    spies.exit.mockImplementation(() => refusedTransition(refusal));
+
+    const button = buttonOf(renderToggle());
+
+    const reasonsOnEnter = await clickAndWatchForUnhandledRejections(button);
+
+    expect(reasonsOnEnter).toEqual([]);
+    expect(spies.request).toHaveBeenCalledTimes(1);
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(true);
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+    expect(button.getAttribute('title')).toBe(DEACTIVATE_KEY);
+
+    setFullscreenState({ enabled: true, element: document.body });
+
+    const reasonsOnExit = await clickAndWatchForUnhandledRejections(button);
+
+    expect(reasonsOnExit).toEqual([]);
+    expect(spies.exit).toHaveBeenCalledTimes(1);
+    expect(spies.request).toHaveBeenCalledTimes(1);
+    expect(document.body.classList.contains(BODY_CLASS)).toBe(false);
+    expect(button.getAttribute('aria-pressed')).toBe('false');
+    expect(button.getAttribute('title')).toBe(ACTIVATE_KEY);
   });
 
   it('keeps to the body class alone when the fullscreen API is unavailable', () => {

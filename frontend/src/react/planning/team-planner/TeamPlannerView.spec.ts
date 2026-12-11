@@ -35,7 +35,7 @@
  *
  * What is stubbed is the network, and it is stubbed closed: every address the stub answers belongs to
  * one of the endpoint builders the React tree may reach, and a request to any other address is
- * recorded and fails the case that made it (AAP 0.10.2). Nothing is mocked at the module level, which
+ * recorded and fails the case that made it. Nothing is mocked at the module level, which
  * this browser runner does not support.
  *
  * The viewport is set by the case rather than inherited. The runner's own page is mobile-sized, and
@@ -490,7 +490,7 @@ const PAGE_CONTEXT:PageContext = {
  *
  * A throw out of `fetch` is classified into a typed error the case may not inspect, so a stray
  * request is recorded here as well and the surrounding `afterEach` fails the case that left one
- * behind. That record is the closure check of AAP 0.10.2.
+ * behind. That record is the closure check.
  */
 const unexpectedRequests:string[] = [];
 

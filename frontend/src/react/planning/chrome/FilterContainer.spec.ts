@@ -72,7 +72,7 @@ const TEAM_PLANNER_HIDDEN_FILTERS = [
   'project',
 ];
 
-/** A filter name a user or an API could carry, holding markup nobody should build (AAP 0.11.4). */
+/** A filter name a user or an API could carry, holding markup nobody should build. */
 const HOSTILE_FILTER_NAME = '<img src=x onerror="window.__filterContainerPwned = true">';
 const PWNED_FLAG = '__filterContainerPwned';
 
@@ -238,6 +238,11 @@ interface Responses {
   /** Whether the reads the panel makes should fail instead of being answered. */
   failing?:boolean;
   /**
+   * Whether the form POST alone should fail while the rows' own schema reads are still answered: the case
+   * where the panel's read is the one that failed, so a banner on the page is the panel's own report.
+   */
+  formFails?:boolean;
+  /**
    * The form's answer, held back until the case settles it, so the panel can be read between the query
    * document arriving and the schemas it publishes settling.
    */
@@ -248,7 +253,7 @@ interface Responses {
  * Whether an address is one the panel and its rows legitimately read: the form the query document
  * links to, asked for the way the replaced implementation asks for it, and the schema one applied
  * filter publishes as its own `schema` relation. Those two are the whole inventory, so anything
- * further is a stray request rather than a read a case intended (AAP 0.10.2).
+ * further is a stray request rather than a read a case intended.
  */
 function onInventory(url:string, method:string):boolean {
   return (url.startsWith(FORM_HREF) && method === 'POST') || url.startsWith(INSTANCE_SCHEMA_PREFIX);
@@ -267,7 +272,7 @@ const outsideInventory:string[] = [];
 
 /** Answers the API reads the panel and its rows make, and fails them when asked to. */
 function respondWith({
-  schema = formOf([]), row = instanceSchemaOf(), failing = false, formHeldUntil,
+  schema = formOf([]), row = instanceSchemaOf(), failing = false, formFails = false, formHeldUntil,
 }:Responses = {}) {
   const mock = vi.fn((url:string, init?:RequestInit):Promise<Response> => {
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -285,6 +290,12 @@ function respondWith({
       // The failure a case asks for, on an address the panel does read: the read itself rejects, as a
       // read that cannot be completed does, instead of answering a status this endpoint never sends.
       return Promise.reject(new Error('the read failed'));
+    }
+
+    if (formFails && url.startsWith(FORM_HREF) && method === 'POST') {
+      // The form alone fails, so the rows keep the schemas they read for themselves and the only failure
+      // on the page is the panel's own read.
+      return Promise.reject(new Error('the form read failed'));
     }
 
     if (formHeldUntil !== undefined && url.startsWith(FORM_HREF)) {
@@ -349,10 +360,10 @@ interface MountedContainer {
 }
 
 async function mountContainer({
-  schema, row, failing, formHeldUntil, ...props
+  schema, row, failing, formFails, formHeldUntil, ...props
 }:MountOptions = {}):Promise<MountedContainer> {
   respondWith({
-    schema, row, failing, formHeldUntil,
+    schema, row, failing, formFails, formHeldUntil,
   });
 
   const onFiltersChange = vi.fn();
@@ -873,9 +884,10 @@ describe('FilterContainer', () => {
     expect(Array.from(operator.options).map((option) => option.value)).toEqual(['=', 'o']);
 
     // The stand-in names no schema of its own, and this is the observable form of that: nothing read a
-    // filter-instance document. That relation used to point at `/api/v3/queries/filters/<name>`, which
-    // answers a QueryFilter — an id and a name — so a row following it took no operators and no allowed
-    // values from what it found.
+    // filter-instance document. The fixture models the relation the API publishes today, the filter's
+    // `schema` link answered as a QueryFilterInstanceSchema, so a row that follows the
+    // `/api/v3/queries/filters/<name>` address instead fails this case: that document is a QueryFilter,
+    // which carries an id and a name and no operators and no allowed values.
     const addresses = vi.mocked(globalThis.fetch).mock.calls
       .map((call) => (call as [string, RequestInit])[0]);
 
@@ -885,7 +897,7 @@ describe('FilterContainer', () => {
   it('keeps the add-filter row when the schema cannot be read', async () => {
     const { container, root, onFiltersChange } = await mountContainer({
       query: queryOf([{ id: 'status' }]),
-      failing: true,
+      formFails: true,
     });
 
     await waitFor(() => {
@@ -895,8 +907,8 @@ describe('FilterContainer', () => {
     expect(offeredFilters(container)).toEqual([]);
     expect(onFiltersChange).not.toHaveBeenCalled();
 
-    // The panel reports nothing of its own — the messaging belongs to the view's toast — so the one
-    // banner on the page is the row's failed read, reported once for the one row.
+    // The form is the only read that failed here — the row's own schema read was answered — so the one
+    // banner on the page is the panel's report of its own failed read, raised once for it.
     await waitFor(() => {
       expect(root.querySelectorAll('.op-toast.-error')).toHaveLength(1);
     });

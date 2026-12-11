@@ -25,40 +25,30 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-/**
- * The declarations the replaced Angular sheets made for the calendar page, for the host to install.
+/*
+ * The declarations the calendar page's Angular sheets made, for the host to install.
  *
- * The page container came from `partitioned-query-space-page.component.sass` and the calendar box from
- * `wp-calendar.sass`. Both are a component's scoped `styleUrls`, so Angular injects them when it
- * creates that component, and a React mount never creates it: without these rules `.op-wp-calendar` has
- * no height and FullCalendar measures its grid at zero. The host supplies them instead, as the exact
- * compiled declarations of those two sheets.
+ * They are the component-scoped `styleUrls` of `partitioned-query-space-page` and `wp-calendar`, which Angular
+ * injects only when it creates that component. A React mount never creates it, so the host supplies them here as
+ * the exact compiled declarations of those two sheets.
  *
- * Every rule is scoped to the `op-react-calendar-view` element, so the Angular `opce-calendar-view`
- * component -- still registered, so the page can be moved back by one tag edit -- is unreachable from
- * this sheet and keeps its own.
+ * Every rule is scoped to the `op-react-calendar-view` element, so the Angular `opce-calendar-view` component --
+ * still registered, so the page can be moved back by one tag edit -- is unreachable from this sheet and keeps its
+ * own.
  *
- * The sheet lives here rather than under `frontend/src/global_styles/` because the plan enumerates
- * `frontend/src/react/planning/**` and the element hosts for this work, and rules only a React mount
- * needs belong with that mount rather than in the page-wide stylesheet bundle.
+ * The sheet lives here rather than under `frontend/src/global_styles/`: rules only a React mount needs belong with
+ * that mount rather than in the page-wide stylesheet bundle.
  *
- * One rule is this mount's own rather than a carried-over declaration: the event focus ring. FullCalendar
- * makes every event a Tab stop, and the application's shared `:focus-visible` rule draws its ring inside
- * the box it belongs to, where it sits on the event's own type colour — a blue Task event is the darkest
- * fill the calendar paints — and is all but invisible against it. Moving the ring just outside the event
- * puts it on the day cell behind, which every type colour contrasts with. The ring's colour and width stay
- * the shared rule's; only the offset is stated here.
+ * One rule is this mount's own: the event focus ring. FullCalendar makes every event a Tab stop, and the shared
+ * `:focus-visible` rule draws its ring inside the box it belongs to, where it sits on the event's own type colour and
+ * is all but invisible against it. Moving the ring just outside the event puts it on the day cell behind, which every
+ * type colour contrasts with; the colour and width stay the shared rule's.
  */
 
-/**
- * The document id of the `<style>` element the host installs, so a second element of the same tag finds
- * the sheet already in the page instead of adding another.
- */
+/** The id of the `<style>` element the host installs, so a second host finds the sheet in place. */
 export const CALENDAR_LAYOUT_STYLE_ID = 'op-react-calendar-view-layout';
 
-/**
- * The compiled declarations, byte for byte as those sheets compile them.
- */
+/** The compiled declarations, byte for byte as those sheets compile them. */
 export const CALENDAR_LAYOUT_CSS = `op-react-calendar-view {
   display: block;
   height: 100%;
@@ -111,11 +101,9 @@ op-react-calendar-view .work-packages-partitioned-page--content-left {
     max-height: 100%;
   }
 }
-/* The loading skeleton overlays the content column instead of displacing it. The view renders it above
-   the calendar area and takes it out of the DOM when the load ends, so in normal flow its two 150px rows
-   held the grid that far down and the grid jumped up by 332px when the data arrived. The column is
-   already a containing block (position: relative, above), so the skeleton covers exactly it, and the
-   z-index keeps it painted above the calendar's own positioned .fc-view-harness rather than under it. */
+/* The loading skeleton overlays the content column instead of displacing it: in normal flow its rows would hold
+   the grid that far down until the load ended. The column is already a containing block, so the skeleton covers
+   exactly it, and the z-index keeps it above the calendar's own positioned .fc-view-harness. */
 op-react-calendar-view .op-planning-loading-skeleton {
   position: absolute;
   inset: 0;

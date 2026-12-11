@@ -340,7 +340,7 @@ describe('react element host', () => {
       expect(mounts[0].props.queryId).toBeUndefined();
       expect(element).toHaveTextContent('Sprint 12');
       expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
-      expect(consoleErrorSpy.mock.calls[0][0]).toBe('Failed to parse the "data-query-id" attribute:');
+      expect(consoleErrorSpy.mock.calls[0][0]).toBe('The "data-query-id" attribute does not hold valid JSON; ignoring it.');
     });
 
     it('reports no client for an element that has never connected', () => {
@@ -808,8 +808,7 @@ describe('parseJsonAttribute', () => {
 
     expect(parseJsonAttribute(element, 'data-chart-data')).toBeUndefined();
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
-    expect(consoleErrorSpy.mock.calls[0][0]).toBe('Failed to parse the "data-chart-data" attribute:');
-    expect(consoleErrorSpy.mock.calls[0][1]).toBeInstanceOf(Error);
+    expect(consoleErrorSpy.mock.calls[0][0]).toBe('The "data-chart-data" attribute does not hold valid JSON; ignoring it.');
   });
 
   it.each<[string, Record<string, string>]>([
@@ -872,6 +871,6 @@ describe('readJsonStringAttribute', () => {
 
     expect(readJsonStringAttribute(element, 'data-query-id')).toBeUndefined();
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
-    expect(consoleErrorSpy.mock.calls[0][0]).toBe('Failed to parse the "data-query-id" attribute:');
+    expect(consoleErrorSpy.mock.calls[0][0]).toBe('The "data-query-id" attribute does not hold valid JSON; ignoring it.');
   });
 });

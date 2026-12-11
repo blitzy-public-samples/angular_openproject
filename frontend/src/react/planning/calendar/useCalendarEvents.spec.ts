@@ -227,7 +227,7 @@ const unexpectedRequests:string[] = [];
  * Answers the four addresses the module may reach, and fails on anything else.
  *
  * The failure is the point: a request outside those addresses is a behaviour change
- * this tree must not make (AAP 0.10.2), so it is recorded and thrown rather than
+ * this tree must not make, so it is recorded and thrown rather than
  * answered with a plausible-looking empty document.
  */
 function stubApi(options?:{

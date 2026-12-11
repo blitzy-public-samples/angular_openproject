@@ -25,54 +25,36 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-/**
- * The declarations the replaced Angular sheets made for the Team Planner page, for the host to install.
+/*
+ * The declarations the Team Planner page's Angular sheets made, for the host to install.
  *
- * The page layout came from `team-planner.component.sass`, the work package card it draws from the
- * `wp-single-card` component sheet that one carries, and the status pill on that card from the
- * `wp-status-button` sheet the card renders. All three are a component's scoped `styleUrls`, so
- * Angular injects them when it creates that component, and a React mount never creates it: without
- * these rules `.op-team-planner` is a plain block, the timeline is as tall as its content, and the
- * footer that carries the assignee control -- with the drop zone beside it -- falls below the fold.
- * The host supplies them instead, as the exact compiled declarations of those sheets.
+ * They are the component-scoped `styleUrls` of `team-planner`, of the `wp-single-card` sheet it carries and of the
+ * `wp-status-button` sheet that card renders, which Angular injects only when it creates those components. A React
+ * mount never creates them, so the host supplies them here as the exact compiled declarations of those sheets,
+ * `styled-scroll-bar` and `text-shortener` expanded into the rules they produce.
  *
- * Every rule is scoped to the `op-react-team-planner-view` element, so the Angular
- * `opce-team-planner-view` component -- still registered, so the page can be moved back by one tag
- * edit -- is unreachable from this sheet and keeps its own.
+ * Every rule is scoped to the `op-react-team-planner-view` element, so the Angular `opce-team-planner-view`
+ * component -- still registered, so the page can be moved back by one tag edit -- is unreachable from this sheet and
+ * keeps its own.
  *
- * The sheet lives here rather than under `frontend/src/global_styles/` because the plan enumerates
- * `frontend/src/react/planning/**` and the element hosts for this work, and rules only a React mount
- * needs belong with that mount rather than in the page-wide stylesheet bundle.
+ * The sheet lives here rather than under `frontend/src/global_styles/`: rules only a React mount needs belong with
+ * that mount rather than in the page-wide stylesheet bundle.
  */
 
-/**
- * The document id of the `<style>` element the host installs, so a second element of the same tag finds
- * the sheet already in the page instead of adding another.
- */
+/** The id of the `<style>` element the host installs, so a second host finds the sheet in place. */
 export const TEAM_PLANNER_LAYOUT_STYLE_ID = 'op-react-team-planner-view-layout';
 
 /**
- * The compiled declarations, byte for byte as those sheets compile them.
+ * The compiled declarations, byte for byte as those sheets compile them, the add-existing pane's own `styleUrl`
+ * among them. The status pill's colour pair stays the design tokens it was written with rather than resolving to
+ * literal values.
  *
- * The add-existing pane's own sheet (`add-existing-pane.component.sass`) is a component `styleUrl` as
- * well, so the box a search in flight shows, the source card of a drag and the results list's styled
- * scroll bar are carried here too. `@include styled-scroll-bar` is expanded into the declarations it
- * compiles to, with its own `$scrollbar-size` (10px) and `$scrollbar-color` (#DDDDDD).
- *
- * The card's status pill is the fourth of those sheets (`wp-status-button.component.sass`): its two
- * `@include text-shortener` expansions are written out as they compile, the one without
- * `white-space: nowrap` that the button carries and the one with it that the label carries, and its
- * colour pair stays the design tokens it was written with rather than resolving to literal values.
- *
- * Three rules are the port's own rather than the Angular sheets': the lane's height floor, the same
- * floor on the assignee cell beside it, and the height of the box a lane shows before its principal is
- * known. FullCalendar sizes each row from the tallest cell it measures, and it measures the two
- * `.fc-scrollgrid-sync-inner` nodes — the label cushion on the left and the lane's events area on the
- * right — so a floor declared on the lane's frame alone never reaches the row: the lane grows to it
- * while the row stays at the label's height, and the label is left in a cell shorter than the lane it
- * names. The two floors are therefore one number, and the placeholder is as tall as the settled header
- * (36px, which is what `.tp-assignee` takes at every breakpoint) so a lane's cell holds that height
- * before the assignees are read.
+ * Three rules are the port's own: the lane's height floor, the same floor on the assignee cell beside it, and the
+ * height of the box a lane shows before its principal is known. FullCalendar sizes each row from the tallest cell it
+ * measures, and it measures the two `.fc-scrollgrid-sync-inner` nodes -- the label cushion on the left and the lane's
+ * events area on the right -- so a floor on the lane's frame alone never reaches the row: the lane grows to it while
+ * the row stays at the label's height. The two floors are therefore one number (88px), and the placeholder is as tall
+ * as the settled header (36px, what `.tp-assignee` takes at every breakpoint).
  */
 export const TEAM_PLANNER_LAYOUT_CSS = `op-react-team-planner-view {
   display: block;

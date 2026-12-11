@@ -37,10 +37,9 @@ import type { ErrorBoundaryProps } from './ErrorBoundary';
 import type { MockInstance } from 'vitest';
 import type { ReactNode } from 'react';
 
-// `.ts`, not the `.spec.tsx` the migration plan's §0.9.2 test 10 names: `tsconfig.spec.json`
-// includes `src/**/*.spec.ts` only, so a `.tsx` spec would fall outside the program the §0.9.5
-// `typecheck:spec` gate covers. This spec builds elements with `createElement` rather than JSX,
-// so the `.ts` form keeps it inside that program at no cost.
+// `.ts`, not `.tsx`: `tsconfig.spec.json` includes `src/**/*.spec.ts` only, so a `.tsx` spec would
+// fall outside the program `typecheck:spec` compiles. This spec builds its elements with
+// `createElement` rather than JSX, so the `.ts` form costs it nothing.
 
 /**
  * The fixed first argument `ErrorBoundary#componentDidCatch` passes to

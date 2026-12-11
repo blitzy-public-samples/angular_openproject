@@ -29,30 +29,13 @@ import type { HalApiFieldError } from '../api/errors';
 import type { HalResourceShape } from '../api/hal';
 
 /*
- * The form-validation primitives of the one write path the calendar and the team
- * planner share: the payload the work package form endpoint validates and the
- * field messages it answers a refusal with.
- *
- * A change to a work package is accepted only once that endpoint has projected it,
- * so every drag, resize and drop carries this module's payload into the form call
- * that precedes the write; the write itself, its rollback and the toasts belong to
- * `useWorkPackageDateChange`, the module's only consumer. The builder ports the
- * Angular changeset's `minimalPayload` / `applyChanges` for the closed set of
- * values these views change, so the body the API receives is the body the Angular
- * views sent, and the reader passes the API's own refusal messages on untouched.
- *
- * Nothing here issues a request, keeps state or reads a token, and nothing is
- * recorded: the journal and version bump the API writes inside its own transaction
- * are the only audit trail a change needs.
+ * Nothing here issues a request, keeps state or reads a token; nothing is recorded either, the journal and version
+ * bump the API writes being the audit trail. A change is accepted only once the work package form endpoint has
+ * projected it, so every drag, resize and drop carries this module's payload into the form call preceding the
+ * write, whose own handling, rollback and toasts belong to `useWorkPackageDateChange`.
  */
 
-/**
- * The values a planning view changes on a work package.
- *
- * Dates, duration and the milestone date are plain attributes; the assignee is a
- * relation, which `null` clears. The set is closed on purpose — a property outside
- * it is not a change these views make, so none is ever sent.
- */
+/** The values a planning view changes on a work package: a closed set, so a property outside it is never sent. */
 export interface WorkPackageChangeValues {
   startDate?:string|null;
   dueDate?:string|null;
@@ -62,21 +45,13 @@ export interface WorkPackageChangeValues {
 }
 
 export interface WorkPackagePayloadOptions {
-  /**
-   * The version the change is based on, forwarded exactly as received so that a
-   * conflicting edit is detected by the API instead of overwriting another user's.
-   */
+  /** Forwarded exactly as received, so the API detects a concurrent edit instead of overwriting it. */
   lockVersion?:unknown;
-  /**
-   * The document that decides whether a changed value travels as a relation or as
-   * an attribute: the API's own description of the work package, taken from the
-   * last form response or from the query cache.
-   */
+  /** The document that decides relation against attribute per changed key, from the last form response or the cache. */
   reference?:HalResourceShape|null;
   values:WorkPackageChangeValues;
 }
 
-/** The changed values, in the order every payload carries them. */
 const CHANGE_KEYS = ['startDate', 'dueDate', 'duration', 'date', 'assignee'] as const;
 
 type ChangeKey = typeof CHANGE_KEYS[number];
@@ -84,18 +59,11 @@ type ChangeKey = typeof CHANGE_KEYS[number];
 type ChangeValue = WorkPackageChangeValues[ChangeKey];
 
 /**
- * The body the form endpoint validates and the patch that follows it sends.
- *
- * `lockVersion` is preserved as given — `0` stays `0` and is never coerced — while
- * an absent one keeps the key here with an `undefined` value, which serialisation
- * leaves out of the request: a change made without a known version still reaches
- * the API, and a test can tell that apart from a version of `0`.
- *
- * A value is written into `_links` when the reference document declares that
- * relation and as an attribute otherwise, which is what keeps the assignee a
- * relation. An explicit `null` is a change that clears the field, so only
- * `undefined` — "not changed" — is skipped. The inputs are read, never written:
- * the payload is assembled from fresh objects.
+ * The body the form endpoint validates and the patch that follows it sends. `lockVersion` is preserved as given —
+ * `0` stays `0` — and an absent one keeps the key with an `undefined` value that serialisation leaves out of the
+ * request, so a change without a known version still reaches the API. A value goes into `_links` where the
+ * reference document declares that relation and as an attribute otherwise, which keeps the assignee a relation; an
+ * explicit `null` clears the field, only `undefined` — "not changed" — is skipped; inputs are read, not written.
  */
 export function buildWorkPackagePayload(options:WorkPackagePayloadOptions):Record<string, unknown> {
   const links:Record<string, { href:string|null }> = {};
@@ -120,14 +88,8 @@ export function buildWorkPackagePayload(options:WorkPackagePayloadOptions):Recor
 }
 
 /**
- * The field messages a form response carries, in the order the API wrote them.
- *
- * A form answers `200` even when it refuses the change, reporting the refusal in
- * `_embedded.validationErrors`; a document without that relation, or with one that
- * is not a map of errors, has nothing to report. Each entry is keyed by the
- * attribute the message belongs to, and the message itself is passed on as the API
- * wrote it — none is invented, translated or logged. An entry carrying nothing
- * readable contributes no message rather than an empty one.
+ * The field messages a form response carries. A form answers `200` even when it refuses, reporting the refusal in
+ * `_embedded.validationErrors`; each message passes on as the API wrote it, and one carrying none contributes nothing.
  */
 export function readValidationErrors(form:HalResourceShape):HalApiFieldError[] {
   const validationErrors = form._embedded?.validationErrors;
@@ -151,25 +113,12 @@ export function readValidationErrors(form:HalResourceShape):HalApiFieldError[] {
   return errors;
 }
 
-/**
- * Whether the reference document describes this key as a relation.
- *
- * The API names a document's relations in `_links`, and the Angular changeset
- * decides the same way — by the presence of a link rather than by a declared field
- * type — which is why the reference travels into the builder.
- */
+// The Angular changeset decides the same way: by a link's presence in the reference, not by a declared field type.
 function declaresRelation(reference:HalResourceShape|null|undefined, key:ChangeKey):boolean {
   return isRecord(reference?._links?.[key]);
 }
 
-/**
- * A changed value in the shape the API reads a relation as.
- *
- * A cleared relation is `{ href: null }`, because a relation cannot be sent as a
- * bare `null`; a value carrying no href is sent the same way, since this module
- * forwards an address rather than constructing one. An absent value is skipped by
- * the builder before it arrives here.
- */
+// A relation cannot travel as a bare `null`, so a cleared one is `{ href: null }`, as is a value with no href.
 function linkedValueFor(value:ChangeValue):{ href:string|null } {
   if (value === null || value === undefined || typeof value === 'string') {
     return { href: null };
@@ -178,7 +127,6 @@ function linkedValueFor(value:ChangeValue):{ href:string|null } {
   return { href: value.href };
 }
 
-/** The message of one validation error, or `undefined` when it carries none. */
 function messageOf(error:unknown):string|undefined {
   if (!isRecord(error)) {
     return undefined;
@@ -189,8 +137,7 @@ function messageOf(error:unknown):string|undefined {
   return typeof message === 'string' && message.trim() !== '' ? message : undefined;
 }
 
-// A document to read by key. An array is a list with no named fields, so it is not
-// a record even though `typeof` reports it as an object.
+// A document to read by key: an array is a list with no named fields, not a record, though `typeof` says object.
 function isRecord(value:unknown):value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

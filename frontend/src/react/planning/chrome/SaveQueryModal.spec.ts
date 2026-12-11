@@ -34,8 +34,9 @@
 //    parameters, then the write the form publishes as its `create_new` or `commit` action;
 //  - the closed endpoint set: the fetch stub answers those two addresses and reports any other,
 //    so a save that reached further would fail this spec rather than pass quietly;
-//  - the refusal path: the API's message lands in the field and in a toast, the dialog stays open
-//    with the typed name, and nothing closes or navigates;
+//  - the refusal path: the API's message is reported once, as the single error toast the replaced
+//    dialog raised, and appears nowhere else on the page; the dialog stays open with the typed name,
+//    and nothing closes or navigates;
 //  - the negative storage claim: neither the CSRF token nor the typed name reaches web storage or
 //    a cookie.
 //
@@ -65,18 +66,18 @@ const CSRF_TOKEN = 'test-csrf-token';
 const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 const HAL_ACCEPT = 'application/hal+json';
 
-/** The headers every request of the save has to carry (AAP 0.11.3). */
+/** The headers every request of the save has to carry. */
 const HAL_HEADERS = {
   Accept: HAL_ACCEPT,
   'X-CSRF-Token': CSRF_TOKEN,
   'Content-Type': 'application/json',
 };
 
-/** The form of the saved query, which its `update` link publishes (AAP 0.14.2, row 3). */
+/** The form of the saved query, which its `update` link publishes. */
 const FORM_URL = '/api/v3/queries/7/form';
-/** The form's `create_new` action: where a new query is written (row 4). */
+/** The form's `create_new` action: where a new query is written. */
 const CREATE_URL = '/api/v3/queries';
-/** The form's `commit` action, and the query's own `updateImmediately` action (row 4). */
+/** The form's `commit` action, and the query's own `updateImmediately` action. */
 const UPDATE_URL = '/api/v3/queries/7';
 /** The address a save falls back to when the caller holds no query at all. */
 const NEW_QUERY_FORM_URL = '/api/v3/queries/form';
@@ -93,8 +94,6 @@ const NAME_BLANK = 'Name is blank';
 const MODAL_TITLE_ID = 'spotModalTitle';
 /** The name field, which the settings-menu page object fills in by that name. */
 const NAME_INPUT_ID = 'save-query-name';
-/** The error slot wired to the field by id. */
-const NAME_ERROR_ID = 'save-query-name-error';
 /**
  * The settings trigger the dialog hands focus back to, which the page renders in its toolbar. The
  * replaced dialog named the same element in its `afterFocusOn`.
@@ -232,7 +231,7 @@ let fetchMock:Mock;
 
 /**
  * Answers the routes the save may reach, and reports any other address as a defect rather than
- * letting it pass quietly: the save's endpoint set is closed (AAP 0.10.2).
+ * letting it pass quietly: the save's endpoint set is closed.
  */
 function stubFetch(routes:Route[]):void {
   fetchMock = vi.fn((input:string, init:RequestInit = {}) => {
@@ -400,6 +399,14 @@ function requireElement<T extends Element>(root:ParentNode, selector:string):T {
   }
 
   return element;
+}
+
+/**
+ * How many times `message` appears in the text the page renders. A count rather than a presence, so a
+ * refusal that reached the reader twice — an inline error beside the toast — fails instead of passing.
+ */
+function timesRendered(message:string):number {
+  return (document.body.textContent ?? '').split(message).length - 1;
 }
 
 /**
@@ -643,7 +650,10 @@ describe('SaveQueryModal', () => {
     expect(input.getAttribute('name')).toBe(NAME_INPUT_ID);
     expect(input.getAttribute('type')).toBe('text');
     expect(input.value).toBe('');
-    expect(input.getAttribute('aria-invalid')).toBe('false');
+    // The field carries no error wiring of its own: a refusal is the toaster's message, as it was in
+    // the dialog this one replaces, and nothing is reported inline beside the field.
+    expect(input.hasAttribute('aria-invalid')).toBe(false);
+    expect(input.hasAttribute('aria-describedby')).toBe(false);
 
     const actionBar = requireElement<HTMLElement>(document.body, '.spot-action-bar');
     const cancel = cancelButton();
@@ -672,7 +682,7 @@ describe('SaveQueryModal', () => {
     fireEvent.submit(dialog());
 
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(document.body.querySelector(`#${NAME_ERROR_ID}`)).toBeNull();
+    expect(document.body.querySelector('.form--field-errors')).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
     expect(onSaved).not.toHaveBeenCalled();
 
@@ -779,7 +789,7 @@ describe('SaveQueryModal', () => {
 
     await waitFor(() => { expect(onClose).toHaveBeenCalledTimes(1); });
 
-    // The form first, then the write the form's `create_new` action offers (AAP 0.14.2, rows 3-4).
+    // The form first, then the write the form's `create_new` action offers.
     expect(requestPaths()).toEqual([FORM_URL, CREATE_URL]);
     expect(requestAt(0).init.method).toBe('POST');
     expect(bodyAt(0)).toEqual({ name: QUERY_NAME, _links: { project: { href: PROJECT_HREF } } });
@@ -816,31 +826,44 @@ describe('SaveQueryModal', () => {
 
     expect(dialog().getAttribute('aria-busy')).toBe('true');
 
+    const openDialog = dialog();
+
     pending.resolve(jsonResponse(422, { message: API_REFUSAL }));
 
-    await waitFor(() => { expect(document.body.querySelector('.form--field-errors')).not.toBeNull(); });
+    await waitFor(() => { expect(saveButton()).toBeEnabled(); });
 
-    expect(saveButton()).toBeEnabled();
-    expect(onSaved).not.toHaveBeenCalled();
-    expect(onClose).not.toHaveBeenCalled();
-    expect(requestPaths()).toEqual([FORM_URL, CREATE_URL]);
+    // The replaced Angular dialog reported a refused save once, through the toaster its
+    // `halNotification.handleRawError` raised, and carried no field-error markup at all: one refusal
+    // reaches the reader as one toast and as nothing anywhere else.
+    const errorToasts = document.body.querySelectorAll('.op-toast.-error');
 
-    // A refusal keeps the dialog open with what was typed, so the name can be corrected.
+    expect(errorToasts).toHaveLength(1);
+    expect(errorToasts[0]).toHaveTextContent(API_REFUSAL);
+    expect(document.body.querySelector('.form--field-errors')).toBeNull();
+    expect(document.body.querySelector('.form--validation-error')).toBeNull();
+    expect(timesRendered(API_REFUSAL)).toBe(1);
+
+    // The API's message is a text child of the toast, so a refusal shaped like markup stays literal.
+    const reported = requireElement<HTMLElement>(errorToasts[0], '.op-toast--content p span');
+
+    expect(reported.textContent).toBe(API_REFUSAL);
+    expect(reported.childElementCount).toBe(0);
+
+    // The same dialog is still mounted, no longer busy, and still holds what was typed so that the
+    // name can be corrected.
+    expect(screen.getByRole('dialog')).toBe(openDialog);
+    expect(openDialog.getAttribute('aria-busy')).toBe('false');
+
     const input = nameInput();
 
     expect(input.value).toBe(QUERY_NAME);
-    expect(input.getAttribute('aria-invalid')).toBe('true');
-    expect(input.getAttribute('aria-describedby')).toBe(NAME_ERROR_ID);
+    expect(input.hasAttribute('aria-invalid')).toBe(false);
+    expect(input.hasAttribute('aria-describedby')).toBe(false);
 
-    const fieldError = requireElement<HTMLElement>(document.body, `.form--field-errors#${NAME_ERROR_ID}`);
-
-    // The API's message is a text child, so a refusal shaped like markup would stay literal.
-    expect(fieldError.textContent).toBe(API_REFUSAL);
-    expect(requireElement<HTMLElement>(document.body, '.form--validation-error').childElementCount).toBe(0);
-
-    const toast = requireElement<HTMLElement>(document.body, '.op-toast.-error');
-
-    expect(toast).toHaveTextContent(API_REFUSAL);
+    // Nothing closed, nothing navigated, and the refused write is the last request the dialog issued.
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(requestPaths()).toEqual([FORM_URL, CREATE_URL]);
     expect(requestedKeys()).toContain(FAILURE_KEY);
   });
 

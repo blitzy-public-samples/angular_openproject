@@ -25,9 +25,9 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-/**
- * Id of the FullCalendar event source that carries the placeholder events, so the planner can
- * swap the whole source out in one step once the query and principals have arrived.
+/*
+ * Id of the FullCalendar event source that carries the placeholder events, so the planner can swap the
+ * whole source out in one step once the query and principals have arrived.
  */
 export const PLANNER_SKELETON_SOURCE_ID = 'skeleton';
 
@@ -77,6 +77,8 @@ interface SkeletonEventBlueprint {
   viewBox:string;
 }
 
+// The SVG frame each placeholder draws in: its own viewBox units, 80 tall, and wider for the
+// placeholders that span more days.
 const SKELETON_EVENT_BLUEPRINTS:SkeletonEventBlueprint[] = [
   {
     id: 'skeleton-1',
@@ -115,14 +117,8 @@ function formatIsoDate(date:Date):string {
   return `${year}-${month}-${day}`;
 }
 
-/**
- * Builds the placeholder events the planner paints while the query and principals load.
- *
- * `now` is a parameter rather than a call to the clock inside this module, so each mount can
- * anchor the placeholder to the day the user is looking at and a spec can pin it. The offsets
- * are applied as local calendar days, which keeps an event on the intended day across a
- * daylight-saving shift and yields the `YYYY-MM-DD` strings FullCalendar parses as all-day dates.
- */
+// `now` is a parameter so a spec can pin it; offsets are applied as local calendar days, which keeps a
+// placeholder on its intended day across a daylight-saving shift.
 export function createSkeletonEvents(now:Date):PlannerSkeletonEvent[] {
   if (Number.isNaN(now.getTime())) {
     throw new RangeError('createSkeletonEvents requires a valid Date');
@@ -138,9 +134,8 @@ export function createSkeletonEvents(now:Date):PlannerSkeletonEvent[] {
     editable: false,
     eventStartEditable: false,
     eventDurationEditable: false,
-    // Structural white of the loading placeholder, carried over verbatim from the Angular
-    // skeleton data. It is not a theme colour, so it stays a literal rather than a CSS custom
-    // property that the theme could repaint.
+    // Structural white of the placeholder, not a theme colour: it stays a literal so the theme's custom
+    // properties cannot repaint it.
     backgroundColor: '#FFFFFF',
     borderColor: '#FFFFFF',
     extendedProps: {

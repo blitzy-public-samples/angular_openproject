@@ -31,9 +31,7 @@ import type { ErrorInfo, ReactNode } from 'react';
 export interface ErrorBoundaryProps {
   children:ReactNode;
 
-  /**
-   * Rendered verbatim in place of `children` once an exception has been caught.
-   */
+  /** Rendered verbatim in place of `children` once an exception has been caught. */
   fallback?:ReactNode;
 }
 
@@ -43,30 +41,23 @@ interface ErrorBoundaryState {
 }
 
 /**
- * Contains a render-time exception to the view it happened in, so the surrounding
- * server-rendered page keeps its header, toolbar and split view.
- *
- * A rejected request is not its concern: failures of the API are reported by the
- * view's toast and empty states, so a network problem never blanks the view.
+ * Contains a render-time exception to the view it happened in, so the server-rendered page around it keeps
+ * its header, toolbar and split view. A rejected request is not its concern: the view's own toast and empty
+ * states report it, so a network failure never blanks the view.
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state:ErrorBoundaryState = { error: null, hasError: false };
 
   static getDerivedStateFromError(error:Error):ErrorBoundaryState {
-    // A component can throw any value, `null` included, so the state records
-    // that something was thrown beside the value itself: the value alone cannot
-    // tell a thrown `null` from nothing having been thrown at all.
+    // A component can throw `null`, so `hasError` records that something was thrown: the value alone
+    // cannot tell a thrown `null` from nothing having been thrown.
     return { error, hasError: true };
   }
 
   componentDidCatch(error:Error, _errorInfo:ErrorInfo):void {
-    // The one entry a caught exception produces: the host creates the element's React root with an
-    // `onCaughtError` that writes nothing, so React's own report of the same exception is dropped and
-    // this line is the only one the console receives. A root that supplies no such option — a spec's
-    // own, or a view mounted outside this element — adds React's entry beside this one.
-    //
-    // The second argument is deliberately unused, so no prop value, payload or component stack
-    // reaches the log.
+    // The fixed label tells this entry apart from React's own report of the same exception, which a root
+    // without an `onCaughtError` writes as well. `errorInfo` stays unused, so no payload or component
+    // stack reaches the log.
     console.error('React planning view failed to render', error);
   }
 
@@ -81,8 +72,6 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   private renderDefaultFallback(error:unknown):ReactNode {
-    // A component can throw any value, so the message is read only when the
-    // caught value really carries a non-empty string one.
     const rawMessage:unknown = error instanceof Error ? error.message : '';
     const message = typeof rawMessage === 'string' ? rawMessage.trim() : '';
 

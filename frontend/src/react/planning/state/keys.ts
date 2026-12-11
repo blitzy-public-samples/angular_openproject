@@ -25,75 +25,23 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-/**
- * Cache identity for the React planning views.
+/*
+ * Cache identity for the React planning views: this module builds no address, performs no request and does
+ * no I/O. The addresses these keys label come from the `endpoints` module of the sibling `api` folder, since
+ * a key carrying a host, base path or serialised query string would hash one resource differently in two
+ * mounts; every consumer reads its key here and never builds one inline.
  *
- * This module holds cache identity and nothing else: it builds no address,
- * performs no request and does no I/O. The addresses these keys label are
- * produced by the `endpoints` module of the sibling `api` folder. Keeping the
- * two apart is deliberate — a key carrying a host, a base path or a serialised
- * query string would hash the same resource differently in two mounts. Every
- * hook under `query/`, `work-packages/`, `calendar/`, `team-planner/` and
- * `chrome/` reads its key from here and never builds one inline.
- *
- * Each key is a readonly array of primitives rooted at
- * `planningQueryKeyRoot`, so TanStack Query's structural hash is stable across
- * calls, an absent parameter is always the same shape, and a whole-tree
- * cancellation stays a single root prefix match.
- *
- * Endpoint audit trail — the row numbers are the endpoint inventory of the
- * plan, the only resources these views may reach:
- *
- * - `query(id)` — row 1, the saved query entity; also the family to
- *   invalidate after the save/create of row 4.
- * - `defaultQuery({ queryId, queryProps })` — row 2, the default query
- *   resource, distinct for each URL parameter variant.
- * - `queryForm()` — row 3, the query form resource, and the saved-query write
- *   of row 4.
- * - `workPackage(id)` — rows 6 and 7, the work package entity a mutation
- *   writes, and the family it invalidates afterwards.
- * - `workPackageForm(id)` — row 6, the work package form read before every
- *   patch.
- * - `workPackageSchema(id)` — row 8, the work package schema.
- * - `workPackages(params)` — row 5, the work package collection the
- *   add-existing pane searches.
- * - `weekDays()` — row 9, the working week.
- * - `nonWorkingDays()` — row 10, the non-working days.
- * - `principals(term)` — row 11, the principal results for an autocomplete
- *   term.
- * - `users(term)` — row 11's user variant, the user-autocomplete results for
- *   a term; kept apart from `principals(term)` because the two autocomplete
- *   endpoints must never share one cache entry.
- * - `statuses()` — row 12, the status list.
- * - `capabilities(scope)` — the actions a principal may take in a workspace, which the
- *   planner reads to shade the lanes a dragged work package cannot move to. The Angular
- *   planner reaches the same resource through `CapabilitiesResourceService#fetchCapabilities`;
- *   the endpoint inventory was traced before that shading was ported, so this family has no
- *   row of its own, and its builder was added to the `endpoints` module beside the rest.
- * - `meetings(interval)` — row 13, the meetings of a date interval.
- * - Row 14, creating an iCal sharing token, gets no key of its own: it is an
- *   action on the query resource, so `query(id)` and `queryForm()` cover it.
+ * Each key is a readonly array of primitives rooted at `planningQueryKeyRoot`: one stable structural hash,
+ * one shape for an absent parameter, one root prefix for whole-tree cancellation.
  */
 
-/**
- * Root segment of every key in the planning views.
- *
- * It exists so that the whole tree can be cancelled or invalidated at once
- * without naming an individual resource family.
- */
 export const planningQueryKeyRoot = 'planning';
 
-/**
- * Identity of one URL-parameter variant of the default query resource.
- */
 export interface DefaultQueryParams {
   queryId?:string | null;
   queryProps?:string | null;
 }
 
-/**
- * Identity of one work package collection request.
- */
 export interface WorkPackagesKeyParams {
   projectId?:string | null;
   queryId?:string | null;
@@ -101,35 +49,21 @@ export interface WorkPackagesKeyParams {
   pageSize?:number | null;
 }
 
-/**
- * The date interval a meetings request covers.
- */
 export interface MeetingsInterval {
   from:string;
   to:string;
 }
 
-/**
- * Ids reach the cache as strings whichever form the caller holds, so a
- * resource reached with a number and with its string form is one entity.
- */
+/* A number and its textual form reach one cache entry. */
 function idToKeyString(id:string | number):string {
   return String(id);
 }
 
 /**
- * The cache key of every resource the planning views read or write.
- *
- * Each family carries its own kind token in the second segment. Matching in
- * TanStack Query is element-wise, so two families stay disjoint exactly when
- * their tokens differ: `'work-package'` is not `'work-packages'`, `'query'` is
- * neither `'query-default'` nor `'query-form'`, and `'week-days'` is not
- * `'non-working-days'`. A partial-match invalidation of one family therefore
- * can never sweep up another.
- *
- * Absent parameters are normalised to `null` with `??`, never `||`, so an
- * empty search term stays a distinct identity from a missing one, and `{}`
- * hashes the same as `{ queryId: undefined }`.
+ * The cache key of every resource the planning views read or write. Each family carries its own kind token
+ * in the second segment: matching is element-wise, so families stay disjoint exactly when their tokens
+ * differ and an invalidation of one never sweeps up another. Absent parameters are normalised to `null`
+ * with `??`, never `||`: a missing parameter and an empty one stay distinct identities.
  */
 export const queryKeys = {
   all: () => [planningQueryKeyRoot] as const,
@@ -183,11 +117,9 @@ export const queryKeys = {
   statuses: () => [planningQueryKeyRoot, 'statuses'] as const,
 
   /**
-   * The capabilities of one scope: the principals one request asked about, in the workspaces it named.
-   *
-   * The planner reads it to learn which principals may be assigned a work package of a project, which is
-   * what it shades the lanes of the others for. The scope string is that whole question, so two filter
-   * sets never share one entry.
+   * The actions a principal may take in one workspace. The planner shades the lanes a dragged work package
+   * cannot move to, which needs this resource; the scope string is that whole question, so two filter sets
+   * never share an entry, and its builder sits in the `endpoints` module like every other family's.
    */
   capabilities: (scope:string) => [planningQueryKeyRoot, 'capabilities', scope] as const,
 

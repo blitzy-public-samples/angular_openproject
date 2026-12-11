@@ -30,14 +30,9 @@ import { HalLinkError } from './errors';
 import type { HalLink } from './hal';
 
 /*
- * The only URL producer of the React planning views: every address a request
- * travels to is built here, and the endpoint list this module covers is closed.
- * A resource with no builder below is not reachable from that tree.
- *
- * The list is the one recorded in section 4 (assumption B5) of
- * `docs/development/react-planning-migration-run-report.md`, one row per builder with
- * the method the caller uses, the address and the Angular origin, so the closure can be
- * checked against a record rather than against this file alone.
+ * The only URL producer of the React planning views: every address a request travels to is built
+ * here, and the endpoint list this module covers is closed — a resource with no builder below is
+ * not reachable from that tree.
  */
 
 export const API_V3_BASE = '/api/v3';
@@ -48,16 +43,10 @@ export type FilterOperator = '='|'!*'|'!'|'~'|'o'|'>t-'|'<>d'|'**'|'ow';
 /** One value of a filter, in the form the API understands it. */
 export type FilterValue = string|number|boolean;
 
-/**
- * One filter of a request: its name, its operator and either its values or the
- * boolean shorthand the API reads as `true` -> `t` and `false` -> `f`.
- */
+/** One filter: its name, its operator, and either its values or the boolean shorthand the API reads as `t`/`f`. */
 export type FilterTuple = [name:string, operator:FilterOperator, values:FilterValue[]|boolean];
 
-/**
- * The query parameters any builder accepts. `null` and `undefined` mean "not
- * sent", which is not the same as `0`, `false` or `''`: those are sent.
- */
+/** The query parameters any builder accepts; `null` and `undefined` mean "not sent", while `0`, `false` and `''` are sent. */
 export type QueryParams = Record<string, string|number|boolean|null|undefined|readonly (string|number)[]>;
 
 /** One filter in the wire shape the `filters` parameter carries, keyed by name. */
@@ -66,21 +55,10 @@ export type EncodedFilter = Record<string, {
   values:(string|number|boolean)[];
 }>;
 
-/**
- * A parameter value the encoder has already found to be present.
- *
- * Declared so that the encoder narrows once, on the union it actually receives,
- * rather than casting at each use.
- */
+/** A parameter value the encoder has already found present, declared so it narrows once rather than casting at each use. */
 type PresentParamValue = string|number|boolean|readonly (string|number)[];
 
-/**
- * The `filters` parameter of a request, as the API reads it: an array of
- * single-key objects, one per filter, in the order the caller listed them.
- *
- * The input is copied rather than mutated, so a caller can hold one filter list
- * and hand it to several requests.
- */
+/** The `filters` parameter as the API reads it: one single-key object per filter, in the caller's order; the input is copied. */
 export function encodeFilters(filters:FilterTuple[]):string {
   const encoded:EncodedFilter[] = filters.map(([name, operator, values]) => ({
     [name]: {
@@ -93,16 +71,9 @@ export function encodeFilters(filters:FilterTuple[]):string {
 }
 
 /**
- * The query string of a request, or `''` when there is nothing to send.
- *
- * Built by hand rather than with `URLSearchParams`, because the API client this
- * replaces encodes with `encodeURIComponent` throughout: `URLSearchParams` would
- * send a space as `+` and every such request would differ from the one the
- * Angular views send today. An array value is emitted as repeated keys in order,
- * which is the form `HttpParams` produces.
- *
- * Key order is the insertion order of `params`, so the same input always gives
- * the same string.
+ * The query string of a request, or `''` when there is nothing to send. Built with `encodeURIComponent`
+ * throughout rather than `URLSearchParams`, which sends a space as `+`; an array value becomes repeated
+ * keys in the caller's order, and the keys keep the insertion order of `params`.
  */
 export function buildQueryString(params?:QueryParams):string {
   if (params === undefined) {
@@ -120,23 +91,12 @@ export function buildQueryString(params?:QueryParams):string {
   return pairs.length === 0 ? '' : `?${pairs.join('&')}`;
 }
 
-/**
- * `GET /api/v3/queries/:id` — one saved query.
- *
- * The calendar reads it with `{ pageSize: 0 }`, the same parameter the Angular
- * service sends to keep the embedded collection out of the response.
- */
+/** `GET /api/v3/queries/:id` — one saved query; a caller that needs only the query sends `{ pageSize: 0 }`. */
 export function queryPath(queryId:string|number, params?:QueryParams):string {
   return buildPath(`${API_V3_BASE}/queries/${encodeURIComponent(String(queryId))}`, params);
 }
 
-/**
- * `GET /api/v3/queries/default`, or the project-scoped
- * `/api/v3/projects/:identifier/queries/default` when a project is named.
- *
- * The project value is used as given: resolving or looking it up is the
- * caller's decision, not this module's.
- */
+/** `GET /api/v3/queries/default`, or the project-scoped `/api/v3/projects/:identifier/queries/default`; the value is used as given. */
 export function defaultQueryPath(params?:QueryParams, projectId?:string|number|null):string {
   const base = isPresent(projectId)
     ? projectScopePath(projectId, 'queries/default')
@@ -145,92 +105,45 @@ export function defaultQueryPath(params?:QueryParams, projectId?:string|number|n
   return buildPath(base, params);
 }
 
-/**
- * `POST /api/v3/queries/form` — the form the save-query actions are built from.
- *
- * The route answers `post` only, so the save-query action posts its form payload
- * here; this builder stays a pure path function and leaves the method and the
- * body to the caller.
- */
+/** `POST /api/v3/queries/form` — the form the save-query actions are built from; the method and the body stay the caller's. */
 export function queryFormPath():string {
   return `${API_V3_BASE}/queries/form`;
 }
 
 /**
- * `GET /api/v3/queries/filters/:id` — one query filter instance.
- *
- * Those addresses are the API's own: each filter instance a query carries names itself in `_links.filter`, and
- * the query form renders one schema per filter with the same href
- * (`_embedded.schema._embedded.filtersSchemas[]._links.filter`), which is what the replaced filter panel followed
- * through `QueryFilterInstanceResource`. The React filter row builds the same address for a filter the query does
- * not carry yet, so that row renders before the reload that hands it a document of its own.
- *
- * Only this per-id form exists: the API publishes no collection of filter instances, so no address below the one
- * instance is produced by this module. The filter name is passed raw — `status`, `assigned_to_id` — and encoded
- * here as one segment, so a caller never encodes an id that this function encodes again.
+ * `GET /api/v3/queries/filters/:id` — one query filter instance, the address a query names in `_links.filter`;
+ * only this per-id form exists. A row for a filter the query does not carry yet builds the same address, and
+ * the name is passed raw and encoded here as one segment.
  */
 export function queryFiltersPath(filterId:string):string {
   return `${API_V3_BASE}/queries/filters/${encodeURIComponent(filterId)}`;
 }
 
-/**
- * `GET /api/v3/queries/operators/:operator` — one filter operator, keyed by the operator itself, so an operator
- * such as `<>d` is one encoded segment.
- *
- * The addresses come from the same documents as the filter instances: a filter instance names its current operator
- * in `_links.operator`, and the filter instance schema keys its operator dependencies by these hrefs
- * (`/api/v3/queries/operators/=`), which is what the replaced filter panel selected an operator from.
- *
- * Only this per-id form exists: the API publishes no collection of operators, so no address across the operators is
- * produced by this module. The operator is passed raw and encoded here, as {@link queryFiltersPath} encodes a filter
- * name.
- */
+/** `GET /api/v3/queries/operators/:operator` — one filter operator, encoded here as one segment; the API publishes no collection. */
 export function queryOperatorsPath(operator:string):string {
   return `${API_V3_BASE}/queries/operators/${encodeURIComponent(operator)}`;
 }
 
 /**
- * `POST /api/v3/views/:type` — the record that files a saved query under one module's list of views.
- *
- * A query is only listed by a module's side menu once a view of that module's type points at it
- * (`Submenu#base_query` joins them and filters on the type), so creating a calendar or a team planner
- * query is two writes: the query, and the view that files it. The type is the one the page's own module
- * registers — `work_packages_calendar`, `team_planner` — and the body names the query by its `self` href.
+ * `POST /api/v3/views/:type` — the record that files a saved query under one module's list of views, so
+ * creating a calendar or planner query is two writes. The body names the query by its `self` href, and the
+ * type is the one the page's module registers — `work_packages_calendar`, `team_planner`.
  */
 export function viewsPath(viewType:string):string {
   return `${API_V3_BASE}/views/${encodeURIComponent(viewType)}`;
 }
 
-/**
- * `GET /api/v3/projects` — the project collection the "Include projects" control lists.
- *
- * Traced from the Angular control this tree replaces: `SearchableProjectListService#fetchProjects` reads
- * `this.apiV3Service.projects.path` plus a list parameter string
- * (`frontend/src/app/shared/components/searchable-project-list/searchable-project-list.service.ts`), and
- * `ApiV3Service#projects` is `apiV3CollectionEndpoint('projects')`
- * (`frontend/src/app/core/apiv3/api-v3.service.ts`). The caller supplies the parameters the Angular request
- * carries: the `active` filter, the `select` fields the list renders from, `sortBy` and the page size
- * (`SearchableProjectListService#preferredPageSize`).
- */
+/** `GET /api/v3/projects` — the project collection the "Include projects" control lists; the caller supplies filter, `select`, sort and page size. */
 export function projectsPath(params?:QueryParams):string {
   return buildPath(`${API_V3_BASE}/projects`, params);
 }
 
 /**
- * An address the API itself returned, checked and handed back unchanged.
- *
- * Hrefs arrive in HAL documents and are the API's to decide, so they are
- * validated rather than rebuilt: a caller that reconstructed one would risk
- * sending a request to a different address than the API published. The check is
- * that the href resolves inside this page's origin, which is also what rejects a
- * `javascript:` or `data:` URL — both resolve to the origin `null`.
- *
- * Relative stays relative: the value is returned exactly as it arrived, so the
- * request matches the document it came from.
- *
- * Throws `HalLinkError` naming the relation when the href is absent, empty or
- * not a URL. The message is a developer diagnostic and carries no header, token
- * or body content.
+ * An address the API itself returned, validated rather than rebuilt and handed back unchanged, because a
+ * reconstructed href could address something the API never published. It must resolve inside this page's
+ * origin, which is what rejects a `javascript:` or `data:` URL — both resolve to the origin `null`. Relative
+ * stays relative, so the request matches the document it came from. A missing, empty or unparseable href
+ * throws `HalLinkError` naming the relation, with a message that carries no header, token or body content.
  */
 export function sameOriginHref(href:string|null|undefined, rel:string):string {
   if (typeof href !== 'string' || href.trim() === '') {
@@ -242,7 +155,6 @@ export function sameOriginHref(href:string|null|undefined, rel:string):string {
   try {
     resolved = new URL(href, window.location.href);
   } catch (error) {
-    // A value `URL` refuses is not an address at all.
     throw new HalLinkError(`HAL link "${rel}" is not a usable URL`, { cause: error });
   }
 
@@ -254,11 +166,8 @@ export function sameOriginHref(href:string|null|undefined, rel:string):string {
 }
 
 /**
- * `GET /api/v3/work_packages`, or the project-scoped
- * `/api/v3/projects/:id/work_packages` when a project is named.
- *
- * The add-existing pane searches it as
- * `workPackagesPath({ filters: encodeFilters([['typeahead', '**', [term]]]), pageSize: -1 }, projectId)`.
+ * `GET /api/v3/work_packages`, or the project-scoped `/api/v3/projects/:id/work_packages`. The add-existing
+ * pane searches it with a `typeahead` filter and `pageSize: -1`.
  */
 export function workPackagesPath(params?:QueryParams, projectId?:string|number|null):string {
   const base = isPresent(projectId)
@@ -268,15 +177,7 @@ export function workPackagesPath(params?:QueryParams, projectId?:string|number|n
   return buildPath(base, params);
 }
 
-/**
- * `POST /api/v3/work_packages/:id/form` — the validation call every date change
- * makes before its `PATCH`.
- *
- * The route answers `post` only, and the work package form payload is the body it
- * reads. Every drag, resize and drop posts the change here and patches only once
- * this call has accepted it, so a `get` would break the write path; this builder
- * stays a pure path function and leaves the method and the body to the caller.
- */
+/** `POST /api/v3/work_packages/:id/form` — the call every drag, resize and drop makes before its `PATCH`; the method and payload stay the caller's. */
 export function workPackageFormPath(workPackageId:string|number):string {
   return `${workPackagePath(workPackageId)}/form`;
 }
@@ -286,12 +187,7 @@ export function workPackagePath(workPackageId:string|number):string {
   return `${API_V3_BASE}/work_packages/${encodeURIComponent(String(workPackageId))}`;
 }
 
-/**
- * `GET /api/v3/work_packages/schemas/:id`.
- *
- * The id is a compound segment such as `9-1`; encoding it leaves the hyphen
- * alone, so it addresses the same schema the Angular client addresses.
- */
+/** `GET /api/v3/work_packages/schemas/:id`; the id is a compound segment such as `9-1`, and encoding it leaves the hyphen alone. */
 export function workPackageSchemaPath(schemaId:string|number):string {
   return `${API_V3_BASE}/work_packages/schemas/${encodeURIComponent(String(schemaId))}`;
 }
@@ -301,13 +197,7 @@ export function weekDaysPath(params?:QueryParams):string {
   return buildPath(`${API_V3_BASE}/days/week`, params);
 }
 
-/**
- * `GET /api/v3/days/non_working` over one date range.
- *
- * Both bounds are required `YYYY-MM-DD` strings and neither is defaulted: a
- * range the caller did not choose must not be widened into one this module
- * invented.
- */
+/** `GET /api/v3/days/non_working` over one date range; both bounds are required and never defaulted, so a range the caller did not choose is not widened. */
 export function nonWorkingDaysPath({ from, to }:{ from:string; to:string }):string {
   const filters = encodeFilters([['date', '<>d', [from, to]]]);
 
@@ -315,12 +205,10 @@ export function nonWorkingDaysPath({ from, to }:{ from:string; to:string }):stri
 }
 
 /**
- * `GET /api/v3/capabilities` — the actions a principal may take in a workspace.
- *
- * The planner asks it one question: which principals may be assigned a work package of the projects its
- * `project` filter names, so that it can shade the lanes of the ones who may not. The Angular planner
- * reads the same resource through `CapabilitiesResourceService#fetchCapabilities` with an `action`, a
- * `principal` and a `context` filter, and this builder carries that request's address.
+ * `GET /api/v3/capabilities` — the actions a principal may take in a workspace. The planner asks one
+ * question: which principals may be assigned a work package of the projects its `project` filter names, so
+ * that it can shade the lanes of the ones who may not; the `action`, `principal` and `context` filters are
+ * its own.
  */
 export function capabilitiesPath(params?:QueryParams):string {
   return buildPath(`${API_V3_BASE}/capabilities`, params);
@@ -331,16 +219,7 @@ export function principalsPath(params?:QueryParams):string {
   return buildPath(`${API_V3_BASE}/principals`, params);
 }
 
-/**
- * `GET /api/v3/statuses` — the status list, which is where a card reads whether it is closed.
- *
- * The work package a planner draws names its status by address alone (`…/statuses/1`), and the embedded
- * document does not say whether that status closes the package: `isClosed` belongs to the status, not to
- * the work package. The replaced planner therefore read the collection once
- * (`team-planner.component.ts:475-484`, `apiV3Service.statuses.get()` with `take(1)`) and looked each
- * package's status up in it (`:742-746`), which is the read this builder carries and row 12 of section
- * 4 records.
- */
+/** `GET /api/v3/statuses` — where a card reads whether its package is closed: a package names its status by address alone and carries no `isClosed`. */
 export function statusesPath():string {
   return `${API_V3_BASE}/statuses`;
 }
@@ -352,13 +231,7 @@ export interface MeetingsPathOptions {
   pageSize?:number|string;
 }
 
-/**
- * `GET /api/v3/meetings` over one date interval.
- *
- * The project filter is added only when a project is named, so a page without
- * one asks for the meetings of every project the user may see, exactly as the
- * calendar does today.
- */
+/** `GET /api/v3/meetings` over one date interval; the project filter is added only when a project is named, so a page without one asks for every project's meetings. */
 export function meetingsPath(options:MeetingsPathOptions):string {
   const filters:FilterTuple[] = [['datesInterval', '<>d', options.datesInterval]];
 
@@ -372,10 +245,7 @@ export function meetingsPath(options:MeetingsPathOptions):string {
   });
 }
 
-/**
- * A request to a query's iCal sharing action: the address it travels to, the
- * method it uses and the token name it carries.
- */
+/** A request to a query's iCal sharing action: the address it travels to, the method it uses and the token name it carries. */
 export interface IcalUrlRequest {
   path:string;
   method:'post';
@@ -383,25 +253,10 @@ export interface IcalUrlRequest {
 }
 
 /**
- * The request that creates a query's iCal sharing token.
- *
- * The API publishes this action as an untemplated `post` link and requires the
- * token name in the request body, so `token_name` travels in `body` and never in
- * the URL: the Angular implementation this module replaces sends the same body
- * through the link's `$fetch`. A templated href is expanded only when one
- * actually arrives, which is when the link declares `templated: true` or its href
- * holds a `{…}` expression, and expansion happens only after every variable the
- * template names has been supplied — `url-template` drops an unsupplied variable
- * without raising, which would send the request to a different address than the
- * one the API published.
- *
- * The href is validated as the API's own address rather than rebuilt, so it must
- * stay on this page's origin. Every message names the relation and carries no
- * token name or other parameter value.
- *
- * Throws `HalLinkError` when the link has no href, when a templated href is
- * malformed or names a variable `params` does not supply, or when the href
- * leaves this origin.
+ * The request that creates a query's iCal sharing token. The action is published as an untemplated `post` link
+ * and requires `token_name` in the body, never in the URL. A templated href is expanded only after every
+ * variable it names is supplied, because `url-template` drops an unsupplied variable without raising.
+ * `HalLinkError` covers a missing href, a malformed template, an unsupplied variable and an off-origin href.
  */
 export function icalUrlRequest(
   link:HalLink|string|null|undefined,
@@ -430,47 +285,25 @@ export function icalUrlRequest(
 }
 
 /*
- * The five addresses below are not API v3: they are the Rails page routes the replaced tree reached,
- * served either as a Turbo stream or as a full page load -- the log time dialog a work package card
- * opens, the delete dialog the same card's menu opens, the pages a work package is moved to another
- * project from and copied on, and the conflict banner a refused write is reported through. They sit
- * here beside the API builders because this module is the only producer of the addresses these views
- * send a request to. Each carries the page's base path, which the call sites used to prepend
- * themselves: the builders above address `/api/v3`, which Rails mounts at the application root, while
- * these are ordinary application routes and so move with a deployment mounted under a relative root.
- * A caller hands the address on as it stands, because prefixing it again would ask for
- * `/<base>/<base>/work_packages/...`.
+ * The five addresses below are Rails application routes rather than `/api/v3`, served either as a Turbo
+ * stream or as a full page load: the log time dialog, the delete dialog, the pages a work package is moved
+ * to another project from and copied on, and the conflict banner a refused write is reported through. Each
+ * carries the page's base path, so a caller passes the builder's result to the client unchanged — prefixing
+ * it again would duplicate the base.
  */
 
 /** The Rails work package page route every app-relative address below is built on. */
 const WORK_PACKAGES_PAGE = '/work_packages';
 
-/**
- * `GET /work_packages/:id/time_entries/dialog` -- the Rails route that renders one work package's log
- * time dialog as a Turbo stream.
- *
- * The replaced planner opened the same route, which `modules/costs/config/routes.rb` declares on the
- * work package scope and the Angular page reached through
- * `PathHelperService#timeEntryWorkPackageDialog`. It is not an API v3 endpoint: the dialog has no
- * resource of its own and exists only as the fragment this route renders.
- */
+/** `GET /work_packages/:id/time_entries/dialog` -- the route that renders one work package's log time dialog as a Turbo stream. */
 export function timeEntryDialogPath(workPackageId:string|number):string {
   return `${railsBasePath()}${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/time_entries/dialog`;
 }
 
 /**
- * `GET /work_packages/bulk/delete_dialog?ids[]=...&back_url=...` -- the Rails route that renders the
- * dialog a work package is deleted through as a Turbo stream.
- *
- * `WorkPackages::BulkController#delete_dialog` (`app/controllers/work_packages/bulk_controller.rb`)
- * answers it with `WorkPackages::DeleteDialogComponent` for one id and the bulk component for several,
- * and the dialog posts the deletion back to Rails, which performs it: nothing is deleted by asking for
- * this address. The replaced card's context menu opened the same route from its delete item, through
- * `PathHelperService#workPackagesBulkDeleteDialogPath`. It is a Rails page route rather than an API v3
- * endpoint: the dialog has no resource of its own and exists only as the fragment this route renders.
- *
- * One `ids[]` parameter is sent per id, and `back_url` only when the caller names one, which is the
- * shape the Angular path helper builds.
+ * `GET /work_packages/bulk/delete_dialog?ids[]=...&back_url=...` -- the route that renders the dialog a work
+ * package is deleted through as a Turbo stream. Asking for this address deletes nothing: the dialog posts the
+ * deletion back to Rails. One `ids[]` parameter is sent per id, and `back_url` only when the caller names one.
  */
 export function workPackagesBulkDeleteDialogPath(ids:string[], backUrl?:string):string {
   const params = ids.map((id) => `ids[]=${encodeURIComponent(id)}`).join('&');
@@ -479,76 +312,41 @@ export function workPackagesBulkDeleteDialogPath(ids:string[], backUrl?:string):
   return `${railsBasePath()}${WORK_PACKAGES_PAGE}/bulk/delete_dialog?${params}${backParam}`;
 }
 
-/**
- * `GET /work_packages/:id/move/new` -- the page a work package is moved to another project from.
- *
- * A Rails route (`config/routes.rb`, the member `resource :move` under `resources :work_packages`),
- * reached as a full page load by the replaced `WorkPackageViewContextMenu`.
- */
+/** `GET /work_packages/:id/move/new` -- the page a work package is moved to another project from, reached as a full page load. */
 export function moveToProjectPath(workPackageId:string|number):string {
   return `${railsBasePath()}${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/move/new`;
 }
 
 /**
- * `GET /work_packages/:id/copy` -- the page a copy of the work package is made on.
- *
- * A Rails route (`config/routes.rb`, `"/copy"` on a member of `resources :work_packages`), reached as a
- * full page load by the replaced `WorkPackageViewContextMenu`. The card knows its work package's project
- * by API address alone, and the project-scoped copy route is keyed by the project's *identifier*, which
- * that address does not carry; this unscoped route renders the same form and resolves the project from
- * the work package itself.
+ * `GET /work_packages/:id/copy` -- the page a copy of the work package is made on. It is the unscoped route
+ * because a card knows its work package's project by API address alone, and the project-scoped copy route is
+ * keyed by the project's identifier.
  */
 export function duplicatePath(workPackageId:string|number):string {
   return `${railsBasePath()}${WORK_PACKAGES_PAGE}/${encodeURIComponent(String(workPackageId))}/copy`;
 }
 
-/**
- * `GET /work_packages/show_conflict_flash_message?scheme=...` -- the Rails action that renders the
- * banner a write refused for a conflicting modification is reported through, as a Turbo stream.
- *
- * `config/routes.rb` declares it a collection route of the work package resources, and
- * `WorkPackagesController#show_conflict_flash_message` answers it with the conflict component in the
- * scheme named here. It is not an API v3 endpoint, and it addresses no single work package, which is
- * why it sits on the collection rather than under one id. The replaced work package notification
- * service asked for exactly this address as a Turbo stream
- * (`work-package-notification.service.ts`).
- *
- * The scheme defaults to the `danger` banner a refused write asks for, and is encoded so the value the
- * caller names travels as one parameter.
- */
+/** `GET /work_packages/show_conflict_flash_message?scheme=...` -- the collection route that renders the conflict banner as a Turbo stream; `scheme` defaults to `danger`. */
 export function conflictFlashPath(scheme = 'danger'):string {
   return `${railsBasePath()}${WORK_PACKAGES_PAGE}/show_conflict_flash_message?scheme=${encodeURIComponent(scheme)}`;
 }
 
-/**
- * A base path plus its query string, the shape every collection builder returns.
- */
+/** A base path plus its query string, the shape every collection builder returns. */
 function buildPath(base:string, params?:QueryParams):string {
   return `${base}${buildQueryString(params)}`;
 }
 
-/**
- * The prefix a Rails route carries in the deployment the page is served from.
- *
- * Read per call rather than held, like every other value the page supplies, and `''` when the
- * application is mounted at the root.
- */
+/** The prefix a Rails route carries in the deployment the page is served from, `''` at the root; read per call, never held. */
 function railsBasePath():string {
   return window.appBasePath ?? '';
 }
 
-/**
- * A path inside one project, with the project value encoded as a single segment.
- */
+/** A path inside one project, with the project value encoded as a single segment. */
 function projectScopePath(projectId:string|number, suffix:string):string {
   return `${API_V3_BASE}/projects/${encodeURIComponent(String(projectId))}/${suffix}`;
 }
 
-/**
- * The values of one filter, with the boolean shorthand the API understands.
- *
- * A copied array, so the caller's list is never altered by encoding it.
- */
+/** The values of one filter, with the boolean shorthand the API understands, copied so encoding never alters the caller's list. */
 function filterValues(values:FilterValue[]|boolean):(string|number|boolean)[] {
   if (values === true) {
     return ['t'];
@@ -561,12 +359,7 @@ function filterValues(values:FilterValue[]|boolean):(string|number|boolean)[] {
   return [...values];
 }
 
-/**
- * Append one parameter, repeating its key once per array entry.
- *
- * Both key and value go through `encodeURIComponent`, the encoding every request
- * of the replaced client uses.
- */
+/** Append one parameter, repeating its key once per array entry, with key and value both encoded. */
 function appendPairs(pairs:string[], key:string, value:PresentParamValue):void {
   const encodedKey = encodeURIComponent(key);
 
@@ -580,12 +373,7 @@ function appendPairs(pairs:string[], key:string, value:PresentParamValue):void {
   pairs.push(`${encodedKey}=${encodeURIComponent(String(value))}`);
 }
 
-/**
- * Whether a parameter was supplied.
- *
- * `0`, `false` and `''` are values a caller means to send, so only the two empty
- * forms are treated as absent.
- */
+/** Whether a parameter was supplied: `0`, `false` and `''` are values a caller means to send, so only `null` and `undefined` are absent. */
 function isPresent<T>(value:T|null|undefined):value is T {
   return value !== null && value !== undefined;
 }
@@ -597,16 +385,9 @@ const TEMPLATE_OPERATORS = '+#./;?&=,!@|';
 const TEMPLATE_REFUSED = 'HAL link "icalUrl" is not a usable URL template';
 
 /**
- * Refuse a template that names a variable the caller did not supply.
- *
- * `url-template` answers a variable it was not given by leaving it out of the
- * result — `{?token_name}` with no `token_name` expands as if the expression were
- * not there — so a missing value would turn into a request to an address the API
- * never published, with nothing raised anywhere. Checking the names first is what
- * turns that silence into a refusal.
- *
- * The message names the relation and the variable, never a value the caller
- * passed.
+ * Refuse a template that names a variable the caller did not supply: `url-template` answers a missing
+ * variable by leaving it out, so the request would travel to an address the API never published with nothing
+ * raised. Checking the names first turns that silence into a refusal naming the relation and the variable.
  */
 function requireTemplateParameters(href:string, params:Record<string, unknown>):void {
   templateVariables(href).forEach((name) => {
@@ -617,13 +398,10 @@ function requireTemplateParameters(href:string, params:Record<string, unknown>):
 }
 
 /**
- * The variable names a template's expressions name, in the order they appear.
- *
- * Read by hand because `url-template` offers no way to ask a template what it
- * needs, and without that list a missing value cannot be told apart from an href
- * that never carried a placeholder. An unbalanced brace, a brace inside an
- * expression or an expression naming no variable is refused here rather than
- * handed to the parser, which would expand around it.
+ * The variable names a template's expressions name, read by hand because `url-template` offers no way to ask
+ * a template what it needs, and without that list a missing value cannot be told from an href that never
+ * carried a placeholder. An unbalanced brace, a brace inside an expression or an expression naming nothing is
+ * refused here rather than handed to the parser.
  */
 function templateVariables(href:string):string[] {
   const names:string[] = [];
@@ -660,13 +438,7 @@ function templateVariables(href:string):string[] {
   return names;
 }
 
-/**
- * The variable names of one `{…}` expression, with its operator stripped.
- *
- * An expression with no variable at all is refused: `{}` and a bare `{+}` name
- * nothing to expand, and leaving them in the href would send the request with the
- * braces still in it.
- */
+/** The variable names of one `{…}` expression, its operator stripped; `{}` and a bare `{+}` name nothing and are refused. */
 function expressionVariables(expression:string):string[] {
   const body = stripOperator(expression);
 
@@ -683,11 +455,7 @@ function expressionVariables(expression:string):string[] {
   return names;
 }
 
-/**
- * An expression without the operator that may open it.
- *
- * An empty expression has none, and stays empty so that the caller refuses it.
- */
+/** An expression without the operator that may open it; an empty expression stays empty so that the caller refuses it. */
 function stripOperator(expression:string):string {
   if (expression === '') {
     return '';

@@ -39,70 +39,29 @@ import { buildWorkPackagePayload, readValidationErrors } from './useWorkPackageF
 import type { WorkPackageChangeValues } from './useWorkPackageForm';
 
 /*
- * The write half of the one optimistic path the calendar and the team planner
- * share: a drag, a resize, a drop from the add-existing pane and an assignee
- * change all arrive here and nowhere else.
- *
- * A change is written in an order that is the guarantee. The work package form
- * endpoint projects it first, because that projection is the only place the API
- * states whether the change is acceptable; a refused projection ends the call with
- * nothing written, and an accepted one is patched with the payload the change itself
- * describes, the projection being the document that decides whether a value travels
- * as a relation — which is what keeps a relation a relation and a date an attribute.
- * A PATCH is therefore never issued for a change the API has already rejected. A
- * projection that states a date other than the one asked for is the schedule the API
- * accepted the change under, not a refusal of it: whether the change happened is read
- * off the answer to the patch, which is the work package the server now holds.
- *
- * The cache entry this path owns is written before the server answers and the document it replaced is
- * held until the answer arrives: a failure puts exactly that document back and reports the values the
- * work package is back at. The views render the work package from their collection lists, though, and
- * no per-work-package entry exists until this path writes one — so the rollback a user sees is the
- * caller's own `revert()` of the gesture it drew, plus the values reported here, and a cached document
- * is restored whenever there is one. Nothing is painted and nothing is recorded here — the journal and
- * the version bump the API writes in its own transaction remain the only record a change has.
- *
- * No token, cookie or stored value is read: requests travel through
- * `../api/client`, which reads the page's CSRF token per request, and the only two
- * addresses used are the form and the patch builders of `../api/endpoints`.
+ * The write half of the one optimistic path the calendar and the team planner share: a drag, a resize, a drop and an
+ * assignee change all arrive here and nowhere else. The order is the guarantee: the form endpoint projects the change
+ * first, a refusal ends the call with nothing written, and an accepted projection is the document that decides whether
+ * a value travels as a relation. Whether the change happened is read off the patch answer.
  */
 
-/** Every value a change may ask for, in the order a payload carries them. */
+/** Every attribute a change can name; the order is the order a failure lists them in. */
 const CHANGE_ATTRIBUTES = ['startDate', 'dueDate', 'duration', 'date', 'assignee'] as const;
 
-/**
- * The attributes the server schedules for itself.
- *
- * A work package that is scheduled automatically derives these from its predecessors, its children and
- * the calendar's own working days, so an answer may state a date the change asked for as the schedule
- * that work package can actually hold. That is the change applied, and the view then draws the dates the
- * server chose; it is not a change the API left where it was.
- */
+/** The attributes an automatically scheduled work package derives, which an answer may therefore state differently. */
 const SCHEDULE_ATTRIBUTES:readonly ChangeAttribute[] = ['startDate', 'dueDate', 'duration', 'date'];
 
 type ChangeAttribute = typeof CHANGE_ATTRIBUTES[number];
 
 /**
- * The header a change the API answered without applying is reported under.
- *
- * The save path already has a header for "this work package did not save, and here is what": the
- * values the answer did not carry follow it, so the report names what the server kept instead of what
- * the user asked for, and says nothing about permissions — a schedule the server derives is a
- * constraint of its own, never a restriction on the user. The other key this could read,
- * `js.error.cannot_save_changes_with_message`, wraps a sentence the API sent in that very answer, and a
- * save the server recorded around a date it derives carries no message of its own; filling its
- * placeholder would put text of this module's own into a sentence a locale supplies. Both keys are in
- * the global bundle, so no key is added by this module.
+ * The header a change the API answered without applying is reported under, with the values the answer did not carry:
+ * `js.error.cannot_save_changes_with_message` would wrap a message such an answer does not carry.
  */
 const NOT_APPLIED_KEY = 'js.label_validation_error';
 
 /**
- * A change the work package form refused.
- *
- * The form answers `200` even when it will not accept a change and reports why per
- * attribute, so a refusal is a decided outcome rather than a transport failure and
- * travels as its own error, carrying the messages it reported. The PATCH that
- * would have followed is never sent.
+ * A change the work package form refused: the form answers `200` even when it will not accept a change, so a refusal
+ * carries its messages as its own error, and the PATCH that would have followed is never sent.
  */
 export class WorkPackageValidationError extends Error {
   readonly name = 'WorkPackageValidationError';
@@ -118,20 +77,13 @@ export class WorkPackageValidationError extends Error {
 }
 
 /**
- * A change the API answered without applying.
- *
- * The form answers `200` and the patch that follows it answers `200` as well, and the document that
- * comes back describes the work package as the server holds it now. Saving it can therefore move it
- * again: a work package whose predecessors schedule it is rescheduled on save, and a date a constraint
- * pulls back comes back at the older value. The values the change altered are read out of that document,
- * and one it does not carry makes the change a failure — so the event returns to where the user found it
- * instead of staying where it was dropped while the server kept the earlier dates. A value the change did
- * not alter is the server's to re-derive, and an answer that rescheduled it is still the change applied.
+ * A change both answers accepted without applying: saving can move a work package again, an automatically scheduled
+ * one being rescheduled and a constraint pulling a date back. The values the change altered are read out of the
+ * answer, and one it does not carry makes the change a failure so the event returns where the user found it.
  */
 export class WorkPackageChangeNotAppliedError extends Error {
   readonly name = 'WorkPackageChangeNotAppliedError';
 
-  /** The values the change altered that the answer did not carry, named as the change names them. */
   readonly attributes:string[];
 
   constructor(attributes:string[]) {
@@ -142,7 +94,6 @@ export class WorkPackageChangeNotAppliedError extends Error {
   }
 }
 
-/** Every failure this path reports to its caller. */
 type DateChangeFailure =
   |HalApiError
   |HalClientError
@@ -150,95 +101,53 @@ type DateChangeFailure =
   |WorkPackageValidationError
   |WorkPackageChangeNotAppliedError;
 
-/** One date change, as the view that handled the interaction computed it. */
 export interface WorkPackageDateChangeInput {
-  /** The work package the change belongs to. */
   workPackageId:string|number;
-  /**
-   * The values the view changed: dates, duration and the assignee.
-   *
-   * They are the view's own reading of what the user did, never re-derived here
-   * from the DOM or from the event the calendar library reported.
-   */
+  /** The values the view changed, as the view read them — never re-derived here from the DOM or the event. */
   changes:WorkPackageChangeValues;
   /**
-   * The values the work package had before the change, as the view read them off the document it
-   * rendered.
-   *
-   * The views draw the work package from their collection lists, so there is usually no
-   * per-work-package cache entry to restore and the rollback a user sees is the caller's own
-   * `revert()` of the gesture. These are the values such a failure reports through `revertedValues`
-   * when there was no cached document to read them from, so a caller that has to put a cell back does
-   * not have to keep a second copy of what it rendered. `changeValuesOf` reads them off the document.
-   *
-   * They are also the baseline the applied-change rule compares the change against: a value here that
-   * the change asks for unchanged may be re-derived by the server, because a gesture names the values it
-   * drew rather than only the one it moved. A value left out here states no baseline, and then the
-   * change's value has to come back as it was asked for.
+   * The values the work package had before the change, as the view read them off the document it rendered. They are
+   * also the applied-change rule's baseline: an attribute absent here states no baseline, so the change's value has to
+   * come back as it was asked for, while a value the change left as it was may be re-derived.
    */
   previous?:WorkPackageChangeValues;
-  /** The version the change is based on. Read from the cache when absent. */
   lockVersion?:unknown;
 }
 
 export interface UseWorkPackageDateChangeOptions {
-  /**
-   * The project the view renders in.
-   *
-   * Both addresses this path uses name the work package by its own id, so the
-   * project selects nothing on the wire today; it is carried because the views
-   * hold it and because a project-scoped form address would belong here rather
-   * than in each view.
-   */
+  /** The project the view renders in. No address carries it: both builders name the work package by its own id, and a
+   * project-scoped form address would belong here rather than in each view. */
   projectId?:string|number|null;
-  /** Called once a change failed, with the typed failure and the message to show. */
   onError?:(error:DateChangeFailure, message:string) => void;
-  /** Called once a change succeeded, with the work package the API answered with. */
   onSuccess?:(workPackage:HalResourceShape) => void;
 }
 
 export interface UseWorkPackageDateChangeResult {
   /**
-   * Validate the change and, only if the form accepts it and the answer carries it, report it saved.
-   *
-   * The cache has already been restored when the returned promise rejects, so a
-   * caller may put its own rendering back and show the message; the rejection is
-   * never swallowed here, because only the caller knows what it has to undo. An
-   * answer that kept a value the change altered rejects the same way as a refusal: the
-   * change did not happen, whatever the status code said.
+   * Validate the change and, only if the form accepts it and the answer carries it, report it saved. The rejection is
+   * never swallowed here: the cache is restored first, and only the caller knows what it has to undo.
    */
   changeDates(input:WorkPackageDateChangeInput):Promise<HalResourceShape>;
   isPending:boolean;
   error:DateChangeFailure|null;
-  /** The message to show for `error`, or `null` before anything failed. */
   errorMessage:string|null;
-  /** The field messages the API or the form reported for the failure. */
   fieldErrors:HalApiFieldError[];
-  /**
-   * The values the work package is back at after a failure, or `null` before anything failed.
-   *
-   * Read from the cache document the failure restored when the cache held one, and from the input's
-   * `previous` when it held none. The visible rollback is the caller's, which owns the gesture it drew;
-   * these are the values it puts back when it keeps no copy of its own.
-   */
+  /** The values the work package is back at after a failure: the restored document when the cache held one, the
+   * input's `previous` when it held none, `null` before any failure. */
   revertedValues:WorkPackageChangeValues|null;
   reset():void;
 }
 
-/** What putting the cache back needs, once the view has already shown the change. */
 interface DateChangeContext {
   key:readonly unknown[];
   snapshot:WorkPackageDocument|undefined;
-  /** The values the caller rendered, for a failure the cache held no document to restore. */
   previous:WorkPackageChangeValues|undefined;
 }
 
-/** A work package as the cache holds it: its relations plus the version it is at. */
 interface WorkPackageDocument extends HalResourceShape {
   lockVersion?:unknown;
 }
 
-/** A failure held as one value, so one reset clears all of it. */
 interface DateChangeFailureState {
   error:DateChangeFailure|null;
   fieldErrors:HalApiFieldError[];
@@ -254,27 +163,14 @@ const EMPTY_FAILURE:DateChangeFailureState = {
 };
 
 /**
- * The work packages collection family, taken from the key factory so that its
- * kind token is spelled in one place only.
- *
- * A single collection key carries its parameters in the later segments, and keys
- * match by prefix, so the first two segments are what identify the family
- * whatever a view asked for.
- */
-/**
- * The work package collections this path keeps in step with the document it wrote: every key under the
- * first two segments of `queryKeys.workPackages()`, whatever parameters a list was read with. Exported
- * because a page whose list has neither issued the write nor been re-mounted still has to re-read it.
+ * The work package collections this path keeps in step: every key under the first two segments of
+ * `queryKeys.workPackages()`, since a collection key carries its parameters later and keys match by prefix. Derived
+ * because the key factory publishes no bare family member; exported because a list that neither issued the write nor
+ * was re-mounted still has to re-read it.
  */
 export const WORK_PACKAGES_FAMILY_KEY = queryKeys.workPackages().slice(0, 2);
 
-/**
- * The optimistic write path of the planning views.
- *
- * Everything it needs to know travels in the input, so the caller keeps ownership
- * of the interaction it handled and of what to show when the change fails: this
- * hook writes, restores and reports, and paints nothing.
- */
+/** The optimistic write path of the planning views: it writes, restores and reports, painting nothing. */
 export function useWorkPackageDateChange(
   options:UseWorkPackageDateChangeOptions = {},
 ):UseWorkPackageDateChangeResult {
@@ -282,15 +178,8 @@ export function useWorkPackageDateChange(
   const { t } = useI18n();
   const [failure, setFailure] = useState<DateChangeFailureState>(EMPTY_FAILURE);
 
-  /*
-   * The one controller this mount's writes are cancelled by.
-   *
-   * A write outlives the render that started it, so it is not the mutation function's to own: the
-   * controller is created with the mount and aborted in the cleanup that runs when the view goes
-   * away, so a form or a patch still in flight is stopped instead of resolving into a tree that is
-   * being unmounted. TanStack Query supplies no signal to a mutation function, which is why the
-   * signal is the hook's own.
-   */
+  /* The one controller this mount's writes are cancelled by: a write outlives the render that started it, and a
+   * mutation function is handed no signal, so the controller is the hook's own and aborts in its cleanup. */
   const inFlight = useRef<AbortController|null>(null);
 
   useEffect(() => {
@@ -309,13 +198,8 @@ export function useWorkPackageDateChange(
     const signal = inFlight.current?.signal;
     const cached = readableDocument(queryClient.getQueryData(queryKeys.workPackage(input.workPackageId)));
 
-    /*
-     * The version the change is based on: the caller's value first, the cached
-     * document's second. A change whose version is unknown still travels, with the
-     * key left absent, because the API is the one that decides whether a change can
-     * be applied and no single work package read belongs to these views' endpoint
-     * set — so nothing is fetched to find a version here either.
-     */
+    // A change whose version is unknown still travels with the key absent, because the API is the one that decides
+    // whether it can be applied. Nothing is fetched to find one: no single work package read belongs to these views.
     const lockVersion = input.lockVersion ?? cached?.lockVersion;
 
     // The form projects the change against the document the cache holds, which is
@@ -325,36 +209,29 @@ export function useWorkPackageDateChange(
       await apiPost<HalResourceShape>(workPackageFormPath(input.workPackageId), formBody, { signal }),
     );
 
-    // A form answer that is not a document is a failure of this path, not a
-    // refused change: it is reported as a typed error instead of being read for
-    // relations that cannot be there.
+    // A form answer that is not a document is a failure of this path, not a refused change: a typed error, rather than
+    // a raw crash reading relations that cannot be there.
     if (form === undefined) {
       throw new HalClientError('The work package form answered with no document.');
     }
 
-    // A refused change stops here. Nothing has been written, and the patch below is
-    // never reached — the guarantee this path exists for.
+    // A refused change stops here: nothing has been written, and the patch below is never reached.
     const validationErrors = readValidationErrors(form);
 
     if (validationErrors.length > 0) {
       throw new WorkPackageValidationError(validationErrors);
     }
 
-    // Patch the values the change asked for, in the body the Angular changeset sent: the form's
-    // projection is the reference that decides whether a value travels as a relation, so the body
-    // carries the change the user made and nothing else. The projection is not the thing that says
-    // whether the change happened — it may state a schedule the server derived, or none of its own for
-    // a work package whose children hold its dates — and the answer to this patch is.
+    // The patch carries the change and nothing else, with the projection as the reference that decides whether a value
+    // travels as a relation. The projection does not say whether the change happened — it may state a schedule the
+    // server derived, or none of its own for a work package whose children hold its dates; the answer to this does.
     const projection = extractEmbedded<HalResourceShape>(form, 'payload');
 
     const patchBody = buildWorkPackagePayload({ lockVersion, reference: projection, values: input.changes });
     const saved = await apiPatch<HalResourceShape>(workPackagePath(input.workPackageId), patchBody, { signal });
 
-    // The answer is the work package as the server holds it now, which is not always
-    // the work package that was asked for: a save reschedules a work package by its
-    // predecessors and a constraint can pull a date back. A value the change altered
-    // that the answer does not carry did not happen, whatever the status code said; a
-    // value the change left alone may come back on the date the server derived instead.
+    // A save reschedules an automatically scheduled work package, so the answer may hold dates other than those asked
+    // for; `throwUnlessApplied` reads which values the change altered actually came back.
     throwUnlessApplied(saved, input.changes, input.previous);
 
     return saved;
@@ -363,20 +240,19 @@ export function useWorkPackageDateChange(
   const onMutate = useCallback(async (input:WorkPackageDateChangeInput):Promise<DateChangeContext> => {
     const key = queryKeys.workPackage(input.workPackageId);
 
-    // Cancelled first: a read already in flight would otherwise settle after the
-    // optimistic write and put the old dates back before the answer arrives.
+    // Cancelled first, or a read already in flight settles after the optimistic write and puts the old dates back.
     await queryClient.cancelQueries({ queryKey: key });
 
     const snapshot = readableDocument(queryClient.getQueryData(key));
 
-    // The event can render where the user put it while the server decides. A
-    // document that is not cached is not invented here; the answer fills it in.
+    // The event renders where the user put it while the server decides; a document that is not cached is not invented
+    // here, and the answer fills it in.
     if (snapshot !== undefined) {
       queryClient.setQueryData(key, optimisticallyChanged(snapshot, input.changes));
     }
 
-    // The values the caller rendered travel with the write, so a failure the cache held no document for
-    // can still report what the work package is back at.
+    // The values the caller rendered travel with the write, so a failure the cache held no document for still reports
+    // what the work package is back at.
     return { key, snapshot, previous: input.previous };
   }, [queryClient]);
 
@@ -393,9 +269,8 @@ export function useWorkPackageDateChange(
       options.onSuccess?.(saved);
     },
     onError: (error, _input, context) => {
-      // Exactly the document the optimistic write replaced is put back. A view that renders the work
-      // package from its collection list had none cached, which is why the values the work package is
-      // back at are reported as well: the gesture itself is the caller's to undo.
+      // Exactly the document the optimistic write replaced is put back; a view rendering from its collection list had
+      // none cached, which is why the values it is back at are reported as well — undoing the gesture is the caller's.
       if (context?.snapshot !== undefined) {
         queryClient.setQueryData(context.key, context.snapshot);
       }
@@ -422,27 +297,19 @@ export function useWorkPackageDateChange(
       options.onError?.(error, message);
     },
     onSettled: (_saved, _error, input) => {
-      // The work package the change belongs to, and the collection family a
-      // calendar or planner list renders from, both describe the work package this
-      // path has just written.
       void queryClient.invalidateQueries({ queryKey: queryKeys.workPackage(input.workPackageId) });
       void queryClient.invalidateQueries({ queryKey: WORK_PACKAGES_FAMILY_KEY });
     },
-    // Explicit, even though the per-mount client already defaults to it: a refused
-    // or failed write is reported to the caller, never repeated behind its back.
+    // Explicit even though the per-mount client already defaults to it: a refused or failed write — 409, 422, network —
+    // is reported to the caller, never repeated behind its back.
     retry: false,
   });
 
   const { mutateAsync, isPending, reset: resetMutation } = mutation;
 
   /**
-   * Write one change.
-   *
-   * Resolves with the work package the API saved. Rejects with the typed failure
-   * once the cache has already been restored, so a caller may `catch`, put its own
-   * rendering back and show the message; this hook never swallows that rejection.
-   * A write the view's disconnect cancelled rejects with the transport's `AbortError`
-   * and reports nothing, which `isCancellation` is there to tell apart.
+   * Write one change, rejecting with the typed failure once the cache has been restored. A write the view's disconnect
+   * cancelled rejects with the transport's `AbortError` and reports nothing, which `isCancellation` tells apart.
    */
   const changeDates = useCallback(async (input:WorkPackageDateChangeInput):Promise<HalResourceShape> => {
     setFailure(EMPTY_FAILURE);
@@ -452,7 +319,6 @@ export function useWorkPackageDateChange(
     return saved;
   }, [mutateAsync]);
 
-  /** Forget the last failure, on both sides of the mutation. */
   const reset = useCallback(():void => {
     setFailure(EMPTY_FAILURE);
     resetMutation();
@@ -469,36 +335,24 @@ export function useWorkPackageDateChange(
   };
 }
 
-/**
- * The document the cache holds at a key, when there is one to read.
- *
- * The cache is untyped at runtime, so a value that is not an object — a primitive
- * or a list seeded by mistake — reads as absent rather than being read field by
- * field.
- */
+/** The document the cache holds at a key, when there is one: the cache is untyped at runtime, so a value that is not
+ * an object — a primitive or a list seeded by mistake — reads as absent rather than being read field by field. */
 function readableDocument(value:unknown):WorkPackageDocument|undefined {
   return isRecord(value) ? value : undefined;
 }
 
 /**
- * Whether a rejection is a cancellation rather than a failure.
- *
- * The transport rethrows a cancelled request untouched, so `AbortError` is the one name that tells a
- * write the view no longer wants apart from one the API refused. A caller reads it to leave a gesture
- * exactly where it is: nothing failed, the view that showed it is going away.
+ * Whether a rejection is a cancellation: the transport rethrows a cancelled request untouched, so `AbortError` tells a
+ * write the view no longer wants from one the API refused.
  */
 export function isCancellation(error:unknown):boolean {
   return (error as { name?:unknown }|null)?.name === 'AbortError';
 }
 
 /**
- * The values a change can make, read off a document.
- *
- * The dates, the duration and the milestone date are the document's own attributes, and the assignee is
- * the href it publishes — the `assignee` relation of a work package, or the object a collection element
- * carries at its top level. Only what the document states is returned: a value it says nothing about is
- * absent, and a cleared one stays `null`. Nothing is invented, so a caller can hand this document it
- * rendered and pass the result back as `previous`.
+ * The values a change can make, read off a document: the dates, the duration and the milestone date are its own
+ * attributes and the assignee the href it publishes. Only what the document states is returned, so a caller can pass
+ * the result back as `previous`.
  */
 export function changeValuesOf(document:unknown):WorkPackageChangeValues {
   if (!isRecord(document)) {
@@ -528,13 +382,8 @@ export function changeValuesOf(document:unknown):WorkPackageChangeValues {
   return values;
 }
 
-/**
- * The values the work package is back at after a failure.
- *
- * The restored document is the truth when the cache held one. When it held none there is nothing to
- * read, and the values the caller passed as `previous` — what it rendered before the gesture — are what
- * the work package is back at. `null` when neither exists.
- */
+/** The values the work package is back at: the restored document where the cache held one, the caller's `previous`
+ * where it held none, `null` when neither exists. */
 function revertedValuesOf(context:DateChangeContext|undefined):WorkPackageChangeValues|null {
   if (context?.snapshot !== undefined) {
     return changeValuesOf(context.snapshot);
@@ -544,12 +393,9 @@ function revertedValuesOf(context:DateChangeContext|undefined):WorkPackageChange
 }
 
 /**
- * The document with a change applied where a work package carries it.
- *
- * The dates, the duration and the milestone date are the document's own attributes. The assignee is a
- * relation, so it is written into `_links` beside the relations the document already publishes and never
- * at the top level, where a work package does not carry one. `undefined` is "not changed" and leaves the
- * document as it is; an explicit `null` clears the field it names.
+ * The document with a change applied where a work package carries it. The assignee is a relation, written into
+ * `_links` beside those the document publishes and never at the top level, where a work package has none; `undefined`
+ * is "not changed" and `null` clears the field.
  */
 function optimisticallyChanged(
   document:WorkPackageDocument,
@@ -567,14 +413,8 @@ function optimisticallyChanged(
   return changed;
 }
 
-/**
- * The attribute values that were actually changed.
- *
- * `undefined` means "not changed", so it is dropped rather than spread over the cached document, where
- * it would erase a value the view still renders. An explicit `null` is a change that clears a field and
- * is kept. The assignee is not an attribute of a work package: it is written into the document's
- * relations instead.
- */
+/** The attribute values that were actually changed: `undefined` is dropped rather than spread over the cached document,
+ * where it would erase a value the view still renders, and an explicit `null` is kept as the change that clears. */
 function changedAttributesOf(values:WorkPackageChangeValues):Record<string, unknown> {
   const attributes:Record<string, unknown> = {};
 
@@ -589,7 +429,6 @@ function changedAttributesOf(values:WorkPackageChangeValues):Record<string, unkn
   return attributes;
 }
 
-/** The field messages a failure carries: the API's own, or the form's refusal. */
 function fieldErrorsOf(error:DateChangeFailure):HalApiFieldError[] {
   if (error instanceof WorkPackageValidationError || isHalApiError(error)) {
     return [...error.errors];
@@ -598,27 +437,15 @@ function fieldErrorsOf(error:DateChangeFailure):HalApiFieldError[] {
   return [];
 }
 
-/**
- * The two messages a failure can fall back to, translated by the caller.
- *
- * Neither is written here: a failure the API worded carries its own message, and these stand in for
- * the ones it did not word — the generic internal-error key the Angular notification service uses, and
- * the header a change the API answered without applying is reported under.
- */
+/** The two translated messages a failure can fall back to, neither written here. */
 interface FailureMessages {
   generic:string;
   notApplied:string;
 }
 
 /**
- * The message to show for a failure.
- *
- * An API failure carries the API's own text. A refusal carries no single message, so the field
- * messages the form reported stand in for one. A change the API answered without applying is reported
- * under the save-path header with the values the answer did not carry, because the field messages of a
- * save that kept the old dates are empty and a permissions restriction is not what happened.
- * Anything else falls back to the same internal-error key the Angular notification service uses, so no
- * English text is written into this module and no translation key is added.
+ * The message to show for a failure: the API's own text where it worded one, else the field messages a refusal
+ * reported, else the save-path header for a change the API answered without applying, the internal-error key last.
  */
 function failureMessage(error:DateChangeFailure, messages:FailureMessages):string {
   if (error instanceof WorkPackageChangeNotAppliedError) {
@@ -637,24 +464,19 @@ function failureMessage(error:DateChangeFailure, messages:FailureMessages):strin
 }
 
 /**
- * The header a change the API answered without applying is shown under, and what was not applied.
- *
- * The values are the ones the answer did not carry, in the order a payload names them: the user is told
- * which of the fields they changed the server kept as they were. A change no value of which was left
- * out is reported under the header alone, so the message is never a colon with nothing after it.
+ * The header a change the API answered without applying is shown under, followed by the values the answer did not
+ * carry; the header alone when none was left out.
  */
 function notAppliedMessageOf(error:WorkPackageChangeNotAppliedError, header:string):string {
   return error.attributes.length > 0 ? `${header}\n${error.attributes.join(', ')}` : header;
 }
 
-/** The diagnostic a refusal carries: the messages the form reported. */
 function refusalDiagnosticOf(errors:HalApiFieldError[]):string {
   const messages = refusalMessagesOf(errors);
 
   return messages.length > 0 ? messages.join('\n') : 'The work package form refused the change.';
 }
 
-/** The diagnostic a change the API did not apply carries: the values it left as they were. */
 function notAppliedDiagnosticOf(attributes:string[]):string {
   return attributes.length > 0
     ? `The work package did not carry the change to ${attributes.join(', ')}.`
@@ -662,21 +484,8 @@ function notAppliedDiagnosticOf(attributes:string[]):string {
 }
 
 /**
- * The values a change altered that a document does not carry.
- *
- * This is the one rule both answers of the write are read by. Only what the change asked for is
- * compared — an attribute the change left out is not one the document has to carry, and none is
- * invented for it. A value the change did not alter is the server's to re-derive, so an answer may
- * state it differently or say nothing about it; `previous` is what tells the two apart, and without it
- * every value the change names is required back. Dates, the duration and the milestone date compare as
- * the strings the API publishes, where `null` is a field the change cleared and is carried by an answer
- * that states `null` or says nothing about it, and where a schedule the answer derived is the change
- * applied as long as it is not the one the work package held before — an automatically scheduled work
- * package is rescheduled by its predecessors and can hold no other date than the one it answers with.
- * An assignee compares as the href it names, read from the
- * `assignee` relation when the document publishes one and from the assignee object a collection
- * element carries at its top level otherwise; a cleared one is a relation that is absent or has a
- * `null` href.
+ * The values a change altered that a document does not carry, by the rule both answers of the write are read by: what
+ * the change asked for is compared, and `previous` tells an altered value from one the server may re-derive.
  */
 export function unappliedAttributesOf(
   document:unknown,
@@ -691,12 +500,8 @@ export function unappliedAttributesOf(
 }
 
 /**
- * Fail the change when the work package the API saved does not carry the values it altered.
- *
- * It is read off the answer to the patch and nowhere earlier: a form projection is the change accepted
- * under the schedule the server derives, so it states no more than the payload encoding the patch needs.
- * `previous` is the baseline the rule compares against: the values the caller rendered before the
- * gesture, so a value the gesture left where it was may come back re-derived.
+ * Fail the change when the work package the API saved does not carry the values it altered, read off the patch answer
+ * and nowhere earlier: a form projection states no more than the payload encoding the patch needs.
  */
 function throwUnlessApplied(
   document:unknown,
@@ -710,16 +515,14 @@ function throwUnlessApplied(
   }
 }
 
-/** Whether a document carries the value a change asked for under one attribute. */
 function carriesValue(
   document:Record<string, unknown>,
   attribute:ChangeAttribute,
   changes:WorkPackageChangeValues,
   previous:WorkPackageChangeValues|undefined,
 ):boolean {
-  // A value the change did not alter is not one the answer has to carry: the server may re-derive it.
-  // A value the change did alter has to come back as it was asked for, unless it is a schedule the
-  // server derives — see below.
+  // A value the change did not alter is the server's to re-derive; an altered one has to come back as it was asked
+  // for, unless it is a schedule the server derives.
   if (isUnchanged(attribute, changes, previous)) {
     return true;
   }
@@ -736,8 +539,7 @@ function carriesValue(
 
   const published = textOf(document[attribute]);
 
-  // A cleared field is carried by an answer that states `null` and equally by one that
-  // says nothing about it; a requested value is carried only by that same value.
+  // A cleared field is carried by an answer stating `null` or saying nothing; a requested value only by itself.
   if (requested === null) {
     return published === null || published === undefined;
   }
@@ -755,10 +557,9 @@ function carriesValue(
     return true;
   }
 
-  // A schedule the answer states as neither the value the change asked for nor the value the work package
-  // held is the server's own derivation of it — the dates an automatically scheduled work package can
-  // hold — so the change travelled: it is the previous value coming back that says the answer left the
-  // change where it was. An answer that states no schedule at all carries none.
+  // A schedule the answer states as neither the value asked for nor the value the work package held is the server's
+  // own derivation of it, so the change travelled; it is the previous value coming back that says the answer left the
+  // change where it was, and an answer stating no schedule at all carries none.
   const baseline = previous?.[attribute];
 
   return SCHEDULE_ATTRIBUTES.includes(attribute)
@@ -769,16 +570,10 @@ function carriesValue(
 }
 
 /**
- * Whether a value the change names is the one the caller already had, and so is not a change at all.
- *
- * A gesture names what it drew rather than only what it moved — resizing one end of an event names both
- * ends — and the server schedules a work package by its relations and its duration, so the end that
- * stayed put can come back on another date. What an answer must carry is the change, not the request.
- *
- * The comparison is the rule's own: two absences are the same state and an absence is never a date, and
- * an assignee is the resource its href names, an absolute and a relative address included. `previous`
- * states no baseline for an attribute when it is absent, when it has no such field, or when that field
- * is `undefined` — and then the requested value is required back, as it always was.
+ * Whether a value the change names is the one the caller already had, and so not a change at all: a gesture names what
+ * it drew rather than only what it moved, and the server schedules a work package by its relations and its duration, so
+ * the end that stayed put can come back on another date. What an answer must carry is the change, not the request.
+ * Two absences are the same state, and a `previous` absent for an attribute states no baseline, so the value is required.
  */
 function isUnchanged(
   attribute:ChangeAttribute,
@@ -801,7 +596,6 @@ function isUnchanged(
   return baseline !== undefined && baseline === changes[attribute];
 }
 
-/** Whether two requested assignees name the same resource; `null` is the cleared assignment. */
 function sameAssignee(
   requested:{ href:string|null }|null,
   previous:{ href:string|null }|null,
@@ -817,11 +611,8 @@ function sameAssignee(
 }
 
 /**
- * Whether a document carries the assignee a change asked for.
- *
- * A requested `null` is a cleared assignment, which an answer carries by publishing no relation or a
- * relation with no href. A requested href is compared with the one the document publishes, which the
- * API may write as an absolute address where the request carried the relative one its own links use.
+ * Whether a document carries the assignee a change asked for: a requested `null` by no relation or one with no href, a
+ * requested href by the published one, which the API may write absolute where the request carried the relative one.
  */
 function carriesAssignee(
   document:Record<string, unknown>,
@@ -842,11 +633,8 @@ function carriesAssignee(
 }
 
 /**
- * The assignee a document publishes, as an href.
- *
- * A work package carries the assignment as the `assignee` relation; a collection element carries the
- * same assignment as a top-level object, so that is read when no relation is published. `null` is an
- * assignee the document states has been cleared, `undefined` that it says nothing about one.
+ * The assignee a document publishes, as an href: the `assignee` relation of a work package, else the top-level object a
+ * collection element carries. `null` is a cleared assignment, `undefined` that it says nothing.
  */
 function assigneeHrefOf(document:Record<string, unknown>):string|null|undefined {
   const relation = isRecord(document._links) ? document._links.assignee : undefined;
@@ -869,11 +657,8 @@ function assigneeHrefOf(document:Record<string, unknown>):string|null|undefined 
 }
 
 /**
- * Whether two hrefs name the same resource.
- *
- * The API answers an absolute address where the request carried the relative one its own links
- * publish, or the other way round, so the comparison is between the paths the addresses end in: an
- * origin says where an API is served, never which resource an href names.
+ * Whether two hrefs name the same resource: the API answers an absolute address where the request carried the relative
+ * one, or the other way round, and an origin says where an API is served, never which resource an href names.
  */
 function sameResourcePath(requested:string, published:string):boolean {
   const left = pathOf(requested);
@@ -887,20 +672,17 @@ function pathOf(href:string):string {
   return href.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '');
 }
 
-/** A value a document publishes for one attribute: the string the API wrote, `null`, or absent. */
 function textOf(value:unknown):string|null|undefined {
   return typeof value === 'string' || value === null ? value : undefined;
 }
 
-/** The messages of a refusal that carry text, in the order the form wrote them. */
 function refusalMessagesOf(errors:HalApiFieldError[]):string[] {
   return errors
     .map((fieldError) => fieldError.message)
     .filter((message) => message.trim() !== '');
 }
 
-// A document to read by key. A list has no named fields, so it is not a record even
-// though `typeof` reports it as an object.
+// A document to read by key: a list has no named fields, so it is not a record even though `typeof` says it is an object.
 function isRecord(value:unknown):value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

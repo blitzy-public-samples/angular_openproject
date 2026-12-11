@@ -67,13 +67,13 @@ const IMAGE_SELECTOR = '.op-add-existing-pane--empty-state-image';
 /**
  * The only addresses a search may travel to: the work package collection, global and
  * project-scoped, which is what `workPackagesPath` builds. Every other address is a stray request
- * and fails the case that made it (AAP 0.10.1 constraint 6).
+ * and fails the case that made it.
  */
 const SEARCH_PATHS = ['/api/v3/work_packages', `/api/v3/projects/${PROJECT_ID}/work_packages`];
 
 /**
  * A string shaped like markup, carried by a subject and by a project name. It renders as text and
- * its handler never runs (AAP 0.11.4).
+ * its handler never runs.
  */
 const HOSTILE_TEXT = '<img src=x onerror="window.pwnedByAddExistingPane = true">';
 
@@ -289,7 +289,7 @@ describe('AddExistingPane', () => {
     vi.stubGlobal('publicAssetPath', ASSET_HOST);
 
     // The stub answers the work package collection only: an address the endpoint module does not
-    // produce is a stray request and fails the case that made it (AAP 0.10.1 constraint 6).
+    // produce is a stray request and fails the case that made it.
     respond = () => collectionOf([workPackageDocument(Number(INCLUDED_ID), 'Task 2')]);
 
     fetchMock = vi.fn((input:RequestInfo | URL) => {
@@ -333,8 +333,8 @@ describe('AddExistingPane', () => {
 
       const input = container.querySelector(SEARCH_INPUT_SELECTOR);
       expect(input).toHaveAttribute('type', 'search');
-      // The field's own identity: it carries no `<label>`, so the audit the migrated pages are held
-      // to wants an id and a name on it rather than a label that points at nothing.
+      // The field carries no `<label>`, so its id and name are what name it for assistive technology;
+      // the id sits on the input rather than on the wrapper the selector finds.
       expect(input).toHaveAttribute('id', 'op-add-existing-pane--search');
       expect(input).toHaveAttribute('name', 'op-add-existing-pane--search');
       expect(input).toHaveAttribute('placeholder', 't:js.team_planner.quick_add.search_placeholder');
@@ -477,6 +477,31 @@ describe('AddExistingPane', () => {
         .toHaveAttribute('href', expect.stringContaining(`/work_packages/${INCLUDED_ID}`));
       expect(card.querySelector("[data-test-selector='op-wp-single-card--details-button']")).not.toBeNull();
       expect(pane.container.querySelector(EMPTY_STATE_SELECTOR)).toBeNull();
+    });
+
+    it.each<[string, string]>([
+      [INCLUDED_ID, `/openproject/work_packages/${INCLUDED_ID}`],
+      ['a/b', '/openproject/work_packages/a%2Fb'],
+    ])('links a card to the one path segment its id names: %s', async (workPackageId, expectedHref) => {
+      // The base path a subdirectory deployment publishes, so the address is read whole rather than
+      // from its trailing segment.
+      vi.stubGlobal('appBasePath', '/openproject');
+      respond = () => collectionOf([{ ...workPackageDocument(Number(INCLUDED_ID), 'Task 2'), id: workPackageId }]);
+
+      const pane = renderPane();
+      pane.search(SEARCH_TERM);
+
+      const anchor = await waitFor(() => {
+        const found = pane.container.querySelector('.__ui-state-link.op-wp-single-card--content-id');
+
+        if (found === null) {
+          throw new Error('The pane rendered no work package link for the result the API returned.');
+        }
+
+        return found as HTMLElement;
+      }, { timeout: SETTLE_TIMEOUT });
+
+      expect(anchor).toHaveAttribute('href', expectedHref);
     });
 
     it('renders a card for every work package the search returned', async () => {

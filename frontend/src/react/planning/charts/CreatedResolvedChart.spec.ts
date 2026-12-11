@@ -55,11 +55,11 @@ const ZONE = 'UTC';
 // asserts which key was read and how its values were filled into it, never a sentence of a locale
 // file. The two utterance templates are the generic pair this chart composes its description from,
 // the created-resolved payload holding no wording of its own for it.
-const Y_AXIS_TITLE = 'Work packages';
-const NON_WORKING_LABEL = 'Non-working day';
-const NO_DATA_TITLE = 'No data';
-const DAY_TEMPLATE = 'Day {{day}}: {{values}}';
-const VALUE_TEMPLATE = '{{label}}: {{value}}';
+const Y_AXIS_TITLE = 'the y-axis reading';
+const NON_WORKING_LABEL = 'the non-working label';
+const NO_DATA_TITLE = 'the no-data title';
+const DAY_TEMPLATE = 'the day {{day}}, holding {{values}}';
+const VALUE_TEMPLATE = 'the reading {{value}} of {{label}}';
 
 // The two utterance keys the description is composed of: the value a series closed a day at, and the
 // day that groups the values. A case asserts the keys and the options they were filled with rather
@@ -444,8 +444,8 @@ describe('a payload the chart can draw', () => {
     expect(legendLabelsOf(chartOf(container)).map((label) => label.fillStyle)).toEqual([PALE_RED, PALE_GREEN]);
   });
 
-  // A work package is atomic. A sprint holding one of them used to be drawn against an axis offering
-  // 0.2 and 0.4 of it, because chart.js fits its steps to the range it is given.
+  // A work package is atomic, so the axis must offer no partial unit. A payload holding a single point
+  // at 1 is the range chart.js would fit fractional steps into, and every tick it draws is still whole.
   it('labels the axis in whole work packages', () => {
     const { container } = renderWith([created([point(1)])]);
     const labels = chartOf(container).scales.y.ticks.map((tick) => tick.value);

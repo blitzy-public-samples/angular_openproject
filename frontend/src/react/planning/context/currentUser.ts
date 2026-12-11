@@ -37,17 +37,9 @@ function currentUserMeta():HTMLMetaElement|null {
 }
 
 /**
- * Read the user the server rendered into the page head.
- *
- * The values come from `meta[name="current_user"]`, which Rails writes on every
- * page, and are read per call rather than cached, so a Turbo visit sees the head
- * of the page it replaced the body of.
- *
- * A page without that tag yields an anonymous, logged-out user instead of an
- * error, because a missing context must degrade the view rather than blank it.
- *
- * The user is for display only. Permissions, enterprise gating and scoping stay
- * with Rails, so nothing may decide one of them from this value.
+ * The user Rails rendered into the page head, for display only: permissions, enterprise gating and scoping
+ * stay with Rails. Read per call rather than cached, so a Turbo visit reads the head of the page it has just
+ * rendered; a page without the tag yields an anonymous, logged-out user rather than an error.
  */
 export function readCurrentUser():CurrentUser {
   const element = currentUserMeta();

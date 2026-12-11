@@ -42,10 +42,8 @@ export interface ToastMessage {
 }
 
 /**
- * The reporting interface a planning view uses, reached through {@link useToast}.
- *
- * The message text is always the API's own wording: the views report what a request
- * returned and never compose a sentence of their own.
+ * The reporting interface a planning view uses. Message text is always the API's own wording: a view reports
+ * what a request returned and never composes a sentence of its own.
  */
 export interface ToastApi {
   show(message:string, type:ToastType):void;
@@ -54,14 +52,9 @@ export interface ToastApi {
   /** A refusal, with the field messages the API returned alongside its headline. */
   showError(message:string, fieldErrors?:string[]):void;
 
-  /**
-   * A notice: a message the user has to read but nothing failed.
-   *
-   * This is the Angular toaster's `addNotice`, which renders `.op-toast.-info`.
-   */
+  /** A notice: a message the user has to read although nothing failed. */
   showNotice(message:string):void;
 
-  /** A rejection of any shape, mapped to the API message or to `fallback`. */
   showApiError(error:unknown, fallback?:string):void;
   dismiss(id:number):void;
 }
@@ -70,18 +63,11 @@ export interface ToastProviderProps {
   children:ReactNode;
 }
 
-/**
- * The close glyph, copied from the installed `@openproject/octicons-angular` `xIconData`
- * so a toast carries the same icon the Angular toaster renders, without importing Angular.
- */
+/** The close glyph, copied from `@openproject/octicons-angular`'s `xIconData` rather than imported from it. */
 const CLOSE_ICON_VIEW_BOX = '0 0 16 16';
 const CLOSE_ICON_PATH = 'M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.75.75 0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.75.75 0 0 1-.734-.215L8 9.06l-3.22 3.22a.75.75 0 0 1-1.042-.018.75.75 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06';
 
-/**
- * The size and alignment the Angular icon carries at `size="small"` (16px). Sizing a
- * decorative glyph through CSS rather than through width and height attributes keeps
- * the visual result identical to the markup the feature specs describe today.
- */
+/** The size and alignment the Angular icon carries at `size="small"` (16px), applied through CSS. */
 const CLOSE_ICON_STYLE:CSSProperties = {
   display: 'inline-block',
   verticalAlign: 'text-bottom',
@@ -91,49 +77,38 @@ const CLOSE_ICON_STYLE:CSSProperties = {
 };
 
 /**
- * How long a success toast stands before it takes itself off the page, the delay the Angular
- * toaster's `add` passes to its own timer.
- *
- * That toaster dismisses a success only when the `autoHidePopups` user preference is on, and its
- * default is on. The preference is served by `GET /api/v3/configuration`, an endpoint the planning
- * views' endpoint inventory does not include, so this constant stands in for the preference's
- * default: auto-hide on, five seconds. A user who turned the preference off therefore still sees a
- * success dismiss itself here, which is the one difference the port accepts.
+ * How long a success toast stands before it takes itself off the page: the delay the Angular toaster's `add`
+ * passes to its own timer. That timer runs only while the `autoHidePopups` user preference is on, and the
+ * preference is served by `GET /api/v3/configuration`, an endpoint the planning views do not call, so this
+ * constant stands in for the preference's on-by-default value. A user who turned the preference off still
+ * sees a success dismiss itself here, which is the one accepted difference from the Angular toaster.
  */
 const AUTO_DISMISS_MS = 5000;
 
 /**
- * The toast types a new toast takes off the page: the Angular toaster's `removeOnAdd` list.
- *
- * Its list also holds `loading`, which the toaster raises while a request runs. This port reports a
- * request through its outcome alone and never raises one, so the two types here are the ones that
- * can actually stand. An `info` notice stacks instead of replacing: it reports a standing condition
- * rather than the outcome of one action, so it has nothing to supersede.
+ * The toast types a new toast takes off the page: the Angular toaster's `removeOnAdd` list, without
+ * `loading`, which that toaster raises while a request runs and this provider never raises. An `info` notice
+ * stacks instead of being replaced, since it reports a standing condition, not the outcome of one action.
  */
 const REPLACED_ON_ADD:readonly ToastType[] = ['success', 'error'];
 
 const ToastContext = createContext<ToastApi | null>(null);
 
 /**
- * Holds the toasts of one mounted planning view and reports them through the markup the
- * server-rendered pages already carry, so a feature spec finds a message where it always has.
- *
- * The provider keeps the messages in component state only: nothing is persisted, nothing is
- * logged, and a message cannot outlive the view that reported it. A success dismisses itself after
- * {@link AUTO_DISMISS_MS}, while an error and a notice stay until the user closes them — which is
- * what the Angular toaster does.
+ * Holds the toasts of one mounted planning view in state only — nothing is persisted or logged and no message
+ * outlives the view — and reports them through the markup the server-rendered pages carry, so a feature spec
+ * finds a message where it always has.
  */
 export function ToastProvider({ children }:ToastProviderProps):ReactElement {
   const { t } = useI18n();
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const nextId = useRef(0);
-  // The pending auto-dismiss of each success toast, held by the id of the toast it removes, so that
-  // whichever of the three paths ends that toast — the timer, the close control or a later push —
-  // clears the same timer.
+  // The pending auto-dismiss of each success toast, keyed by the id of the toast it removes, so the timer,
+  // the close control and a later push all clear the same timer.
   const dismissTimers = useRef(new Map<number, number>());
 
-  // A mount releases every timer it scheduled, so a view that goes away leaves nothing that could
-  // fire into a tree that is no longer mounted.
+  // Releases every timer this mount scheduled, so a view that goes away leaves nothing to fire into a tree
+  // that is no longer mounted.
   useEffect(() => {
     const timers = dismissTimers.current;
 
@@ -165,10 +140,9 @@ export function ToastProvider({ children }:ToastProviderProps):ReactElement {
         id: nextId.current, type, message, fieldErrors,
       };
 
-    // A new toast replaces the standing ones of the categories the Angular toaster clears, rather
-    // than only those of its own type, so a success reports the action that resolved a failure
-    // instead of leaving the failure beneath it. Only a success is ever scheduled, and a new toast
-    // takes every standing success off the page, so every pending timer belongs to a toast this
+    // A new toast replaces the standing ones of the categories the toaster clears, so a success reports the
+    // action that resolved a failure instead of leaving the failure beneath it. Only a success is ever
+    // scheduled and every push removes the standing successes, so every pending timer belongs to a toast this
     // push removes: they are all cancelled before the next list is set.
     dismissTimers.current.forEach((timer) => window.clearTimeout(timer));
     dismissTimers.current.clear();
@@ -201,9 +175,8 @@ export function ToastProvider({ children }:ToastProviderProps):ReactElement {
   const showApiError = useCallback((error:unknown, fallback = ''):void => {
     const message = messageFor(error, fallback);
 
-    // A single HAL error reports its own headline again as a field message, while the Angular
-    // toaster listed only the additional messages of a multiple error. Dropping the entries that
-    // repeat the headline keeps the banner showing each distinct message exactly once.
+    // A single HAL error's field message is the headline itself — only the attribute comes from its `details`
+    // relation — and the page must print that message once, so the entries repeating it are dropped.
     const fieldErrors = isHalApiError(error)
       ? error.errors
         .map((fieldError) => fieldError.message)
@@ -248,10 +221,8 @@ export function ToastProvider({ children }:ToastProviderProps):ReactElement {
 }
 
 /**
- * The reporting interface of the surrounding {@link ToastProvider}.
- *
- * Called outside one it throws: a no-op would swallow the message and hide the missing
- * provider behind a failure nobody can see.
+ * Called outside a {@link ToastProvider} it throws rather than swallowing the message, which a no-op would
+ * hide behind a missing provider.
  */
 export function useToast():ToastApi {
   const api = useContext(ToastContext);
@@ -270,12 +241,10 @@ interface ToastItemProps {
 }
 
 /**
- * One toast, in the markup the recorded feature specs select on: `.op-toast` with its `-success`,
- * `-error` or `-info` modifier, the content region that announces the message, the field messages of a
- * refusal, and a close control that removes the node instead of hiding it.
- *
- * The message and every field message are rendered as text children, so an API or user supplied
- * value that looks like markup stays literal.
+ * One toast, in the markup the Rails feature specs select on: `.op-toast` with its `-success`, `-error` or
+ * `-info` modifier, the content region that announces the message, the field messages of a refusal and a
+ * close control that removes the node rather than hiding it. Message and field messages render as text
+ * children, so a value that looks like markup stays literal.
  */
 function ToastItem({ toast, closeLabel, onDismiss }:ToastItemProps):ReactElement {
   const fieldErrors = toast.type === 'error' ? toast.fieldErrors ?? [] : [];
@@ -295,8 +264,7 @@ function ToastItem({ toast, closeLabel, onDismiss }:ToastItemProps):ReactElement
             )
             : null}
         </div>
-        {/* Both `title` and `aria-label` are set because the specs close a toast either through
-            its `.op-toast--close` hook or through the localised label as the button's name. */}
+        {/* `title` and `aria-label` both carry the label: the specs close a toast through either. */}
         <button
           type="button"
           className="spot-link op-toast--close"

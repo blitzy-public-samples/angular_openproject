@@ -82,7 +82,7 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
     expect(element["data-query-id"]).to eq saved_query.id.to_s.to_json
     expect(element["class"]).to include("op-react-component")
 
-    expect_toolbar_titled(saved_query.name)
+    calendar.expect_title(saved_query.name)
 
     # Added by the element on connect, as the Angular entry point used to add it.
     expect(page).to have_css("body.router--calendar")
@@ -239,27 +239,6 @@ RSpec.describe "React calendar end to end", :js, :selenium, with_settings: { sta
     expect(page).to have_css("op-react-calendar-view[data-controller='react--calendar']", wait: 20)
     expect(page).to have_css(".fc-day[data-date='#{friday.iso8601}'] .fc-daygrid-day-frame", wait: 20)
     expect(page).to have_css(".fc-event", text: work_package.subject, wait: 20)
-  end
-
-  # The toolbar titles the page with the stored query's name. The page shows it in one of two ways: the field
-  # the view is renamed in, or the plain label it keeps for a caller the query's own update action is withheld
-  # from. Both are the same title, so the name is read from whichever the page rendered rather than from one
-  # branch -- which one appears also changes once the query document has answered, because the chrome renders
-  # the label only while the view is not editable and the field once it is. That is what makes the title
-  # arrive later than the calendar itself, so it is given the same budget as every assertion around it.
-  #
-  # `Pages::Calendar#expect_title` cannot be the oracle here: it asserts `.editable-toolbar-title--fixed`
-  # alone, so it would fail on the page that renders the field instead.
-  def expect_toolbar_titled(name)
-    page.document.synchronize(20) do
-      title = page.first(".editable-toolbar-title--fixed, input[name='editable-toolbar-title']", visible: :all)
-      raise Capybara::ExpectationNotMet, "The toolbar renders no title" if title.nil?
-
-      shown = title[:value] || title.text
-      unless shown.strip == name
-        raise Capybara::ExpectationNotMet, "The toolbar title reads #{shown.strip.inspect}, not #{name.inspect}"
-      end
-    end
   end
 
   # Registers the probes every example reads, as a script the browser runs in each new document before that

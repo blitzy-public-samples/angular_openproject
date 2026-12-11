@@ -131,20 +131,19 @@ RSpec.describe Recaptcha::RequestController, "perform" do # rubocop:disable RSpe
         )
       end
 
-      it "renders the recaptcha gem's bootstrap script and the page's own callback definition" do
+      it "renders no inline captcha script while the gem's bootstrap keeps its nonce" do
+        expect(response.body).not_to include("function submitRecaptchaForm")
         expect(response.body).not_to include("function submitTurnstileForm")
         expect(response.body).not_to include("window.onloadTurnstileCallback")
-        # A v3 page carries two src-less scripts, and both are admitted by this response's nonce. The gem
-        # renders one of them itself (grecaptcha.execute().then(...) -> submitRecaptchaForm(id, token)) and
-        # starts it while the page is parsed, which is why recaptcha_v3 keeps its nonce. The page renders the
-        # other, which defines submitRecaptchaForm: the gem calls that name as soon as the vendor hands back a
-        # token, and the controller that installs the same name is fetched on demand, so the name has to be in
-        # the page for a token that arrives before the controller connects.
-        expect(inline_scripts.size).to eq(2)
-        expect(inline_scripts.to_a.pluck(:nonce)).to all(eq(request_nonce))
-        texts = inline_scripts.map(&:text)
-        expect(texts.count { |text| text.include?("executeRecaptchaForLogin") }).to eq(1)
-        expect(texts.count { |text| text.include?("function submitRecaptchaForm") }).to eq(1)
+        # The one src-less script a v3 page carries is the recaptcha gem's own bootstrap, which the widget
+        # renders for itself and which this response's nonce admits because www.recaptcha.net is never a
+        # script-src source. It calls submitRecaptchaForm by name; that callback is installed by the
+        # recaptcha--perform controller, which owns the name alone.
+        expect(inline_scripts.size).to eq(1)
+        bootstrap = inline_scripts.first
+        expect(bootstrap[:nonce]).to eq(request_nonce)
+        expect(bootstrap.text).to include("executeRecaptchaForLogin")
+        expect(inline_scripts.map(&:text).count { |text| text.include?("function submitRecaptchaForm") }).to eq(0)
       end
     end
 

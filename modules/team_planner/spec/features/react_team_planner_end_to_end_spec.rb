@@ -53,7 +53,7 @@ RSpec.describe "Team planner (React custom element)",
   # The add-existing drop below lands in the lane that draws first, which is this user's, so this user has
   # to be assignable in their own right: without `work_package_assigned` the server refuses the update and
   # the planner rolls the dropped event back.
-  let!(:other_user) do
+  shared_let(:other_user) do
     create(:user,
            firstname: "Bernd",
            member_with_permissions: { project => %w[view_work_packages view_team_planner work_package_assigned] })
@@ -211,8 +211,8 @@ RSpec.describe "Team planner (React custom element)",
       expect(page).to have_css(".fc-timeline-lane.fc-resource", count: 2)
 
       # The whole proof runs against the saved two-assignee query: it is saved and reloaded first, so the
-      # drag, the persisted record and the reload after it all describe the query the plan specifies
-      # rather than an unsaved working copy.
+      # drag, the persisted record and the reload after it all describe a stored query rather than an
+      # unsaved working copy.
       team_planner.save_as "React team planner"
       team_planner.wait_for_loaded
 
@@ -277,7 +277,7 @@ RSpec.describe "Team planner (React custom element)",
   # The `.fc-icon-chevron-left` and `.fc-icon-chevron-right` spans of the header toolbar are excluded rather
   # than their rule being skipped, so `role-img-alt` keeps guarding everything this work composes: FullCalendar
   # emits them as `<span role="img">` with no label inside a button that carries its own `title`, and the Angular
-  # planner asks for the same `prev,next` buttons, so the markup is the widget's and predates this migration.
+  # planner asks for the same `prev,next` buttons, so the markup is the widget's own and is not changed by this work.
   it "passes the axe accessibility check" do
     team_planner.visit!
     team_planner.wait_for_loaded

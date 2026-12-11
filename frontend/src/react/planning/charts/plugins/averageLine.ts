@@ -36,7 +36,7 @@ export interface AverageLinePluginOptions {
 }
 
 declare module 'chart.js' {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- declaration merging needs the type parameter to match chart.js's declaration
   interface PluginOptionsByType<TType extends ChartType> {
     averageLine:AverageLinePluginOptions;
   }

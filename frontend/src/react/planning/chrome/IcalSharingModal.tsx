@@ -53,6 +53,10 @@ const TOKEN_NAME_INPUT_ID = 'ical-sharing-token-name';
 const TOKEN_NAME_DESCRIPTION_ID = 'ical-sharing-token-name-description';
 const TOKEN_NAME_ERROR_ID = 'ical-sharing-token-name-error';
 
+/** The field showing the address the API minted, and the slot a copy the browser refused reports in. */
+const SHARING_URL_INPUT_ID = 'ical-sharing-url';
+const SHARING_URL_ERROR_ID = 'ical-sharing-url-error';
+
 /**
  * The description's anchor markup. The locale source wraps "access tokens" in an `<a>`, and the
  * replaced modal injected that markup as HTML. Nothing here injects markup, so the tag is
@@ -60,6 +64,18 @@ const TOKEN_NAME_ERROR_ID = 'ical-sharing-token-name-error';
  * placeholder sits inside the tag, so it leaves with it and needs no value.
  */
 const MARKUP_TAG = /<[^>]*>/g;
+
+/**
+ * The address the query's `icalUrl` action minted, with the name the token was created under.
+ *
+ * The address is a bearer credential for this query's calendar feed, held in component state for the
+ * dialog's lifetime only — never stored, never logged. It is also what a repeated copy hands to the
+ * clipboard, so a copy the browser refuses never costs the API a second token.
+ */
+interface MintedSharing {
+  href:string;
+  name:string;
+}
 
 export interface IcalSharingModalProps {
   open:boolean;
@@ -77,6 +93,10 @@ export interface IcalSharingModalProps {
  * only renders the dialog it is told to open and performs that single write. The token name and
  * the sharing URL live in component state for the dialog's lifetime and are dropped when it
  * closes: neither reaches storage, a cookie, a module variable or a log.
+ *
+ * A clipboard the browser refuses to write to leaves the dialog open, holding the address it minted,
+ * so the failure is reported beside that address inside the dialog and disappears with it, and the
+ * copy can be offered again without the API minting a second token.
  */
 export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps):ReactElement | null {
   const { t } = useI18n();
@@ -86,6 +106,10 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [focused, setFocused] = useState(false);
+  /** The address the dialog minted, from the API's answer until the dialog closes. */
+  const [minted, setMinted] = useState<MintedSharing | null>(null);
+  /** Whether the clipboard refused the last copy of that address, which the dialog reports in place. */
+  const [copyRefused, setCopyRefused] = useState(false);
 
   /** The id of the request whose answer may still be applied; older ones are discarded. */
   const requestId = useRef(0);
@@ -110,6 +134,8 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
     setFieldError(null);
     setFocused(false);
     setBusy(false);
+    setMinted(null);
+    setCopyRefused(false);
   }, [open]);
 
   // An unmount is the same boundary: the request is cancelled and its answer discarded.
@@ -147,30 +173,43 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
    * The clipboard is the browser's own, through `navigator.clipboard` — the call the replaced dialog and the
    * rest of this tree make. One `try` with an `await` inside covers every way it can refuse: a browser
    * publishing no clipboard at all, one whose `writeText` throws before it returns a promise, and one whose
-   * write rejects. A refused copy is reported with the address itself, the fallback the replaced
-   * implementation showed, so the subscription can still be completed by hand — and it is never a reason to
-   * keep the dialog open, because the token it names exists either way.
+   * write rejects.
+   *
+   * A copy the browser refuses closes nothing: the address is a bearer credential for this query's calendar
+   * feed, so it stays in the dialog that holds it for the dialog's lifetime and is reported there, beside
+   * itself, where the user can select it and a copy can be attempted again. It is never raised as a
+   * notification, which outlives the dialog and is what a screenshot or a client-side error reporter
+   * captures. A copy the browser accepts reports the token's name and closes, as it always has.
    */
-  const copyToClipboard = async(href:string, name:string):Promise<void> => {
+  const copyMintedAddress = async(address:MintedSharing):Promise<void> => {
     try {
-      await navigator.clipboard.writeText(href);
-      toast.showSuccess(t('js.ical_sharing_modal.success_message', { name }));
+      await navigator.clipboard.writeText(address.href);
     } catch {
-      toast.showError(t('js.clipboard.browser_error', { content: href }));
+      inFlight.current = false;
+      setBusy(false);
+      setCopyRefused(true);
+      return;
     }
+
+    inFlight.current = false;
+    setBusy(false);
+    toast.showSuccess(t('js.ical_sharing_modal.success_message', { name: address.name }));
+    onClose();
   };
 
   /**
-   * Copy the address the API minted, then close.
-   *
-   * The copy is issued and the dialog closed at once, as the replaced dialog did: the clipboard's answer
-   * arrives afterwards and is only reported, so nothing about the copy can leave the dialog standing on a
-   * subscription the API has already created.
+   * Copy the address the dialog already holds, which is what its primary action does once the API has
+   * answered: a second attempt hands the browser the same address and never asks for another token, so a
+   * refusal cannot create a second subscription. One attempt runs at a time, as one mint does.
    */
-  const copyUrlAndClose = (href:string, name:string):void => {
-    void copyToClipboard(href, name);
+  const copyMintedAgain = (address:MintedSharing):void => {
+    if (inFlight.current) {
+      return;
+    }
 
-    onClose();
+    inFlight.current = true;
+    setBusy(true);
+    void copyMintedAddress(address);
   };
 
   const generateAndCopy = async():Promise<void> => {
@@ -200,7 +239,13 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
         return;
       }
 
-      copyUrlAndClose(sharingHref(response), submittedName);
+      // The address the dialog now holds: what a repeated copy reads, and what a refused copy leaves on
+      // screen for the user to select. It reaches no other place.
+      const address:MintedSharing = { href: sharingHref(response), name: submittedName };
+
+      setMinted(address);
+
+      await copyMintedAddress(address);
     } catch (error) {
       if (requestId.current !== sequence) {
         return;
@@ -218,7 +263,13 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
 
   const handleSubmit = (event:FormEvent<HTMLFormElement>):void => {
     event.preventDefault();
-    void generateAndCopy();
+
+    if (minted === null) {
+      void generateAndCopy();
+      return;
+    }
+
+    copyMintedAgain(minted);
   };
 
   const handleKeyDown = (event:KeyboardEvent<HTMLFormElement>):void => {
@@ -311,6 +362,40 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
                 </div>
               )}
           </div>
+
+          {/* The address the dialog minted, shown only while it holds one: a copy the browser refused
+              leaves it here, in a field the user can select and copy by hand, with the failure reported
+              beside it. Both are rendered inside the dialog rather than as a notification, so they
+              disappear with it, and the failure reuses the clipboard key this tree already reads because
+              no translation key is added. */}
+          {minted === null
+            ? null
+            : (
+              <div className="spot-form-field">
+                <label className="spot-form-field--label" htmlFor={SHARING_URL_INPUT_ID}>
+                  {t('js.ical_sharing_modal.copy_url_label')}
+                </label>
+                <div className="spot-text-field">
+                  <input
+                    id={SHARING_URL_INPUT_ID}
+                    className="spot-text-field--input"
+                    type="text"
+                    value={minted.href}
+                    readOnly
+                    aria-describedby={copyRefused ? SHARING_URL_ERROR_ID : undefined}
+                  />
+                </div>
+                {copyRefused
+                  ? (
+                    <div className="spot-form-field--errors" id={SHARING_URL_ERROR_ID}>
+                      <div className="spot-form-field--error">
+                        {t('js.clipboard.browser_error', { content: minted.href })}
+                      </div>
+                    </div>
+                  )
+                  : null}
+              </div>
+            )}
         </div>
 
         <div className="spot-action-bar">
@@ -322,8 +407,8 @@ export function IcalSharingModal({ open, query, onClose }:IcalSharingModalProps)
             >
               {t('js.button_cancel')}
             </button>
-            {/* Disabled only while a request is in flight: an empty name must reach the server so
-                that its own "Name is mandatory" is what the user reads. */}
+            {/* Disabled only while a request or a copy is in flight: an empty name must reach the
+                server so that its own "Name is mandatory" is what the user reads. */}
             <button
               type="submit"
               className="button button_no-margin -primary -with-icon icon-copy spot-action-bar--action"

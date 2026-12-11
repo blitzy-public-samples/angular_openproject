@@ -35,7 +35,7 @@
  * words, and that the page keeps nothing of its own — no storage, no cookie, no markup built from data.
  *
  * The network is stubbed at the transport, so the address families the page may reach are the closed set
- * the endpoint builders produce: a request to any other address fails the case that made it (AAP 0.10.2).
+ * the endpoint builders produce: a request to any other address fails the case that made it.
  * Everything else — the query client, the page context, the toast provider — is the real thing.
  *
  * The calendar area is replaced by a stand-in wherever the chrome is what is being read, and the real
@@ -117,7 +117,7 @@ const CALENDAR_VIEW = 'dayGridMonth';
  * The address families this page may reach, each produced by the builder that owns it.
  *
  * No address in this file is written as a literal: a builder that moved would move the stub with it,
- * and an address the page invented would fail the stub instead of passing quietly (AAP 0.10.2).
+ * and an address the page invented would fail the stub instead of passing quietly.
  */
 const QUERY_REQUEST_PREFIX = queryPath(QUERY_ID);
 const QUERIES_REQUEST_PREFIX = `${API_V3_BASE}/queries`;
@@ -185,18 +185,18 @@ const PROJECT_FILTER_ROW_SELECTOR = '#filter_project';
 const STATUS_FILTER_ROW_SELECTOR = '#filter_status';
 const ADD_FILTER_ROW_SELECTOR = '.advanced-filters--add-filter';
 
-/** The rows of the loading placeholder, which is how AAP 0.12.1's loading state is read. */
+/** The rows of the loading placeholder, which is how the loading state is read. */
 const SKELETON_BOX_SELECTOR = '.SkeletonBox';
 
 /** The fallback a render-time exception would show in place of the view. A refusal must never produce it. */
 const ERROR_FALLBACK_SELECTOR = '.op-planning-error';
 
-/** Settings that do not parse, which the page has to treat as absent rather than throw on (AAP 0.12.1). */
+/** Settings that do not parse, which the page has to treat as absent rather than throw on. */
 const MALFORMED_QUERY_PROPS = '%7Bnot-json';
 
 /**
  * Markup arriving as data: a project name as the API may carry one. It has to stay text, so the `img` it
- * describes is never created and the handler it names never runs (AAP 0.11.4, 0.9.2 test 20).
+ * describes is never created and the handler it names never runs.
  */
 const HOSTILE_TEXT = '<img src=x onerror=window.__pwned=true>';
 
@@ -535,7 +535,7 @@ function StubCalendarArea(props:CalendarAreaProps) {
 /**
  * Answers the query load, the form the filter panel reads its schemas from and the projects collection the
  * project include reads — and, when a case supplies them, the two requests a save makes — and rejects any
- * other address instead of letting it pass quietly: the page's endpoint set is closed (AAP 0.10.2).
+ * other address instead of letting it pass quietly: the page's endpoint set is closed.
  */
 function stubApi(options?:{
   queryDocument?:unknown;
@@ -1057,6 +1057,22 @@ describe('CalendarView', () => {
       expect(currentCrumb(container)).not.toBe('');
     });
 
+    it('encodes the project identifier in both of the project crumbs it links', () => {
+      stubApi();
+
+      // An identifier holding characters a path segment may not carry: both crumbs have to keep it inside the
+      // one segment, as every builder in `api/endpoints.ts` and the planner's own project link do.
+      const identifier = 'demo project/x?y';
+      const encoded = encodeURIComponent(identifier);
+      const container = renderCalendar({ calendar: StubCalendarArea }, {
+        ...PROJECT_CONTEXT,
+        project: { id: PROJECT_ID, identifier, name: PROJECT_NAME },
+      });
+
+      expect(breadcrumbs(container).map((crumb) => crumb.getAttribute('href')))
+        .toEqual([`/projects/${encoded}`, `/projects/${encoded}/calendars`, '#']);
+    });
+
     it('keeps only the page itself on a global, project-less page', async () => {
       stubApi();
       goTo(`/calendars/${QUERY_ID}`);
@@ -1408,8 +1424,7 @@ describe('CalendarView', () => {
       expect(pushSpy).toHaveBeenCalledTimes(1);
 
       // The filter that failed keeps its row: the panel holds the edit it reported until a document the
-      // edit was not made against replaces it (AAP 0.12.2, "the filter container shows the filter that
-      // failed").
+      // edit was not made against replaces it.
       expect(container.querySelector(`#filter_${EDITABLE_FILTER}`)).not.toBeNull();
     });
   });
@@ -1500,11 +1515,21 @@ describe('CalendarView', () => {
     });
 
     it('follows the copy a "Save as" created, in place of the calendar it was saved from', async () => {
-      stubApi({ saveForm: CREATE_FORM_DOCUMENT, saveWrite: COPY_QUERY_DOCUMENT });
+      // The document of a caller who owns the calendar: `updateImmediately` is what the settings menu reads to
+      // offer Save as at all, and the same relation is what makes the toolbar title the field read below. The
+      // copy it creates is read from `saveWrite`, so that one stays the plain stored document.
+      stubApi({
+        queryDocument: QUERY_DOCUMENT_WITH_IMMEDIATE_UPDATE,
+        saveForm: CREATE_FORM_DOCUMENT,
+        saveWrite: COPY_QUERY_DOCUMENT,
+      });
 
       const container = renderCalendar({ calendar: StubCalendarArea });
 
-      await waitUntil(() => titleOf(container) === QUERY_NAME, 'the stored query');
+      await waitUntil(
+        () => container.querySelector<HTMLInputElement>(INPUT_TITLE_SELECTOR)?.value === QUERY_NAME,
+        'the stored query',
+      );
 
       fireEvent.click(requireElement(
         container.querySelector<HTMLElement>(`#${SETTINGS_BUTTON_ID}`),
@@ -1803,7 +1828,7 @@ describe('CalendarView', () => {
       );
 
       // The id the attribute named was asked for once, and the address it was written into is given back:
-      // an address naming a query the API does not have is not one the page keeps (AAP 0.12.1).
+      // an address naming a query the API does not have is not one the page keeps.
       expect(requests).toContain(queryPath(MISSING_QUERY_ID, { pageSize: 0 }));
       expect(window.location.pathname).toBe(CALENDAR_PATH_WITHOUT_QUERY);
 
@@ -1867,7 +1892,7 @@ describe('CalendarView', () => {
       expect(renderedHrefs(container)).toContain(PROJECT_PATH);
       expect(titleOf(container)).toBe(`i18n:${TITLE_KEY}`);
 
-      // A refusal is the toast's business: the boundary only catches a render-time exception (AAP 0.12.4).
+      // A refusal is the toast's business: the boundary only catches a render-time exception.
       expect(container.querySelector(ERROR_FALLBACK_SELECTOR)).toBeNull();
     });
 
@@ -1883,7 +1908,7 @@ describe('CalendarView', () => {
       expect(screen.getAllByText(API_FAILURE_MESSAGE)).toHaveLength(1);
 
       // The frame is a calendar and not a blank page: the grid and its non-working-day shading are drawn
-      // while the query is unreadable (AAP 0.12.1, "an empty calendar frame").
+      // while the query is unreadable.
       await waitUntil(
         () => container.querySelectorAll(`.fc-day.${NON_WORKING_DAY_CLASS}`).length > 0,
         'the non-working-day shading',
@@ -1892,7 +1917,7 @@ describe('CalendarView', () => {
 
       // Nothing is on it. The area drew its default window while the page was still reading the query, which
       // is the state every calendar page passes through; what the refusal must leave is a frame with no event
-      // on it and no collection read for the window the user moves to afterwards (AAP 0.12.1, failed load).
+      // on it and no collection read for the window the user moves to afterwards.
       expect(container.querySelectorAll('.fc-event')).toHaveLength(0);
       const readsWhenRefused = collectionReads();
 
@@ -1982,7 +2007,7 @@ describe('CalendarView', () => {
       expect(body?.lastElementChild).toBe(placeholder.parentElement);
       expect(placeholder.parentElement?.style.position).toBe('absolute');
       // The overlay leaves the grid beneath it usable: a filter edit reloading the query must not take
-      // the calendar's own pointer surface away (AAP 0.12.2).
+      // the calendar's own pointer surface away.
       expect(placeholder.parentElement?.style.pointerEvents).toBe('none');
 
       query.release(jsonResponse(200, QUERY_DOCUMENT));
@@ -1993,7 +2018,7 @@ describe('CalendarView', () => {
       );
 
       // The placeholder leaving moves nothing: the box the calendar sits in is the same node, with the
-      // same placement, holding the area it held before (AAP 0.12.1).
+      // same placement, holding the area it held before.
       expect(container.querySelector(STUB_AREA_SELECTOR)).toBe(area);
       expect(area.parentElement).toBe(body);
       expect(body?.style.position).toBe('relative');
@@ -2050,7 +2075,13 @@ describe('CalendarView', () => {
       const setItem = vi.spyOn(Storage.prototype, 'setItem');
       const cookiesBefore = document.cookie;
 
-      stubApi({ saveForm: QUERY_FORM_DOCUMENT, saveWrite: QUERY_DOCUMENT });
+      // The document of a caller who owns the query, which is the only caller the save entry is offered to; the
+      // same relation makes the toolbar title the field the reload below is read from.
+      stubApi({
+        queryDocument: QUERY_DOCUMENT_WITH_IMMEDIATE_UPDATE,
+        saveForm: QUERY_FORM_DOCUMENT,
+        saveWrite: QUERY_DOCUMENT,
+      });
       goTo(calendarUrlWithProps());
 
       const container = renderCalendar({ calendar: StubCalendarArea });
@@ -2073,7 +2104,10 @@ describe('CalendarView', () => {
       await waitUntil(() => queryLoadCount() > 1, 'the reload the edit asked for');
       // The document the edit's reload answers with has to be the one the save projects onto: the title it
       // carries is the observable proof that the query the menu holds is the stored one again.
-      await waitUntil(() => titleOf(container) === QUERY_NAME, 'the stored query the edit reloaded');
+      await waitUntil(
+        () => container.querySelector<HTMLInputElement>(INPUT_TITLE_SELECTOR)?.value === QUERY_NAME,
+        'the stored query the edit reloaded',
+      );
 
       // A save of the stored query, which is the page's one write: the form, then the query itself.
       fireEvent.click(requireElement(
@@ -2085,7 +2119,7 @@ describe('CalendarView', () => {
       await screen.findByText(`i18n:${SAVED_NOTICE_KEY}`);
 
       // The token the client reads belongs to the request it makes and to nowhere else, and no identity of
-      // the page's own is kept either (AAP 0.10.1 constraint 10).
+      // the page's own is kept either.
       expect(setItem).not.toHaveBeenCalled();
       expect(document.cookie).toBe(cookiesBefore);
     });

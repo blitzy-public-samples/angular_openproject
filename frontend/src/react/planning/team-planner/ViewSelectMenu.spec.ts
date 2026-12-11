@@ -45,22 +45,23 @@ const MENU_SELECTOR = '#op-team-planner--view-select-dropdown';
 const ENTRY_SELECTOR = `${MENU_SELECTOR} .menu-item`;
 const TITLE_SELECTOR = '.op-submenu--item-title';
 
-// The labels the team planner's view-mode feature spec drives the control by, reached through the
-// translation keys the view definitions are built from.
+// A vocabulary of this spec's own, never the shipped copy: a view's label is a translation, so a case
+// that names one proves the control renders what the translator returned rather than a string that
+// would have to follow a change to the locale files.
 const LABELS_BY_TRANSLATION_KEY:Record<string, string> = {
-  'js.team_planner.work_week': 'Work week',
-  'js.team_planner.one_week': '1-week',
-  'js.team_planner.two_weeks': '2-week',
-  'js.team_planner.four_weeks': '4-week',
-  'js.team_planner.eight_weeks': '8-week',
+  'js.team_planner.work_week': 'work-week-label',
+  'js.team_planner.one_week': 'one-week-label',
+  'js.team_planner.two_weeks': 'two-week-label',
+  'js.team_planner.four_weeks': 'four-week-label',
+  'js.team_planner.eight_weeks': 'eight-week-label',
 };
 
 const LABEL_OF:Record<TeamPlannerViewKey, string> = {
-  resourceTimelineWorkWeek: 'Work week',
-  resourceTimelineWeek: '1-week',
-  resourceTimelineTwoWeeks: '2-week',
-  resourceTimelineFourWeeks: '4-week',
-  resourceTimelineEightWeeks: '8-week',
+  resourceTimelineWorkWeek: 'work-week-label',
+  resourceTimelineWeek: 'one-week-label',
+  resourceTimelineTwoWeeks: 'two-week-label',
+  resourceTimelineFourWeeks: 'four-week-label',
+  resourceTimelineEightWeeks: 'eight-week-label',
 };
 
 const VIEWS = createPlannerViewOptions((key) => LABELS_BY_TRANSLATION_KEY[key] ?? key);
@@ -227,9 +228,9 @@ describe('ViewSelectMenu', () => {
       const label = queryOrFail<HTMLElement>(trigger, '.button--text.ellipsis');
       const icon = queryOrFail<HTMLElement>(trigger, '.button--icon');
 
-      expect(label.textContent).toBe('2-week');
+      expect(label.textContent).toBe(LABEL_OF.resourceTimelineTwoWeeks);
       expect(label.getAttribute('aria-hidden')).toBe('true');
-      expect(trigger.getAttribute('title')).toBe('2-week');
+      expect(trigger.getAttribute('title')).toBe(LABEL_OF.resourceTimelineTwoWeeks);
       expect(icon.classList.contains('icon-small')).toBe(true);
       expect(icon.classList.contains('icon-pulldown')).toBe(true);
       expect(icon.classList.contains('hidden-for-mobile')).toBe(true);
@@ -247,15 +248,16 @@ describe('ViewSelectMenu', () => {
 
       // The label comes from the prop on the mounted control: the parent switching the view is
       // enough, and no close-and-reopen cycle is needed for the trigger to catch up.
-      expect(queryOrFail<HTMLElement>(triggerOf(container), '.button--text').textContent).toBe('2-week');
-      expect(triggerOf(container).getAttribute('title')).toBe('2-week');
+      expect(queryOrFail<HTMLElement>(triggerOf(container), '.button--text').textContent)
+        .toBe(LABEL_OF.resourceTimelineTwoWeeks);
+      expect(triggerOf(container).getAttribute('title')).toBe(LABEL_OF.resourceTimelineTwoWeeks);
 
       const entries = entriesOf(container);
       const checked = entries.filter((entry) => entry.getAttribute('aria-checked') === 'true');
 
       expect(menuOf(container)).not.toBeNull();
       expect(checked).toHaveLength(1);
-      expect(checked[0].textContent).toBe('2-week');
+      expect(checked[0].textContent).toBe(LABEL_OF.resourceTimelineTwoWeeks);
       // The same nodes: the panel was re-rendered, not torn down and opened again.
       expect(entries[0]).toBe(entriesBefore[0]);
     });
@@ -314,7 +316,7 @@ describe('ViewSelectMenu', () => {
       const checked = entries.filter((entry) => entry.getAttribute('aria-checked') === 'true');
 
       expect(checked).toHaveLength(1);
-      expect(checked[0].textContent).toBe('1-week');
+      expect(checked[0].textContent).toBe(LABEL_OF.resourceTimelineWeek);
     });
 
     it('moves focus onto the entry of the current view when it opens', () => {
@@ -362,7 +364,7 @@ describe('ViewSelectMenu', () => {
         },
       });
 
-      chooseView(container, '2-week');
+      chooseView(container, LABEL_OF.resourceTimelineTwoWeeks);
 
       expect(onViewChange).toHaveBeenCalledTimes(1);
       expect(onViewChange).toHaveBeenCalledWith('resourceTimelineTwoWeeks');
@@ -380,14 +382,14 @@ describe('ViewSelectMenu', () => {
     it('keeps the day the calendar is already on when it records the view', () => {
       goTo(`${PLANNER_PATH}?cdate=2026-03-09&cview=resourceTimelineWorkWeek`);
 
-      chooseView(renderMenu().container, '1-week');
+      chooseView(renderMenu().container, LABEL_OF.resourceTimelineWeek);
 
       expect(searchParams().get('cdate')).toBe('2026-03-09');
       expect(searchParams().get('cview')).toBe('resourceTimelineWeek');
     });
 
     it('records the viewer today when the URL carries no day yet', () => {
-      chooseView(renderMenu().container, '1-week');
+      chooseView(renderMenu().container, LABEL_OF.resourceTimelineWeek);
 
       expect(searchParams().get('cdate')).toBe(todayIsoDay());
     });
@@ -395,7 +397,7 @@ describe('ViewSelectMenu', () => {
     it('keeps the query the planner renders with', () => {
       goTo(`${PLANNER_PATH}?query_props=abc`);
 
-      chooseView(renderMenu().container, '4-week');
+      chooseView(renderMenu().container, LABEL_OF.resourceTimelineFourWeeks);
 
       expect(searchParams().get('query_props')).toBe('abc');
       expect(searchParams().get('cview')).toBe('resourceTimelineFourWeeks');
@@ -498,7 +500,7 @@ describe('ViewSelectMenu side effects', () => {
 
     const { container, onViewChange } = renderMenu();
 
-    chooseView(container, '2-week');
+    chooseView(container, LABEL_OF.resourceTimelineTwoWeeks);
 
     // Without this the assertions below would hold for a control that did nothing at all.
     expect(onViewChange).toHaveBeenCalledWith('resourceTimelineTwoWeeks');

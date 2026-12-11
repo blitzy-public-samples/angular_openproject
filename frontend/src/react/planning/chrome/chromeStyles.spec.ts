@@ -181,8 +181,8 @@ describe('planning chrome stylesheet', () => {
       const item = declarationsFor(`${tag} .op-breadcrumbs .op-breadcrumbs--item`);
       const list = declarationsFor(`${tag} .op-breadcrumbs .op-breadcrumbs--items`);
 
-      // The two declarations whose absence produced the reported defect: the user agent's marker and its
-      // block layout.
+      // The two declarations that take the list out of the user agent's default layout: the marker and
+      // the block layout.
       expect(item).toMatch(/display:\s*inline-block/);
       expect(item).toMatch(/list-style:\s*none/);
       expect(item).toMatch(/margin-left:\s*0/);
@@ -471,8 +471,7 @@ describe('planning chrome stylesheet', () => {
     document.body.append(host);
 
     try {
-      // The defect the sheet repairs: without these rules each crumb kept the user agent's marker and
-      // stacked as a block of its own.
+      // Each crumb is inline and marker-free, which is what the computed style reports below.
       expect(getComputedStyle(first).listStyleType).toBe('none');
       expect(getComputedStyle(first).display).toBe('inline-block');
       expect(getComputedStyle(last).display).toBe('inline-block');

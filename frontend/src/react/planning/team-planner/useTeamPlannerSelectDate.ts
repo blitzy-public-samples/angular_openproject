@@ -29,24 +29,17 @@ import { useEffect } from 'react';
 import { turboNavigation, visitSplitCreate } from '../query/useUrlState';
 import type { NavigationPort } from '../query/useUrlState';
 
-/**
- * The document event that opens the split create form for a calendar slot.
- *
- * A click on an empty slot of the resource timeline cannot be driven from Selenium, so the planner
- * listens for this event instead and the feature specs dispatch it.
+/*
+ * The `teamPlannerSelectDate` event, which opens the create form for a timeline slot: Selenium cannot
+ * click a slot, so the feature specs dispatch this event instead.
  */
 export const TEAM_PLANNER_SELECT_DATE_EVENT = 'teamPlannerSelectDate';
 
 /**
- * What the event carries: the assignee the slot belongs to, and the dates of the clicked slot in
- * `YYYY-MM-DD`.
- *
- * The event may name the assignee either by its principals `href` or by handing over the principal
- * reference the planner's own lanes and assignee lists carry, so `assignee` is read from both and
- * held as the `href`.
+ * The clicked slot. `assignee` is the principal's `href`, which the create form prefills the assignee
+ * from; empty leaves the work package unassigned.
  */
 export interface TeamPlannerSelectDateDetail {
-  /** The principals `href` of the lane the slot belongs to, and `''` when the event names none. */
   assignee:string;
   start:string;
   end:string;
@@ -62,13 +55,6 @@ function isFilledString(value:unknown):value is string {
   return typeof value === 'string' && value !== '';
 }
 
-/**
- * The principals `href` an event's assignee names, and `''` when it names none.
- *
- * A dispatcher names the assignee in one of two ways: as the principals `href` itself, or as the
- * principal reference the planner's own lanes and assignee lists carry (`{ id, name, href }`). Both
- * address the same principal, so both are read; anything else is an event that names no assignee.
- */
 function readAssigneeHref(assignee:unknown):string {
   if (isFilledString(assignee)) {
     return assignee;
@@ -83,12 +69,6 @@ function readAssigneeHref(assignee:unknown):string {
   return isFilledString(href) ? href : '';
 }
 
-/**
- * The detail of the event, or `undefined` when the event did not come from the planner.
- *
- * Only the two dates decide that: without both of them there is nothing to plan, and navigating
- * would open a blank create form on a slot the user never picked.
- */
 function readDetail(event:Event):TeamPlannerSelectDateDetail | undefined {
   const { detail } = event as CustomEvent<unknown>;
 
@@ -102,8 +82,6 @@ function readDetail(event:Event):TeamPlannerSelectDateDetail | undefined {
     return undefined;
   }
 
-  // An assignee that was not sent leaves the work package unassigned; the split create form reads
-  // an empty `assignee_href` as "no prefill".
   return {
     assignee: readAssigneeHref(assignee),
     start,
@@ -112,8 +90,8 @@ function readDetail(event:Event):TeamPlannerSelectDateDetail | undefined {
 }
 
 /**
- * Calls `handler` for every `teamPlannerSelectDate` the document receives, until the returned
- * unsubscriber is called. Returns the unsubscriber, which removes the very listener it added.
+ * Removes the very listener that was added: a fresh reference would leave one navigating a page the
+ * unmounted view no longer renders.
  */
 export function subscribeToTeamPlannerSelectDate(
   handler:(detail:TeamPlannerSelectDateDetail) => void,
@@ -129,9 +107,8 @@ export function subscribeToTeamPlannerSelectDate(
       return;
     }
 
-    // The create form is a Rails-rendered page, so opening it is a navigation rather than a request
-    // of the planner's own. `visitSplitCreate` owns the frame visit and keeps the query the planner
-    // is rendering with; nothing here writes to the URL itself.
+    // The create form is a Rails page at the planner's own `/details/new`, in the `content-bodyRight`
+    // frame: a navigation that keeps the query the planner renders with, not a request of its own.
     visitSplitCreate({
       startDate: detail.start,
       dueDate: detail.end,
@@ -148,12 +125,6 @@ export function subscribeToTeamPlannerSelectDate(
   };
 }
 
-/**
- * Subscribes the calling component to `teamPlannerSelectDate` for as long as it is mounted.
- *
- * Pass stable references for `navigation` and `onSelect` (a module constant and a `useCallback`):
- * the subscription follows them, so a new reference on every render resubscribes on every render.
- */
 export function useTeamPlannerSelectDate(options:UseTeamPlannerSelectDateOptions = {}):void {
   const { navigation, onSelect, target } = options;
 
@@ -165,8 +136,6 @@ export function useTeamPlannerSelectDate(options:UseTeamPlannerSelectDateOptions
       { navigation, target },
     );
 
-    // The same reference `subscribeToTeamPlannerSelectDate` added, so an unmounted view leaves no
-    // listener behind to navigate a page it no longer renders.
     return unsubscribe;
   }, [navigation, onSelect, target]);
 }

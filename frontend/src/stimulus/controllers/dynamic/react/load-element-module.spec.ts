@@ -27,6 +27,8 @@
 
 import { vi } from 'vitest';
 
+import { OPToastEvent } from 'core-app/shared/components/toaster/toast-event';
+
 import { loadElementModule } from './load-element-module';
 
 /**
@@ -90,8 +92,14 @@ describe('loadElementModule', () => {
       .mockResolvedValueOnce(undefined);
 
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    // The translator answers with a message of this spec's own, so the assertion names the stub and never a
+    // shipped string.
+    const translate = vi.spyOn(I18n, 't').mockReturnValue('the internal error message');
+    const toasts:CustomEvent[] = [];
+    const collectToast = (event:Event) => toasts.push(event as CustomEvent);
     const rejections:unknown[] = [];
     const collectRejection = (event:PromiseRejectionEvent) => rejections.push(event.reason);
+    window.addEventListener(OPToastEvent, collectToast);
     window.addEventListener('unhandledrejection', collectRejection);
 
     try {
@@ -99,13 +107,19 @@ describe('loadElementModule', () => {
       await vi.waitFor(() => expect(consoleError)
         .toHaveBeenCalledExactlyOnceWith('Failed to load the %s element module: %O', tag, failure));
 
+      // The failure reaches the page as well as the console: one toast, saying only that the page failed.
+      expect(translate).toHaveBeenCalledWith('js.error.internal');
+      expect(toasts).toHaveLength(1);
+      expect(toasts[0].detail).toEqual({ message: 'the internal error message', type: 'error' });
+
       // The tag was forgotten along with the failed request, so the next call asks again instead of leaving
       // the element unregistered for the rest of the page's life.
       loadElementModule(tag, request);
       await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
 
-      // One report for one failure: the retry succeeded, so it logs nothing further.
+      // One report for one failure: the retry succeeded, so it logs nothing further and toasts nothing.
       expect(consoleError).toHaveBeenCalledOnce();
+      expect(toasts).toHaveLength(1);
 
       // The retry is remembered like any other request, so a third call asks for nothing.
       loadElementModule(tag, request);
@@ -114,7 +128,9 @@ describe('loadElementModule', () => {
       // The failure was reported here rather than thrown at the page as an unhandled rejection.
       expect(rejections).toEqual([]);
     } finally {
+      window.removeEventListener(OPToastEvent, collectToast);
       window.removeEventListener('unhandledrejection', collectRejection);
+      translate.mockRestore();
       consoleError.mockRestore();
     }
   });

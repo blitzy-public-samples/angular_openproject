@@ -46,101 +46,66 @@ import { useI18n } from '../i18n/useI18n';
 import type { QueryProps } from '../query/useQueryProps';
 
 /*
- * The Team Planner's "Add existing" pane.
+ * The Team Planner's "Add existing" pane: a debounced search over the work packages that are not on the
+ * planner yet, rendered as cards FullCalendar's own drag engine picks up and drops onto a lane. Every
+ * class, attribute and test selector here is a hook the team planner's feature specs and page objects
+ * select on.
  *
- * A debounced search over the work packages that are not on the planner yet, rendered as cards that
- * FullCalendar's own drag engine picks up and drops onto a lane. The pane is mounted by the planner
- * while its toggle is open and replaces `add-work-packages/add-existing-pane.component.*`, so every
- * hook the team planner's feature specs select on keeps its class, attribute and test selector.
- *
- * Props (the outward contract of this file):
- *
- *   query?:HalResourceShape         the loaded query resource. It is read for its own address only:
- *                                   that tells the pane which saved query the search belongs to, so a
- *                                   query swap re-issues the search even before the URL's props catch
- *                                   up. The filters the search reuses come from `queryProps`, which is
- *                                   where the page stores the query's own filter list.
- *   queryProps:QueryProps           the query settings the URL carries, filter list included.
- *   projectId?:string               the project the planner runs in, if any. It scopes the request's
- *                                   path, exactly as `withOptionalProject` scoped the Angular one.
- *   excludedWorkPackageIds?:string[] the work packages the planner already renders. Subtracting them
- *                                   keeps the search clear of what is already on the timeline.
- *   onOpenWorkPackage(id)           opens a result. The pane never navigates or opens the split view
- *                                   itself: the planner owns that, as the Angular pane left it to the
- *                                   calendar service.
- *
- * The write a drop performs is not this file's: the card only has to be draggable and to carry the
- * work package it stands for. The planner's `eventReceive` reads `data-work-package-id` off the card
- * and builds the change with `buildPlannerDropValues`, which is exported here so the values a drop
- * sends have one definition.
+ * The write a drop performs is not this file's: the card only has to be draggable and to carry the work
+ * package it stands for. The planner's `eventReceive` reads `data-work-package-id` off the card and
+ * builds the change with `buildPlannerDropValues`, which is exported here so the values a drop sends
+ * have one definition.
  */
 
-/** How long the search waits after the last keystroke before it asks the API. */
 export const ADD_EXISTING_SEARCH_DEBOUNCE_MS = 500;
 
 /**
- * The filters no search reuses. The planner's lanes decide the assignee and its own view decides the
- * date window, so a work package outside the visible window has to be found all the same; every other
- * filter the page applies narrows the search, which is what keeps a closed or filtered-out work
- * package out of the results.
+ * The filters no search reuses: the planner's lanes decide the assignee and its view the date window,
+ * so a work package outside that window still has to be found. Every other filter narrows the search.
  */
 const OMITTED_FILTERS = ['assignee', 'datesInterval'];
 
-/** The filter the search adds for its term. */
 const TYPEAHEAD_FILTER = 'typeahead';
 
-/** The operator that turns a term into a substring search, as the API spells it. */
+/** The operator the API reads as a substring match. */
 const TYPEAHEAD_OPERATOR:FilterOperator = '**';
 
-/** The API's "no page limit" size, in the form the Angular pane sent it. */
+/** The page size that asks for every result. */
 const ALL_RESULTS_PAGE_SIZE = '-1';
 
-/** The root's classes: the pane's own, and the one the planner lays it out by. */
 const PANE_CLASSES = 'op-add-existing-pane op-team-planner--add-existing-pane';
 
-/** The one class FullCalendar's `Draggable` recognises the pane's items by. */
 const RESULT_ITEM_CLASS = 'op-add-existing-pane--wp';
 
-/** The class a card carries while it is the source of a drag, as the Angular pane spelled it. */
 const DRAGGED_ITEM_CLASS = 'op-add-existing-pane--wp_dragging';
 
-/** Where a dragged card's title is read from. */
 const SUBJECT_SELECTOR = '.op-wp-single-card--content-subject';
 
 /**
- * The identity of the search field: the `id` it is addressed by and the `name` that travels with it.
+ * The search field's own identity.
  *
- * The field has no `<label>`, so its placeholder is its accessible name and both attributes exist
- * only to give it an identity of its own — a form field that carries neither is what the
- * accessibility audit the migrated pages are held to reports. The Angular `spot-text-field` this
- * pane replaces gave the input it rendered a generated `name` for the same reason. The id belongs
- * to the input, not to the wrapper that carries the test selector: the wrapper is what the page
- * object finds, and an id on it would name the field twice in one document.
+ * The field carries no `<label>`, so its id and name are what name it for assistive technology. The
+ * id belongs to the input, not to the wrapper that carries the test selector: the wrapper is what the
+ * page object finds, and an id on it would name the field twice in one document.
  */
 const SEARCH_INPUT_ID = 'op-add-existing-pane--search';
 
-/** The illustration the untouched pane shows, below `frontend/src/assets/images`. */
 const EMPTY_STATE_IMAGE = 'team-planner/add-existing-pane--empty-state.gif';
 
-/** The duration a work package without one is dropped with: a single day. */
+/** The duration a work package without one is dropped with. */
 const DEFAULT_DURATION = 'P1D';
 
 /** A day-granular ISO 8601 duration, the form the API renders a work package's duration in. */
 const ISO_DAY_DURATION = /^P(\d+)D$/;
 
-/** One day in milliseconds, for measuring the span of two dates. */
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-/*
+/**
  * The declarations the pane's own stylesheet carried.
  *
- * `add-existing-pane.component.sass` styles the Angular host element and is scoped to that component,
- * so its rules reach an element Angular rendered and nothing else. A React tree has no such
- * stylesheet to draw on, and leaving them out would cost the pane the two-row grid, the muted
- * background and the frame that separate the search from the results inside the planner's column.
- * The declarations are therefore stated here as they are, with every colour taken from the same CSS
- * custom property the stylesheet used rather than restated as a literal. They travel as style objects
- * because this work adds no stylesheet, and the class names stay the contract the feature specs read.
+ * That stylesheet is scoped to the Angular component it styles, so a React tree cannot draw on it, and
+ * this work adds no stylesheet of its own: the declarations travel as style objects instead. Every
+ * colour comes from the CSS custom property the stylesheet used, not from a literal.
  */
 const PANE_STYLE:CSSProperties = {
   display: 'grid',
@@ -173,10 +138,8 @@ export interface PlannerWorkPackage {
   status?:{ name?:string; href?:string }|null;
   assignee?:{ href?:string }|null;
   /**
-   * The version the document was read at, which the API checks a change against.
-   *
-   * A drop writes the work package it dragged, so the drag has to carry the version the card was
-   * rendered with: without it the form endpoint answers the write with a conflict.
+   * The version the document was read at: a drop writes the work package it dragged, and the form
+   * endpoint answers a write without that version with a conflict.
    */
   lockVersion?:unknown;
 }
@@ -188,26 +151,16 @@ export interface PlannerDropValues {
   assignee:{ href:string };
 }
 
-/** The options of {@link buildDropZoneFilterParams}. */
 export interface DropZoneFilterOptions {
   queryProps:QueryProps;
   /**
-   * The project the request is scoped to. The scope travels in the request's path
-   * (`workPackagesPath(params, projectId)`), never in the query string, which is why the value is
-   * part of the description of a search without appearing in the parameters it produces.
+   * The project the request is scoped to. The scope travels in the request's path, never in the query
+   * string, which is why it describes a search without appearing in the parameters it produces.
    */
   projectId?:string;
   search:string;
 }
 
-/**
- * The parameters of one drop zone search.
- *
- * The search asks for the work packages the page's own filters select, with the term added as a
- * substring match, and it asks for all of them at once. That is the request the Angular pane built:
- * its visible filters, then its own `typeahead` filter, then the query's filters bar the assignee and
- * the date window, at `pageSize=-1`.
- */
 export function buildDropZoneFilterParams(options:DropZoneFilterOptions):QueryParams {
   return {
     filters: encodeFilters(searchFilters(options.queryProps, options.search)),
@@ -215,12 +168,6 @@ export function buildDropZoneFilterParams(options:DropZoneFilterOptions):QueryPa
   };
 }
 
-/**
- * The filter list of one search, in the form the `filters` parameter carries.
- *
- * The query's own filters are reused in the order the props list them, so the request orders them the
- * way the page's own query does; the term is appended last, as the Angular pane appended it.
- */
 export function searchFilters(queryProps:QueryProps, search:string):FilterTuple[] {
   const reused = (queryProps.f ?? [])
     .filter((filter) => !OMITTED_FILTERS.includes(filter.n))
@@ -232,11 +179,9 @@ export function searchFilters(queryProps:QueryProps, search:string):FilterTuple[
 /**
  * The values a card dropped onto a lane asks the work package to take.
  *
- * A drop sets the start date and keeps the work package's own duration, so the planner can move a
- * package across non-working days without the length of the work changing; one that has no duration
- * becomes a single day. The assignee is the lane the card was dropped on. Pure on purpose: the write
- * path validates these values through the work package's form before anything is sent, so what a drop
- * means is decided here, once, and read by the code that performs it.
+ * A drop keeps the work package's own duration, so moving it onto a lane across non-working days does
+ * not change how long the work is; one without a duration becomes a single day. The assignee is the
+ * lane the card was dropped on.
  */
 export function buildPlannerDropValues(
   workPackage:PlannerWorkPackage,
@@ -251,19 +196,15 @@ export function buildPlannerDropValues(
 }
 
 /**
- * The operator as the API reads it.
- *
- * `query_props` carries the API's own operator ids verbatim, and a payload written by a newer or an
- * older version may name one this union does not enumerate. The value is forwarded as written rather
- * than dropped, which keeps the request identical to the one the Angular pane sent.
+ * The operator as the API reads it: `query_props` carries operator ids verbatim, so one this union does
+ * not enumerate is forwarded as written rather than dropped.
  */
 function filterOperator(operator:string):FilterOperator {
   return operator as FilterOperator;
 }
 
-/** The values of one reused filter, in the form the `filters` parameter carries them. */
 function filterValues(value:unknown):FilterValue[]|boolean {
-  // A filter whose values are the boolean shorthand travels as the API reads it, `t` or `f`.
+  // The boolean shorthand travels as the API reads it; anything else becomes a list of values.
   if (typeof value === 'boolean') {
     return value;
   }
@@ -279,7 +220,6 @@ function filterValues(value:unknown):FilterValue[]|boolean {
     .filter((entry):entry is FilterValue => entry !== undefined);
 }
 
-/** One filter value, or `undefined` for a form the API cannot be sent: an object, a null. */
 function filterValue(value:unknown):FilterValue|undefined {
   if (typeof value === 'string' || typeof value === 'number') {
     return value;
@@ -294,44 +234,35 @@ function filterValue(value:unknown):FilterValue|undefined {
 
 export interface AddExistingDraggableOptions {
   /**
-   * Whether the result list is on the page. The registration follows it, so a list that appears after
-   * a search — or comes back after the loading placeholder — is registered on the element that is
-   * rendered now rather than the one that has already been replaced.
+   * Whether the result list is on the page. A list that appears after a search, or comes back after the
+   * loading placeholder, is a new element, so the registration has to follow this.
    */
   enabled?:boolean;
 
   /**
-   * The documents the cards stand for, in the order the pane draws them.
-   *
-   * A drop writes one of them, so the drag carries the document itself rather than the id and the
-   * subject a mirror needs: the version the API checks the write against and the dates the drop is
-   * measured from are the ones the card was rendered with. They are read when a gesture starts, so a
-   * list the page reports anew is carried by the next drag without the registration changing.
+   * The documents the cards stand for. A drop writes one of them, so the drag carries the document the
+   * card was rendered with rather than the id and subject a mirror needs: the version the API checks
+   * the write against travels with it. They are read when a gesture starts, so a list the page reports
+   * anew is carried by the next drag without the registration changing.
    */
   documents?:PlannerWorkPackage[];
 }
 
 /**
- * The part of a FullCalendar drag event this hook reads.
- *
- * The drag engine behind `Draggable` is public but undocumented in FullCalendar 6, so only the field
- * the pane needs is named here rather than the engine's whole payload shape.
+ * The part of a FullCalendar drag event this hook reads: the engine behind `Draggable` is public but
+ * undocumented in FullCalendar 6, so only the field the pane needs is named.
  */
 interface DragSubjectEvent {
-  /** The element the gesture started on, which for this pane is the card being dragged. */
   subjectEl?:HTMLElement|null;
 }
 
 /**
- * Makes the cards inside `containerRef` draggable through FullCalendar's own drag engine.
+ * Makes the cards inside `containerRef` draggable through FullCalendar's own drag engine, which is the
+ * one the planner's calendar listens to.
  *
- * That engine is what the planner's calendar already listens to: `droppable` and `eventReceive` on
- * the calendar side complete the gesture once the card is over a lane. The card the gesture started on
- * carries `op-add-existing-pane--wp_dragging` for the length of the drag, which is the state the
- * Angular pane showed its source card in. `destroy()` on teardown leaves no pointer listener behind
- * on a pane that has been unmounted, and the registration runs again only when the result list appears
- * or goes — never for a list the page reports anew, because a registration replaced under a pointer
- * that is already dragging ends the gesture, and the drop then reaches no lane.
+ * The registration is replaced only when the result list appears or goes, never for a list the page
+ * reports anew: a registration replaced under a pointer that is already dragging ends the gesture, and
+ * the drop then reaches no lane.
  */
 export function useAddExistingDraggable(
   containerRef:RefObject<HTMLElement|null>,
@@ -339,15 +270,8 @@ export function useAddExistingDraggable(
 ):void {
   const { enabled = true, documents = [] } = options;
 
-  /*
-   * The documents a gesture is read from, kept current without touching the registration.
-   *
-   * The page reports the work packages the planner draws as its query is answered, and that report
-   * shrinks this pane's list while the pane is on screen. A drag carries the document its card was
-   * drawn for, so it has to be the one in force when the gesture starts — the version the API checks
-   * the write against — and reading it from here rather than from the registration's own copy is what
-   * lets that list change without taking a gesture with it.
-   */
+  // The documents a gesture is read from, kept current without touching the registration: the pane's list
+  // shrinks as the planner reports the work packages it draws.
   const documentsRef = useRef(documents);
 
   useEffect(() => {
@@ -394,22 +318,18 @@ export function useAddExistingDraggable(
       clearDragged();
       draggable.destroy();
     };
-    // The list itself is read when a gesture starts, so only the element it is registered on decides
-    // when the registration is replaced.
+    // Only the element the list is registered on, and whether there is one, replace the registration:
+    // the documents it reads are taken at each gesture.
   }, [containerRef, enabled]);
 }
 
-/** The documents a gesture can carry, keyed by the id its card names. */
 function documentsById(documents:PlannerWorkPackage[]):Map<string, PlannerWorkPackage> {
   return new Map(documents.map((document) => [document.id, document]));
 }
 
 /**
- * What FullCalendar floats under the pointer while a card is dragged.
- *
- * The id names the card rather than the work package, so the mirror the calendar draws can never be
- * mistaken for an event the planner already holds; the drop reads the work package id off the card
- * itself. The span is the one the card publishes, so the mirror is as long as the work package is.
+ * What FullCalendar floats under the pointer while a card is dragged: the id names the card rather than
+ * the work package, so the mirror can never be mistaken for an event the planner already holds.
  */
 function dragMetaFor(
   card:HTMLElement,
@@ -430,7 +350,6 @@ function dragMetaFor(
   return meta;
 }
 
-/** The number of days a dragged card covers, never less than one. */
 function dragDayCount(card:HTMLElement):number {
   const days = Number(card.dataset.duration);
 
@@ -438,11 +357,8 @@ function dragDayCount(card:HTMLElement):number {
 }
 
 /**
- * The days a card stands for: the work package's own duration, or the span its two dates describe.
- *
- * The duration is what the calendar needs to draw the mirror across non-working days; the dates are
- * the fallback for a work package the API rendered without one, which is the order the Angular drag
- * service read them in.
+ * The days a card stands for: the work package's own duration, which is what the calendar needs to draw
+ * the mirror across non-working days, or the span its two dates describe.
  */
 function dragDays(workPackage:PlannerWorkPackage):number {
   const fromDuration = daysFromDuration(workPackage.duration);
@@ -456,14 +372,13 @@ function dragDays(workPackage:PlannerWorkPackage):number {
   return span > 0 ? span : 1;
 }
 
-/** The days of a day-granular ISO 8601 duration, or `0` for a value this pane cannot read. */
 function daysFromDuration(duration:string|null):number {
   const match = ISO_DAY_DURATION.exec(duration ?? '');
 
   return match === null ? 0 : Number(match[1]);
 }
 
-/** The number of calendar days two `YYYY-MM-DD` dates span, both ends included. */
+/** The calendar days two `YYYY-MM-DD` dates span, both ends included. */
 function dateSpanInDays(startDate:string|null, dueDate:string|null):number {
   if (startDate === null || dueDate === null) {
     return 0;
@@ -480,11 +395,8 @@ function dateSpanInDays(startDate:string|null, dueDate:string|null):number {
 }
 
 /**
- * The work packages of a collection response, each one readable as a card.
- *
- * An element this pane cannot stand a card for is left out rather than rendered half-read: a work
- * package without an id could not be dragged and one without a subject could not be told from the
- * next. A collection that is not a collection throws, and the caller reports it.
+ * The work packages of a collection response. An element the pane cannot stand a card for is left out:
+ * one without an id could not be dragged and one without a subject could not be told from the next.
  */
 function readWorkPackages(collection:unknown):PlannerWorkPackage[] {
   return extractCollection<unknown>(collection).reduce<PlannerWorkPackage[]>((workPackages, element) => {
@@ -498,7 +410,6 @@ function readWorkPackages(collection:unknown):PlannerWorkPackage[] {
   }, []);
 }
 
-/** One work package of a collection response, or `undefined` when it cannot be rendered. */
 function readWorkPackage(element:unknown):PlannerWorkPackage|undefined {
   const document = asRecord(element);
 
@@ -528,7 +439,6 @@ function readWorkPackage(element:unknown):PlannerWorkPackage|undefined {
   };
 }
 
-/** An id in the string form the card, the drop and the exclusion list compare. */
 function resourceId(value:unknown):string|undefined {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return String(value);
@@ -542,7 +452,6 @@ function textOf(value:unknown):string|undefined {
   return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
-/** The title and the address of a related resource, as a card reads them. */
 function linkedSummary(resource:unknown, rel:string):{ name?:string; href?:string }|undefined {
   const link = findLink(resource, rel);
 
@@ -556,33 +465,26 @@ function linkedSummary(resource:unknown, rel:string):{ name?:string; href?:strin
   return name === undefined && href === undefined ? undefined : { name, href };
 }
 
-/** The object view of a value whose shape is not known yet. */
 function asRecord(value:unknown):Record<string, unknown>|undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
 }
 
-/** Whether a rejection is the pane's own cancellation rather than a failure to report. */
 function isCancellation(error:unknown):boolean {
   return asRecord(error)?.name === 'AbortError';
 }
 
 /**
- * The asset path of an image, as the Angular `imagePath` helper builds it.
- *
- * Reproduced here because the helper lives in the Angular tree, which this file may not import. The
- * asset host and the application's base path are published on the global object by the frontend entry
- * point, so the expression is the same two terms the helper uses.
+ * The asset path of an image: the Angular `imagePath` helper lives in the Angular tree, which this file
+ * may not import, so the expression is repeated here from the globals the frontend entry point publishes.
  */
 function imagePath(image:string):string {
   return `${globalThis.publicAssetPath}assets/images/${image}`;
 }
 
-/** The work package's own page, built as `pathHelper.workPackagePath` builds it. */
 function workPackageLink(workPackage:PlannerWorkPackage):string {
-  // The id is not encoded, which is what the Angular path helper does as well.
-  return `${window.appBasePath ?? ''}/work_packages/${workPackage.id}`;
+  return `${window.appBasePath ?? ''}/work_packages/${encodeURIComponent(workPackage.id)}`;
 }
 
 interface WorkPackageCardProps {
@@ -595,10 +497,8 @@ interface WorkPackageCardProps {
 /**
  * One result, in the markup of the card the team planner's feature specs select on.
  *
- * The card answers the pointer and the keyboard alike — Enter and Space open the work package, as they
- * did on the Angular card, and Space is swallowed so the pane behind it cannot scroll — and it carries
- * the work package's id where the drop reads it. Its project, id and subject are text children, so a
- * subject that looks like markup stays literal.
+ * Enter and Space open the work package, and Space is swallowed so the pane behind the card cannot
+ * scroll. Project, id and subject are text children, so a subject that looks like markup stays literal.
  */
 function WorkPackageCard({ workPackage, detailsLabel, onOpen }:WorkPackageCardProps):ReactElement {
   const projectName = workPackage.project?.name ?? '';
@@ -688,30 +588,18 @@ function WorkPackageCard({ workPackage, detailsLabel, onOpen }:WorkPackageCardPr
 
 
 export interface AddExistingPaneProps {
-  /**
-   * The loaded query. Read for its own address only, which is what tells the pane which saved query
-   * its search belongs to; the filters the search reuses come from `queryProps`, where the page keeps
-   * the query's own filter list. Optional, so a view that has not loaded one yet mounts the pane
-   * without it.
-   */
   query?:HalResourceShape;
   queryProps:QueryProps;
-  /** The project the planner runs in, if any; the request's path is scoped to it. */
   projectId?:string;
-  /** The work packages the planner already shows, which the search must not offer again. */
   excludedWorkPackageIds?:string[];
   /** Opens one result. The planner owns how, so the pane never navigates on its own. */
   onOpenWorkPackage:(workPackageId:string) => void;
 }
 
 /**
- * The "Add existing" pane: a search field, the results it found, and the states in between.
- *
- * The search keeps the Angular pane's timing — a term is settled once typing pauses, and a blank one
- * is never sent — and everything else that decides what the search finds re-issues it, so a filter
- * the user changes elsewhere on the page narrows the pane in the same breath. A request in flight is
- * abandoned when the term changes or the pane unmounts, and a rejected one is reported through the
- * toast the planner renders, leaving an empty list rather than a pane that fails to render.
+ * The "Add existing" pane: a search field, the results it found and the states in between. A request in
+ * flight is abandoned when the term changes or the pane unmounts, and a rejected one is reported through
+ * the planner's toast, leaving an empty list rather than a pane that fails to render.
  */
 export function AddExistingPane({
   query, queryProps, projectId, excludedWorkPackageIds, onOpenWorkPackage,
@@ -726,14 +614,12 @@ export function AddExistingPane({
 
   const resultsRef = useRef<HTMLDivElement|null>(null);
 
-  // The saved query the search belongs to, as an identity that changes only when the query does. A
-  // different saved query is a different filter set even before the URL's props catch up with it, so
-  // the search is re-issued when this changes.
+  // The saved query the search belongs to, as an identity that changes only when the query does: a
+  // different saved query is a different filter set even before the URL's props catch up with it.
   const queryIdentity = findLink(query, 'self')?.href ?? '';
 
-  // The filters the search reuses, as one comparable signature. The request follows the signature and
-  // not the props object, so a parent that hands down an equal but newly built object does not make
-  // the pane repeat a request it has already answered.
+  // The request follows this signature rather than the props object, so a parent handing down an equal
+  // but newly built object does not make the pane repeat the request it has already answered.
   const filtersSignature = useMemo(
     () => JSON.stringify(searchFilters(queryProps, settledSearch)),
     [queryProps, settledSearch],
@@ -763,8 +649,7 @@ export function AddExistingPane({
   }, [search]);
 
   useEffect(() => {
-    // A blank term is answered here rather than by the API, which would search for nothing and charge
-    // a request for it.
+    // A blank term is answered here rather than by the API, which would search for nothing.
     if (settledSearch.length === 0) {
       setResults([]);
       setLoading(false);
@@ -807,6 +692,8 @@ export function AddExistingPane({
     };
   }, [filtersSignature, queryIdentity, settledSearch, projectId, t, toast]);
 
+  // Left out here rather than narrowed on the request: the planner reports the work packages it draws as
+  // its query is answered, and a card it now shows has to leave this list without a new search.
   const visibleResults = useMemo(
     () => results.filter((workPackage) => !excludedIds.has(workPackage.id)),
     [results, excludedIds],
@@ -824,8 +711,8 @@ export function AddExistingPane({
 
   function renderContent():ReactElement {
     if (loading) {
-      // Three lines rather than the component's default blocks: the pane reserves the height of the
-      // few rows it looked like while the Angular loader drew them.
+      // Three line rows rather than the component's default blocks: they stand in for the card rows the
+      // results will draw, so the reserved height keeps the pane from jumping when they arrive.
       return <LoadingSkeleton loading rows={3} variant="line" className="op-add-existing-pane--loading" />;
     }
 

@@ -114,7 +114,7 @@ const QUERY_FORM_HREF = `/api/v3/queries/${QUERY_ID}/form`;
 
 /**
  * A string shaped like markup, carried by a caller's label and by a principal's name. It renders as
- * text and its handler never runs (AAP 0.11.4).
+ * text and its handler never runs.
  */
 const HOSTILE_TEXT = '<img src=x onerror="window.pwnedByAddAssignee = true">';
 
@@ -337,7 +337,7 @@ beforeEach(() => {
   document.head.append(csrfMeta);
 
   // The one read these controls perform is the candidate list of the search field, and the one write
-  // they perform is injected. Any other address would be a stray request (AAP 0.10.1 constraint 6).
+  // they perform is injected. Any other address would be a stray request.
   fetchMock = vi.fn((input:unknown) => {
     const url = String(input);
 
@@ -724,7 +724,7 @@ describe('AssigneeAutocompleter', () => {
     expect(handedItems(host)).toEqual([]);
     expect(consoleError).toHaveBeenCalledTimes(1);
     // An empty list must not be all the user is told: the page that mounted the field is asked to
-    // report the failure, which is what puts a message in front of them (AAP 0.12.1).
+    // report the failure, which is what puts a message in front of them.
     expect(onReadFailure).toHaveBeenCalledTimes(1);
     // The same failure object the console was given, mapped by the API client rather than the raw
     // rejection, so the page reports what the field saw and not a second rendition of it.
@@ -1124,7 +1124,7 @@ describe('useAssigneeFilterSave', () => {
     const showError = vi.spyOn(handle.api!, 'showError');
 
     // Whether the query may be written is the caller's answer, read from the query's own links;
-    // nothing in the view re-derives it (AAP 0.14.3).
+    // nothing in the view re-derives it.
     await act(async () => {
       await change(result.current);
     });

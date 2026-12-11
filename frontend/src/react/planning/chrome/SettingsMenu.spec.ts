@@ -68,10 +68,10 @@ const DELETED_NOTICE_KEY = 'js.notice_successful_delete';
 const UPDATE_NOTICE_KEY = 'js.notice_successful_update';
 const SHARING_TITLE_KEY = 'js.ical_sharing_modal.title';
 
-/** The query's own form action and the write the form offers, as the API publishes them (AAP 0.14.2). */
+/** The query's own form action and the write the form offers, as the API publishes them. */
 const QUERY_FORM_URL = '/api/v3/queries/7/form';
 const QUERY_WRITE_URL = '/api/v3/queries/7';
-/** The sharing action the query publishes once the server will mint a token for it (AAP 0.14.2, row 14). */
+/** The sharing action the query publishes once the server will mint a token for it. */
 const ICAL_URL = '/api/v3/queries/7/ical_url';
 
 /** The name field the save dialog asks for, which the page object fills in by that name. */
@@ -82,7 +82,12 @@ const TITLE_FIELD_NAME = 'editable-toolbar-title';
 const TRIGGER_EDITING_EVENT = 'op:selectableTitle:trigger';
 
 /**
- * A saved query: the identifier Save reads and the form action a save posts to.
+ * A saved query as the API publishes it to a caller whose write of it the server accepts: the identifier Save
+ * reads, the form action a save posts to, and the write itself.
+ *
+ * `updateImmediately` is what marks that caller — the API writes the relation into the document of a query this
+ * caller may create or update and leaves it out of one whose write it would refuse — so a fixture describing a
+ * writable query carries it.
  *
  * Asserted onto the reader's shape rather than annotated with it: the fields below are what the API
  * document carries and what the menu reads by key, and only `_links` and `_embedded` are enumerated.
@@ -91,11 +96,20 @@ const SAVED_QUERY = {
   id: '7',
   name: 'My calendar',
   public: false,
-  _links: { update: { href: QUERY_FORM_URL, method: 'post' } },
+  _links: {
+    update: { href: QUERY_FORM_URL, method: 'post' },
+    updateImmediately: { href: QUERY_WRITE_URL, method: 'patch' },
+  },
 } as HalResourceShape;
 
-/** The query a view shows before it has been saved: no identifier, so Save can only ask for a name. */
-const UNSAVED_QUERY = { name: '' } as HalResourceShape;
+/**
+ * The query a view shows before it has been saved: no identifier, so Save can only ask for a name, and the write the
+ * API publishes for a caller allowed to create it.
+ */
+const UNSAVED_QUERY = {
+  name: '',
+  _links: { updateImmediately: { href: QUERY_WRITE_URL, method: 'patch' } },
+} as HalResourceShape;
 
 /**
  * The saved query as the API publishes it to a caller who may delete it: the relation the delete entry follows
@@ -107,6 +121,7 @@ const DELETABLE_QUERY = {
   public: false,
   _links: {
     update: { href: QUERY_FORM_URL, method: 'post' },
+    updateImmediately: { href: QUERY_WRITE_URL, method: 'patch' },
     delete: { href: QUERY_WRITE_URL, method: 'delete' },
   },
 } as HalResourceShape;
@@ -121,8 +136,22 @@ const SHAREABLE_QUERY = {
   public: false,
   _links: {
     update: { href: QUERY_FORM_URL, method: 'post' },
+    updateImmediately: { href: QUERY_WRITE_URL, method: 'patch' },
     icalUrl: { href: ICAL_URL, method: 'post' },
   },
+} as HalResourceShape;
+
+/**
+ * The same saved query as it reaches a caller who may not write it — a Reader on a public view.
+ *
+ * The API publishes `update` to every caller it renders a form for, so such a document still carries the form
+ * action; the relation it withholds is `updateImmediately`, and that absence is what states the write is closed.
+ */
+const READ_ONLY_QUERY = {
+  id: '7',
+  name: 'Public calendar',
+  public: true,
+  _links: { update: { href: QUERY_FORM_URL, method: 'post' } },
 } as HalResourceShape;
 
 /** The form the API projects for a save, carrying the write its `commit` action offers. */
@@ -166,7 +195,7 @@ let csrfMeta:HTMLMetaElement;
 
 /**
  * Answers the query form and the write it offers, and reports any other address as a defect rather than
- * letting it pass quietly: the menu's endpoint set is closed (AAP 0.10.2).
+ * letting it pass quietly: the menu's endpoint set is closed.
  */
 function stubSaveRequests():void {
   fetchMock = vi.fn((url:string, init?:RequestInit) => {
@@ -406,17 +435,71 @@ describe('SettingsMenu', () => {
     ]);
   });
 
-  it('asks for a name when the query has not been saved yet, and issues no request before one is given', () => {
-    mountMenu({ query: UNSAVED_QUERY });
+  // Save is the entry that writes the query, and only the document states whether the server will accept that
+  // write: a page holding no document at all and a page holding a query it has not stored yet, whose document
+  // publishes the write, have both withheld nothing — so Save stays usable and asks for the name its write needs.
+  it.each<{ situation:string; query?:HalResourceShape }>([
+    { situation: 'the page holds no query document at all' },
+    { situation: 'the query has not been saved yet and its document publishes the write', query: UNSAVED_QUERY },
+  ])('keeps Save and Save as active when $situation, and Save asks for a name', ({ query }) => {
+    mountMenu({ query });
     openMenu();
 
-    fireEvent.click(entry(translationOf(SAVE_KEY)));
+    const saveEntry = entry(translationOf(SAVE_KEY));
+    const saveAsEntry = entry(translationOf(SAVE_AS_KEY));
+
+    expect(saveEntry.classList.contains('menu-item')).toBe(true);
+    expect(saveEntry.classList.contains('inactive')).toBe(false);
+    expect(saveEntry.getAttribute('aria-disabled')).toBe('false');
+    expect(saveAsEntry.classList.contains('inactive')).toBe(false);
+    expect(saveAsEntry.getAttribute('aria-disabled')).toBe('false');
+
+    fireEvent.click(saveEntry);
 
     expect(menu()).toBeNull();
     expect(requireElement(document.body, '[role="dialog"]')).not.toBeNull();
     expect(document.getElementById(SAVE_NAME_FIELD)).not.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  // The reader's document, as the API answers it to a Reader on a public view: the form action every caller gets
+  // is there, the write only a permitted caller gets is not. Each entry that exists to write the query is closed,
+  // and pressing it reaches neither the action nor the API — the two presses a button answers included.
+  it.each<{ entryName:string; key:string }>([
+    { entryName: 'Save', key: SAVE_KEY },
+    { entryName: 'Save as', key: SAVE_AS_KEY },
+    { entryName: 'Rename view', key: RENAME_KEY },
+  ])(
+    'renders $entryName inactive for a query document that withholds the write, and pressing it by click and by Enter does nothing',
+    ({ key }) => {
+      const titleField = document.createElement('input');
+      titleField.name = TITLE_FIELD_NAME;
+      document.body.append(titleField);
+
+      const listener = vi.fn();
+      titleField.addEventListener(TRIGGER_EDITING_EVENT, listener);
+
+      mountMenu({ query: READ_ONLY_QUERY, showCalendarSharing: true });
+      openMenu();
+
+      const closedEntry = entry(translationOf(key));
+
+      expect(closedEntry.classList.contains('menu-item')).toBe(true);
+      expect(closedEntry.classList.contains('inactive')).toBe(true);
+      expect(closedEntry.getAttribute('aria-disabled')).toBe('true');
+      // Not the native attribute: the recorded spec presses the entry, which a disabled button would refuse.
+      expect(closedEntry.hasAttribute('disabled')).toBe(false);
+
+      fireEvent.click(closedEntry);
+      fireEvent.keyDown(closedEntry, { key: 'Enter' });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(listener).not.toHaveBeenCalled();
+      // A closed entry leaves the menu where it is, as the sharing spec asserts inside its own `within` block.
+      expect(menu()).not.toBeNull();
+    },
+  );
 
   it('saves a stored query through its form and its write, then reports the update and hands the result on', async () => {
     const onQuerySaved = vi.fn();

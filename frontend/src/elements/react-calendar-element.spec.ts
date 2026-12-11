@@ -148,7 +148,11 @@ function queryRequestPaths(urls:string[]):string[] {
 function stubSaveApi():void {
   const defaultQuery = {
     filters: [],
-    _links: { update: { href: queryFormPath(), method: 'post' } },
+    _links: {
+      update: { href: queryFormPath(), method: 'post' },
+      // The write the API publishes for a caller allowed to create the calendar, which is what offers Save.
+      updateImmediately: { href: QUERY_CREATE_PATH, method: 'patch' },
+    },
   };
   const createForm = {
     _embedded: { payload: { name: '' } },

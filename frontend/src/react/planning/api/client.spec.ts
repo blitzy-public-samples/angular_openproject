@@ -35,6 +35,7 @@ const CSRF_TOKEN = 'test-csrf-token';
 const ROTATED_CSRF_TOKEN = 'rotated-test-csrf-token';
 const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 const HAL_ACCEPT = 'application/hal+json';
+const XMLHTTP_REQUEST = 'XMLHttpRequest';
 const WORK_PACKAGE_URL = '/api/v3/work_packages/42';
 const PATCH_BODY = { dueDate: '2026-01-01' };
 // A fragment address and type: the log time dialog is a Rails page answered as a
@@ -169,6 +170,22 @@ describe('planning api client', () => {
       expect(requestInitAt(1).credentials).toBe('same-origin');
     });
 
+    it('marks a read and a write as XMLHttpRequest requests', async () => {
+      await apiGet(WORK_PACKAGE_URL);
+      await apiPatch(WORK_PACKAGE_URL, PATCH_BODY);
+
+      // Warden's session strategy authenticates a non-GET request by this header on
+      // a plain-HTTP instance, where the browser sends no Sec-Fetch-Site.
+      expect(requestHeadersAt(0)['X-Requested-With']).toBe(XMLHTTP_REQUEST);
+      expect(requestHeadersAt(1)['X-Requested-With']).toBe(XMLHTTP_REQUEST);
+    });
+
+    it('marks a fragment read as an XMLHttpRequest request', async () => {
+      await apiGetFragment(TIME_ENTRY_DIALOG_URL, { accept: TURBO_STREAM_ACCEPT });
+
+      expect(requestHeadersAt(0)['X-Requested-With']).toBe(XMLHTTP_REQUEST);
+    });
+
     it('passes the request URL through unchanged', async () => {
       await apiGet('/api/v3/work_packages/42?notify=false&pageSize=1');
 
@@ -242,6 +259,48 @@ describe('planning api client', () => {
       // The deadline the transport armed for the request is gone with it, so a
       // page issuing requests does not accumulate timers that fire on nothing.
       expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe('request address', () => {
+    it.each<[string, string, string, boolean]>([
+      ['a foreign origin', 'https://example.invalid/api/v3/work_packages/42', 'example.invalid', false],
+      ['an address the URL parser rejects', 'http://[::1/api/v3/work_packages/42', '[::1', true],
+    ])('refuses %s before the csrf token is read', async (
+      _situation:string,
+      address:string,
+      withheld:string,
+      carriesCause:boolean,
+    ) => {
+      // The page carries no token here, so a rejection naming the token would be the
+      // missing-token refusal rather than the address refusal.
+      document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
+
+      const error = await rejectionOf(apiGet(address)) as HalClientError;
+
+      expect(error).toBeInstanceOf(HalClientError);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(error.message).not.toContain(withheld);
+      expect(error.message).not.toMatch(/csrf/i);
+      expect(error.cause instanceof TypeError).toBe(carriesCause);
+    });
+
+    it.each<[string, string, (url:string) => Promise<unknown>]>([
+      ['a HAL read', WORK_PACKAGE_URL, (url:string) => apiGet(url)],
+      ['a fragment read', TIME_ENTRY_DIALOG_URL, (url:string) => apiGetFragment(url, { accept: TURBO_STREAM_ACCEPT })],
+    ])('sends an absolute address on this page\'s origin through unchanged on %s', async (
+      _read:string,
+      path:string,
+      read:(url:string) => Promise<unknown>,
+    ) => {
+      const absolute = `${window.location.origin}${path}`;
+
+      await read(absolute);
+
+      // The address is judged against the page, not rewritten: fetch sees the string
+      // the caller passed, absolute as it was.
+      expect(requestUrlAt(0)).toBe(absolute);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -508,11 +567,8 @@ describe('planning api client', () => {
 
   describe('credential storage', () => {
     it('keeps the csrf token out of storage, cookies and the URL', async () => {
-      // Spies on every web storage instance's write paths plus both cookie accessors are the
-      // guard, and they hold whatever another spec left on the page the files share. This tree
-      // deliberately names neither storage nor the cookie property here, so the migration's
-      // forbidden-API check stays clean; these assertions, not that grep, are what prove the
-      // client stores no credential.
+      // The spies sit on the storage and cookie prototypes rather than on one concrete object, so a write
+      // is observed wherever it is attempted.
       const setItem = vi.spyOn(Storage.prototype, 'setItem');
       const removeItem = vi.spyOn(Storage.prototype, 'removeItem');
       const clear = vi.spyOn(Storage.prototype, 'clear');

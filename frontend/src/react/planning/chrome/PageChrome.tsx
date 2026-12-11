@@ -50,33 +50,27 @@ import { ToolbarTitle } from './ToolbarTitle';
 import { ZenModeToggle } from './ZenModeToggle';
 
 /**
- * The partition the page renders in, named as the Angular `ViewPartitionState` names it: the split view
- * both planning pages open in, and the single-column states a page uses when one side is expanded.
+ * The partition the page renders in: the split view both planning pages open in, and the single-column states.
  */
 export type ViewPartition = '-split' | '-left-only' | '-right-only';
 
 /**
- * What a planning view hands its chrome.
- *
- * The chrome decides none of it. Permissions arrive as the caller's decision and are never evaluated
- * here, the query arrives as the document the API answered, and the settings arrive as the object the
- * view read from the URL and writes back to it.
+ * What a planning view hands its chrome. The chrome decides none of it: permissions arrive as the caller's decision
+ * and are never evaluated here, and the settings arrive as the object the view writes back to the URL.
  */
 export interface PageChromeProps {
   /** The view's title, shown as it stands until the stored query carries a name of its own. */
   title:string;
   /** Whether the user may rename the view. Decided upstream, never evaluated here. */
   titleEditable:boolean;
-  /** The crumbs of the page, resolved by the view, ending with the page the user is on. */
   breadcrumbItems:BreadcrumbItem[];
   /** The query document; absent while it loads and when its load failed. */
   query?:HalResourceShape;
   /** The settings the view's URL carries, which a save projects onto the query. */
   queryProps?:QueryProps;
   /**
-   * The settings the view actually renders and writes, when they differ from the ones the URL carries:
-   * the badge, the filter panel and every edit build on these, while the save affordance stays derived
-   * from the URL's own settings.
+   * The settings the view actually renders and writes, when they differ from the ones the URL carries: the badge,
+   * the filter panel and every edit build on these, while the save affordance stays on the URL's own.
    */
   appliedQueryProps?:QueryProps;
   /** Filters this view never offers, such as the assignees the Team Planner models as lanes. */
@@ -97,11 +91,9 @@ export interface PageChromeProps {
   // repository's `unbound-method` lint rule rejects for methods.
   /** Reports the settings a filter edit, the search field or the project include produced. */
   onFiltersChange:(next:QueryProps) => void;
-  /** Reports the document a save of the view answered with. */
   onQuerySaved?:(query:HalResourceShape) => void;
-  /** Reports that the view's query was destroyed. */
   onQueryDeleted?:() => void;
-  /** The view itself — the calendar or the planner — rendered inside the content column. */
+  /** The view itself, rendered inside the content column. */
   children?:ReactNode;
 }
 
@@ -113,7 +105,7 @@ const TOOLBAR_CLASSES = 'toolbar';
 const TOOLBAR_TITLE_CLASSES = 'toolbar-title--container';
 const TOOLBAR_ITEMS_CLASSES = 'toolbar-items hide-when-print';
 const TOOLBAR_ITEM_CLASSES = 'toolbar-item';
-/** The settings item is the one the Angular template marks as hidden on a tablet. */
+/** The settings item is hidden below the tablet breakpoint. */
 const SETTINGS_ITEM_CLASSES = 'toolbar-item hidden-for-tablet';
 const FILTER_AREA_CLASSES = 'work-packages-partitioned-query-space--filter-area';
 const CONTENT_CONTAINER_CLASSES = 'work-packages-partitioned-page--content-container';
@@ -127,8 +119,7 @@ const UPDATE_NOTICE_KEY = 'js.notice_successful_update';
 const FAILURE_KEY = 'js.hal.error.general';
 
 /**
- * Where the side menu files the query the page shows, as the breadcrumb names the section in front of
- * the page's own title. The four sections are the menu's, and every key exists already.
+ * Where the side menu files the query the page shows, named in front of the page's own title in the breadcrumb.
  */
 const DEFAULT_SECTION_KEY = 'js.label_default_queries';
 const STARRED_SECTION_KEY = 'js.label_starred_queries';
@@ -140,14 +131,9 @@ const PROJECT_FILTER = 'project';
 const PROJECT_OPERATOR = '=';
 
 /**
- * The filters the badge leaves out: the ones the view never offers, as the replaced button counted them.
- *
- * It is the model of `WorkPackageViewFiltersService#currentlyVisibleFilters`
- * (`frontend/src/app/features/work-packages/routing/wp-view-base/view-services/wp-view-filters.service.ts:279-284`):
- * the invisible set starts as the service's `hidden` list — the panel's own base list plus the
- * filters the view adds — and `search` is deleted from it again, so the quick filter the search row
- * writes is counted while the date window the views decide themselves and the relation filters they
- * set on the user's behalf are not.
+ * The filters the badge leaves out: the panel's base hidden list plus the ones the view adds, less `search` —
+ * so the quick filter the search row writes is counted, while the date window and the relation filters the
+ * views set on the user's behalf are not.
  */
 function invisibleFilters(hiddenFilters:string[]):Set<string> {
   const hidden = new Set([...BASE_HIDDEN_FILTERS, ...hiddenFilters]);
@@ -157,10 +143,7 @@ function invisibleFilters(hiddenFilters:string[]):Set<string> {
   return hidden;
 }
 
-/**
- * The Turbo frame each planning module renders the list of its views into, keyed by the path segment
- * the module is served under, as the replaced page's `SubmenuService` keys it.
- */
+/** The Turbo frame each planning module renders the list of its views into, keyed by the module's path segment. */
 const SIDE_MENU_FRAMES:[string, string][] = [
   ['/team_planners', 'team_planner_sidemenu'],
   ['/calendars', 'calendar_sidemenu'],
@@ -170,12 +153,9 @@ const SIDE_MENU_FRAMES:[string, string][] = [
 const SIDE_MENU_QUERY_PARAM = 'query_id';
 
 /**
- * The view type a page files a query it created under, keyed by the same path segment.
- *
- * A module's list of views is built from the queries a view of that module's type points at, so a
- * planner created on this page is stored and yet unlisted until that record exists. Only the team
- * planner is named here: the calendar page files its own query from its save handler, and a second
- * write from here would list every calendar twice.
+ * The view type a page files a query it created under: a module's list of views is built from the queries a view
+ * of that type points at, so a planner created here is unlisted until the record exists. Only the team planner
+ * is named, because the calendar page files its own query and a second write would list every calendar twice.
  */
 const CREATED_VIEW_TYPES:[string, string][] = [
   ['/team_planners', 'team_planner'],
@@ -184,23 +164,13 @@ const CREATED_VIEW_TYPES:[string, string][] = [
 /** The relation a saved document names itself by. */
 const SELF_REL = 'self';
 
-/**
- * The separator the Rails layout joins the document title's parts with, and the head tag that carries the
- * whole title it rendered for the page (`app/views/layouts/_common_head.html.erb` writes both).
- *
- * The replaced page read them through `OpTitleService`, which replaced the first part of the title Rails
- * rendered and left the project and application parts where the server put them.
- */
+/** The separator the Rails layout joins the document title's parts with, and the head tag carrying that title. */
 const TITLE_PARTS_SEPARATOR = ' | ';
 const APP_TITLE_META_SELECTOR = 'meta[name="app_title"]';
 
 /**
- * The Turbo frame Rails renders the split view and the split create form into, and the event it dispatches
- * on that frame once a navigation has rendered there.
- *
- * Both are named here rather than taken from the calendar's own split-pane refresh, because the chrome is the
- * shell both planning views mount and may not depend on either view's folder. The frame is the one the page
- * already hands Turbo when it opens a work package beside the view.
+ * The Turbo frame Rails renders the split pane into, and the event it dispatches there once a navigation has
+ * rendered. Named here because the chrome is the shell both views mount and may not depend on either view's folder.
  */
 const SPLIT_VIEW_FRAME_ID = 'content-bodyRight';
 const SPLIT_VIEW_FRAME_LOAD_EVENT = 'turbo:frame-load';
@@ -209,14 +179,9 @@ const SPLIT_VIEW_FRAME_LOAD_EVENT = 'turbo:frame-load';
 const SAVE_FAILURE_KEY = 'js.hal.error.general';
 
 /**
- * Re-read the Turbo frame the page's module renders its list of views into, for `queryId`.
- *
- * The list is server-rendered and decides which entry is selected from the query id it is requested
- * with, so a view the React tree created, saved or renamed reaches it only by asking the frame for it
- * again. This is the reload the replaced page's `SubmenuService` performs: rewriting the frame's `src`
- * makes Turbo fetch it, and a frame that already shows the address it is asked for is reloaded
- * instead — which is what a rename, whose id does not change, needs to pick up its new name. A page
- * that renders no such frame is left alone rather than given one of its own.
+ * Re-read the Turbo frame the page's module renders its list of views into, for `queryId`: the list decides its selected
+ * entry from the query id it is requested with, so a view created, saved or renamed reaches it only by asking the frame
+ * again. A frame already showing the address it is asked for is reloaded instead, which is what a rename needs.
  */
 export function reloadSideMenu(queryId:string, location:Pick<Location, 'pathname'> = window.location):void {
   const frameId = SIDE_MENU_FRAMES.find(([segment]) => location.pathname.includes(segment))?.[1];
@@ -257,11 +222,8 @@ export function reloadSideMenu(queryId:string, location:Pick<Location, 'pathname
 }
 
 /**
- * File a query a save created under the page's module's list of views.
- *
- * The module's list is server-rendered from those records, so it answers with the created query only
- * once the record exists. This is the write the replaced list service made between creating the query
- * and re-reading the list, and a page whose module is not named in `CREATED_VIEW_TYPES` needs none.
+ * File a query a save created under the page's module's list of views, which is server-rendered from those
+ * records: a page whose module is not named in `CREATED_VIEW_TYPES` needs no write.
  */
 async function fileUnderModuleList(
   location:Pick<Location, 'pathname'>,
@@ -280,26 +242,22 @@ async function fileUnderModuleList(
   await apiPost(viewsPath(viewType), { _links: { query: { href } } });
 }
 
-/** A document read by key, whether or not its shape is known. */
 function fieldOf(resource:unknown):Record<string, unknown> {
   return asRecord(resource) ?? {};
 }
 
-/** A non-empty string field of a document, or `undefined` when it carries none. */
 function textField(resource:unknown, key:string):string|undefined {
   const value = fieldOf(resource)[key];
 
   return typeof value === 'string' && value !== '' ? value : undefined;
 }
 
-/** A boolean field of a document, or `undefined` when it carries anything else there. */
 function booleanField(resource:unknown, key:string):boolean|undefined {
   const value = fieldOf(resource)[key];
 
   return typeof value === 'boolean' ? value : undefined;
 }
 
-/** The identifier of a stored document, or `undefined` when it carries none. */
 function documentId(resource:unknown):string|undefined {
   const value = fieldOf(resource).id;
 
@@ -322,8 +280,8 @@ function lastSegment(href:string|undefined):string {
 }
 
 /**
- * The values a filter document holds, in whichever shape the API renders them: a plain `values`
- * array for a filter on primitives, and `_links.values` for a filter on records such as projects.
+ * The values a filter document holds, in whichever shape the API renders them: a plain `values` array for a filter
+ * on primitives, `_links.values` for one on records such as projects.
  */
 function filterValues(document:unknown):unknown[] {
   const record = fieldOf(document);
@@ -345,7 +303,6 @@ function filterHrefs(document:unknown):string[] {
     .filter((href) => href !== '');
 }
 
-/** The name a filter document names itself by: the last segment of its `filter` link. */
 function filterNameOf(document:unknown):string {
   const links = asRecord(fieldOf(document)._links);
 
@@ -353,13 +310,9 @@ function filterNameOf(document:unknown):string {
 }
 
 /**
- * The title a planning page shows for the query it holds: the stored query's own name, or the view's
- * unsaved title until a document names it.
- *
- * This is the replaced page's `queryTitle()`, and it is the one resolution of that fact: the toolbar, the
- * last breadcrumb and the document title all read it, so no two of them can name the view differently.
- * The caller's string is the fallback rather than the answer because a view the server has not stored yet
- * has no name to show — `js.calendar.unsaved_title` is what `Pages::Calendar#expect_title` defaults to.
+ * The title a planning page shows for the query it holds: its one resolution, read by the toolbar, the last
+ * breadcrumb and the document title, so none of them can name the view differently. The caller's string is the
+ * fallback because a view the server has not stored yet has no name to show.
  */
 export function queryTitle(query:HalResourceShape|undefined, fallbackTitle:string):string {
   return isPersistedQuery(query) ? (textField(query, 'name') ?? fallbackTitle) : fallbackTitle;
@@ -368,24 +321,10 @@ export function queryTitle(query:HalResourceShape|undefined, fallbackTitle:strin
 /**
  * Make the document title name the view, keeping the project and application parts of the layout's own title.
  *
- * The replaced page's `OpTitleService#setFirstPart` (`frontend/src/app/core/html/op-title.service.ts`) replaced
- * the first part of whatever title the document carried, and it kept the parts behind it. It could, because
- * the server was the only writer: the title Rails rendered has the view's name first, then the project and the
- * application, and only that first part changed as the user saved.
- *
- * Here the split pane beside the page writes the title as well, putting the work package's subject in the
- * first part and not always keeping the view's name behind it, so the title a write meets says nothing
- * reliable about which parts are the view's and which are the tail. The head tag does: the layout
- * (`app/views/layouts/_common_head.html.erb`) writes the whole title it rendered for the page into
- * `meta[name="app_title"]` — `page_title(*html_title_parts)` joins the view's name, the project and the
- * application — and a frame load never rewrites a head tag. So the tail is every part of that content behind
- * its own first, and the view's title goes in front of it. Reading the tail from the tag rather than from the
- * current title is what makes the write the same in every state: a guard on what the document happens to
- * carry lands on the tag's whole content as the tail once a pane has taken the view's name out of the title,
- * which names the view twice on the next write.
- *
- * A page that carries no tag, an empty one, and one whose content holds no separator all have no tail to keep:
- * the view's title stands alone rather than before a separator with nothing behind it.
+ * The split pane writes the title too, so the current title says nothing reliable about which parts are the view's.
+ * The head tag does: the layout writes the whole title it rendered into `meta[name="app_title"]` and a frame load
+ * never rewrites a head tag, so the tail is that content behind its own first part. Reading it from the tag rather
+ * than from the current title keeps the write the same in every state.
  */
 function writeDocumentTitle(titleText:string):void {
   const appTitle = document.querySelector<HTMLMetaElement>(APP_TITLE_META_SELECTOR)?.content ?? '';
@@ -395,15 +334,10 @@ function writeDocumentTitle(titleText:string):void {
 }
 
 /**
- * The locale key of the section the breadcrumb names in front of the page's own title.
- *
- * The mapping is the replaced pages' `PartitionedQuerySpacePageComponent#currentMenuSectionHeader`
- * (`frontend/src/app/features/work-packages/routing/partitioned-query-space-page/partitioned-query-space-page.component.ts:177-181`),
- * which the calendar and the planner inherit: a page that shows no stored query shows the default one,
- * a favourited query is the starred section, a query its owner shared is the global one, and every
- * other stored query is the owner's own. The address decides whether a query is named at all, so the
- * settings a page carries in `query_props` alone — the parameters a filter edit writes while the page
- * stays on the query its path names — leave the section where it was.
+ * The locale key of the section the breadcrumb names in front of the page's own title: a page that shows no
+ * stored query shows the default one, a favourited query is the starred section, a query its owner shared is the
+ * global one, and every other stored query is the owner's own. The address decides whether a query is named at
+ * all, so settings a page carries in `query_props` alone leave the section where it was.
  */
 export function sectionKeyOf(
   address:Pick<UrlState, 'queryId'>,
@@ -420,27 +354,21 @@ export function sectionKeyOf(
   return booleanField(query, 'public') === true ? GLOBAL_SECTION_KEY : CUSTOM_SECTION_KEY;
 }
 
-/** A query document carrying the name a save is to write, which is what makes the write a rename. */
 interface TitledQuery extends HalResourceShape {
   name?:string;
 }
 
 /**
- * The query document with `name` on it.
- *
- * The name travels on the document rather than as an option because a save that names its query creates
- * one: a document that already carries the name keeps the write an update of the query the view shows.
+ * The query document with `name` on it: the name travels on the document because a save that names its query creates
+ * one, while a document that already carries the name is updated.
  */
 function namedQuery(query:HalResourceShape|undefined, name:string):TitledQuery {
   return { ...(query ?? {}), name };
 }
 
 /**
- * The filter documents a query carries, or none while the query has not loaded.
- *
- * The API renders them as a top-level `filters` array (`QueryRepresenter#filters` derives it from
- * the query's own filters), so a reader that looked for an embedded relation instead would find no
- * filter on any query the server answers.
+ * The filter documents a query carries: a top-level `filters` array, so a reader that looked for an embedded
+ * relation instead would find no filter on any query the server answers.
  */
 function queryFilters(query:HalResourceShape|undefined):unknown[] {
   const filters = fieldOf(query).filters;
@@ -457,11 +385,9 @@ function selectedProjectHrefs(query:HalResourceShape|undefined):string[] {
 }
 
 /**
- * The settings the query document describes, for a page whose URL carries none of its own.
- *
- * A saved view opens with its filters in the document and no `query_props` beside its id, so the
- * chrome reads them from there. The conversion is the filter panel's own, so the badge, the panel and
- * the edit a project selection builds on all name the filters by the same entries the rows show.
+ * The settings the query document describes, for a page whose URL carries none of its own: a saved view opens with
+ * its filters in the document and no `query_props` beside its id. The conversion is the filter panel's own, so the
+ * badge and the panel name the filters by the same entries the rows show.
  */
 function settingsFromQuery(query:HalResourceShape|undefined):QueryProps|undefined {
   if (query === undefined) {
@@ -472,12 +398,8 @@ function settingsFromQuery(query:HalResourceShape|undefined):QueryProps|undefine
 }
 
 /**
- * How many filters the badge counts: the ones the view applies, less the ones it never offers. It is
- * the count the replaced button read from its filter service —
- * `WorkPackageViewFiltersService#currentlyVisibleFilters`
- * (`frontend/src/app/features/work-packages/routing/wp-view-base/view-services/wp-view-filters.service.ts:279-284`)
- * — which counted the filters the panel held, so a set the panel reports as its own is counted as it
- * stands, and the badge and the panel's rows describe one set of filters rather than two.
+ * How many filters the badge counts: the ones the view applies, less the ones it never offers. A set the panel
+ * reports as its own is counted as it stands, so the badge and the panel's rows describe one set of filters.
  */
 function appliedFilterCount(
   props:QueryProps|undefined,
@@ -486,9 +408,8 @@ function appliedFilterCount(
 ):number {
   const hidden = invisibleFilters(hiddenFilters);
 
-  // The panel holds a set of its own while an edit of it cannot be written yet: the filter the user
-  // has just added is one of its rows before the query carries it, and the badge counts what the
-  // toolbar button stands for rather than only what the last write described.
+  // The panel holds a set of its own while an edit cannot be written yet: the filter just added is one of its rows
+  // before the query carries it, and the badge counts what the toolbar button stands for.
   if (heldFilters !== null) {
     return heldFilters.filter((name) => !hidden.has(name)).length;
   }
@@ -496,7 +417,6 @@ function appliedFilterCount(
   return (props?.f ?? []).filter((filter) => !hidden.has(filter.n)).length;
 }
 
-/** The view's settings with the `project` filter carrying the selection the toolbar reported. */
 function withProjectSelection(props:QueryProps|undefined, selection:ProjectIncludeSelection):QueryProps {
   const current = props ?? {};
   const filters = current.f ?? [];
@@ -515,20 +435,15 @@ function withProjectSelection(props:QueryProps|undefined, selection:ProjectInclu
 }
 
 /**
- * The page shell both planning views mount inside: the breadcrumb, the toolbar of the view's controls,
- * the filter area and the content column holding the view itself.
- *
- * It reproduces `primerized-partitioned-query-space-page.component.html` class for class, because the
- * recorded feature specs and their page objects select on that markup: the container and its partition
- * modifier, `#work-packages-filter-toggle-button`, `#work-packages-zen-mode-toggle-button`, the settings
- * button with its `#settingsDropdown`, `.work-packages--filters-optional-container`, and a content
- * column naming the `table` loading indicator.
+ * The page shell both planning views mount inside: the breadcrumb, the toolbar of the view's controls, the filter area
+ * and the content column holding the view itself. The feature specs and their page objects select on this markup: the
+ * container and its partition modifier, `#work-packages-filter-toggle-button`,
+ * `#work-packages-zen-mode-toggle-button`, the settings button with its `#settingsDropdown`,
+ * `.work-packages--filters-optional-container`, and a content column naming the `table` loading indicator.
  *
  * The right-hand column of the split view is not rendered here: Rails renders it through
- * `content_for :content_body_right`, outside the element, so this component fills the left column only.
- *
- * Whatever the query's load did, the chrome stays usable: the title falls back to the caller's string,
- * the filter area starts closed, and the settings menu opens regardless of the view's data.
+ * `content_for :content_body_right`, outside the element. Whatever the query's load did, the chrome stays usable: the
+ * title falls back to the caller's string, the filter area starts closed, and the settings menu opens regardless.
  */
 export function PageChrome({
   title,
@@ -554,7 +469,6 @@ export function PageChrome({
 
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [saving, setSaving] = useState(false);
-  // The filters the panel holds as its own set, or `null` while it follows the settings it is given.
   const [heldFilters, setHeldFilters] = useState<string[]|null>(null);
   const mounted = useRef(true);
 
@@ -565,15 +479,11 @@ export function PageChrome({
 
   const showSaveButton = useSaveButtonVisible(queryProps);
   const persisted = isPersistedQuery(query);
-  // The stored query's own name is the title; the caller's string is the view's unsaved one.
   const titleText = queryTitle(query, title);
   /*
-   * The settings the chrome describes. A view whose rendered settings differ from the ones its URL
-   * carries reports them (`appliedQueryProps`); otherwise the URL's own settings are the ones it
-   * renders, and a page whose URL carries none describes the query it loaded. The badge, the filter
-   * panel, the project include and every edit build on these -- while the save affordance stays derived
-   * from the URL alone, because a page whose address carries no `query_props` names a query that is
-   * stored exactly as it stands.
+   * The settings the chrome describes: the view's rendered ones when it reports them, otherwise the URL's own,
+   * otherwise the query it loaded. The save affordance stays on the URL alone: a page whose address carries no
+   * `query_props` names a query that is stored exactly as it stands.
    */
   const appliedProps = appliedQueryProps
     ?? queryProps
@@ -585,28 +495,26 @@ export function PageChrome({
     [appliedProps, heldFilters, hiddenFilters],
   );
   const loading = query === undefined;
-  // The section the side menu files the page's query under, which the breadcrumb names in front of the
-  // page's own title as the replaced shell did. It is derived here rather than passed in, so a view
-  // renders it without telling the chrome anything the chrome cannot read for itself.
+  // The section the side menu files the page's query under, derived here rather than passed in, so a view renders
+  // it without telling the chrome anything the chrome cannot read for itself.
   const sectionKey = sectionKeyOf(readUrlState(), query);
-  // The name the document title is to carry, or nothing while the page has no query document to name it by.
   const assertedTitle = query === undefined ? null : titleText;
 
   /**
-   * Make the document title name the view, in the one place the layout wrote it.
+   * Make the document title name the view, in the one place the layout wrote it. Nothing happens before the query has
+   * answered -- a loading page has no name to show -- and the effect is what keeps the title in step with a save.
    *
-   * This is the job of the replaced page's `OpTitleService#setFirstPart`, which `writeDocumentTitle` performs.
-   * Nothing happens before the query has answered: a loading page has no name to show, and the replaced page
-   * left the server's title in place until its query arrived. The effect is what keeps the title in step with a
-   * save, which the server-rendered title alone never did (QAF-10).
+   * This is the job the replaced page's `OpTitleService#setFirstPart` did, through `writeDocumentTitle`, and it is why
+   * the title follows a save where the server-rendered title alone never did: the replaced page left the server's
+   * title in place until its query arrived.
    *
-   * The split pane beside the page is why the title is asserted a second time, on the frame's own load. Rails
-   * renders that pane into the `content-bodyRight` frame, and the work package it shows names itself in the
-   * first part of the title, so opening one renames the browser tab without touching either the query or the
-   * view's title — the two things the effect above watches. Closing the pane empties the frame and writes
-   * nothing back, so without the handler the tab keeps naming a work package the page no longer shows, which
-   * the replaced page avoided by re-asserting its own name when its query reloaded. A pane that still holds a
-   * work package is left alone: the tab names it until the user closes it, exactly as the reference page does.
+   * The split pane beside the page is why the title is asserted a second time, on the frame's own load. Rails renders
+   * that pane into the `content-bodyRight` frame, and the work package it shows names itself in the first part of the
+   * title, so opening one renames the browser tab without touching either the query or the view's title -- the two
+   * things the effect above watches. Closing the pane empties the frame and writes nothing back, so without the
+   * handler the tab keeps naming a work package the page no longer shows, which the replaced page avoided by
+   * re-asserting its own name when its query reloaded. A pane that still holds a work package is left alone: the tab
+   * names it until the user closes it, exactly as the reference page does.
    */
   useEffect(() => {
     if (assertedTitle === null) {
@@ -659,13 +567,8 @@ export function PageChrome({
   }, [appliedProps, onFiltersChange]);
 
   /**
-   * Report a stored query to the view, and re-read the module's side menu for it.
-   *
-   * The list of the module's views is Rails-rendered into a Turbo frame of its own, and it decides
-   * which entry is selected from the query it was requested for, so a view created, saved or renamed
-   * in the React tree reaches the list only by asking the frame for it again. That is the reload the
-   * replaced page performed after every save, through its `SubmenuService`; without it the list keeps
-   * the entries it was rendered with and marks none of them, until the page is visited again.
+   * Report a stored query to the view, and re-read the module's side menu for it: without the reload the list keeps
+   * the entries it was rendered with and marks none of them until the page is visited again.
    */
   const reportSavedQuery = useCallback((saved:HalResourceShape):void => {
     const id = documentId(saved);
@@ -721,12 +624,8 @@ export function PageChrome({
   }, [persisted, query, queryProps, reportSavedQuery, t, toast]);
 
   /**
-   * Store the name the title field was emptied of.
-   *
-   * The replaced page binds `(onEmptySubmit)="updateTitleName('')"`
-   * (`primerized-partitioned-query-space-page.component.html`), which writes the query with the name
-   * it was left with: clearing the title is a change the user made, so it travels the save path a
-   * rename uses rather than stopping at the error the field paints. A refusal is reported by that path.
+   * Store the name the title field was emptied of: clearing the title is a change the user made, so it travels the
+   * save path a rename uses rather than stopping at the error the field paints.
    */
   const clearTitle = useCallback(():void => {
     saveTitle('');
@@ -790,10 +689,9 @@ export function PageChrome({
 
       <div className={FILTER_AREA_CLASSES}>
         {/*
-          The panel keeps the URL's own settings rather than the applied ones: its rows come from the
-          query document, and its edits build on the settings that document was written with. A page
-          whose URL carries none therefore starts from the document's filters, which are the filters
-          the view draws for any stored query -- while the badge above counts the set the view renders.
+          The panel keeps the URL's own settings rather than the applied ones: its rows come from the query document,
+          and its edits build on the settings that document was written with, while the badge counts the set the
+          view renders.
         */}
         <FilterContainer
           query={query}

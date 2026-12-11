@@ -26,12 +26,8 @@
 //++
 
 /**
- * Identity of the project the current page was rendered for, as Rails wrote it
- * into the `current_project` meta tag.
- *
- * These values describe the page, they grant nothing. Permissions, enterprise
- * gating and scoping stay Rails' work, so nothing read from here may be used to
- * decide whether a user is allowed to see or change something.
+ * The project the page was rendered for. Describes the page and grants nothing: permissions, enterprise
+ * gating and scoping stay Rails' work, and the tag is read here rather than imported from the Angular app.
  */
 export interface ProjectIdentity {
   id:string;
@@ -39,28 +35,13 @@ export interface ProjectIdentity {
   name:string;
 }
 
-/**
- * The server-rendered project meta tag, or `null` in global, project-less mode,
- * where Rails omits the tag altogether.
- *
- * Deliberately local rather than shared: the React layer imports nothing from
- * the Angular app, so this is not the Angular meta helper by another name.
- */
 function currentProjectMeta():HTMLMetaElement|null {
   return document.head.querySelector<HTMLMetaElement>('meta[name="current_project"]');
 }
 
 /**
- * Read the current project's identity from the page.
- *
- * Returns `undefined` in global, project-less mode, and when the rendered id is
- * empty: an empty id cannot address a project, so it must not yield an identity
- * an API path could interpolate.
- *
- * The tag is re-read on every call rather than cached. A custom element's
- * `connectedCallback` can run synchronously during Turbo's DOM swap, before
- * `turbo:render`/`turbo:load` are dispatched, so a cached value would hand back
- * the previous page's project.
+ * `undefined` in global, project-less mode and for an empty id, which must not yield an identity an API
+ * path could interpolate. Re-read per call, never cached, so a callback inside Turbo's swap sees no stale tag.
  */
 export function readProject():ProjectIdentity|undefined {
   const element = currentProjectMeta();

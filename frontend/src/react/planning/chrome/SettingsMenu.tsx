@@ -48,9 +48,9 @@ import { IcalSharingModal } from './IcalSharingModal';
  * calendar on the calendar only. Whether a user may act on the query arrives as a prop — nothing here
  * reads a role, asks an authorisation service or infers a permission from the server — and an entry the
  * caller withholds is rendered `inactive` and does nothing when pressed, which is what the recorded specs
- * click to prove the action is closed to that user. Sharing is the one entry whose decision may also arrive
- * in the query document itself, because the server publishes that action only for a query it will mint a
- * token for; a caller that decides nothing therefore leaves that relation to answer.
+ * click to prove the action is closed to that user. Where the caller decides nothing, the query document's
+ * own relations answer: the server publishes `updateImmediately`, `delete` and `icalUrl` only for the actions
+ * it will carry out for this caller, so an absent relation is the closed state and not a missing opinion.
  */
 
 /** The trigger's id, which is how the settings-menu page object opens the menu. */
@@ -99,6 +99,16 @@ const DELETE_KEY = 'js.toolbar.settings.delete';
 
 /** The relation a stored query publishes when the caller may delete it. */
 const DELETE_REL = 'delete';
+
+/**
+ * The relation the query publishes only for the caller whose write of it the server will accept.
+ *
+ * API v3 writes `updateImmediately` into the document of a query this caller may create or update, and leaves it
+ * out of one whose write it would refuse, so an absent relation is the closed state — the same reading `DELETE_REL`
+ * gets. `update` is published to every caller the server renders a form for, so it cannot answer this question.
+ */
+const UPDATE_IMMEDIATELY_REL = 'updateImmediately';
+
 const SHARE_CALENDAR_KEY = 'js.toolbar.settings.share_calendar';
 
 /** The query relation the calendar's sharing action is published under; the dialog's one write follows it. */
@@ -508,18 +518,29 @@ export function SettingsMenu({
   const deleteAllowed = canDeleteQuery
     || (isPersistedQuery(query) && publishesAction(query, DELETE_REL));
 
+  /**
+   * Whether Save, Save as and Rename view may be used.
+   *
+   * The query document publishes `updateImmediately` exactly when the server will accept a write of that query from
+   * this caller, so a document that has arrived and withholds the relation is stating that the write is closed to
+   * the user looking at it, and the entries whose only effect is that write go inactive. A page holding no document
+   * at all withholds nothing: a view that has not stored its query yet, and a load still in flight, keep the write
+   * usable and report a failure of their own through the toast, rather than going dead while the query loads.
+   */
+  const writeAllowed = query === undefined || publishesAction(query, UPDATE_IMMEDIATELY_REL);
+
   const entries:MenuEntry[] = [
     {
-      key: 'save', label: t(SAVE_KEY), icon: 'icon-save', inactive: false, activate: save,
+      key: 'save', label: t(SAVE_KEY), icon: 'icon-save', inactive: !writeAllowed, activate: save,
     },
     {
-      key: 'save-as', label: t(SAVE_AS_KEY), icon: 'icon-save', inactive: false, activate: openSaveDialog,
+      key: 'save-as', label: t(SAVE_AS_KEY), icon: 'icon-save', inactive: !writeAllowed, activate: openSaveDialog,
     },
     {
-      // Renaming writes the new name to the stored query, so an entry without one is closed — the state the
-      // replaced menu's own `!query.id` test produced. The permission half of that test has already removed
-      // the whole button, which is why only the query itself is left to read here.
-      key: 'rename', label: t(RENAME_KEY), icon: 'icon-edit', inactive: !isPersistedQuery(query), activate: rename,
+      // Renaming writes the new name to the stored query, so the entry is closed without one — the state the
+      // replaced menu's own `!query.id` test produced — and closed again for a caller whose write the document
+      // does not publish, which is the other half of the permission test the replaced menu applied.
+      key: 'rename', label: t(RENAME_KEY), icon: 'icon-edit', inactive: !isPersistedQuery(query) || !writeAllowed, activate: rename,
     },
     {
       key: 'delete', label: t(DELETE_KEY), icon: 'icon-delete', inactive: !deleteAllowed, activate: remove,

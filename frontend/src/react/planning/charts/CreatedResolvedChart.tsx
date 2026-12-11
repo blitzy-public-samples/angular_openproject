@@ -25,15 +25,10 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-// The sprint report's created-resolved chart: the work packages opened against the ones closed over
-// the sprint's window, with the area between the two lines painted so that the reader sees at a
-// glance which of them leads.
-//
-// A port of the Angular chart rather than a rewrite: the payload arrives finished from the server, so
-// what this component owns is the drawing it asks for -- the styling of its two series, the band
-// between them, the reading of the axis, the controls standing beside it, and the words that stand in
-// for the picture for a reader who cannot see it. Everything the sprint charts share, and the one
-// place a malformed payload is reported, is in `useSeriesChart`.
+/*
+ * One sprint report's created-resolved chart: what was opened against what was closed over the sprint's window,
+ * the area between them painted. The payload arrives finished; the shared hook is the one place it is reported.
+ */
 
 import { useCallback, useRef, useState } from 'react';
 import type { RefObject } from 'react';
@@ -51,12 +46,8 @@ import { useI18n } from '../i18n/useI18n';
 
 type CreatedResolvedKey = 'created'|'resolved';
 
-// ORDER IS SIGNIFICANT: the legend and the tooltip read in the order these are declared. It is
-// not the order the lines are drawn in -- the band is painted with the series that declares it,
-// so created takes the higher `order` to be drawn first and leave both lines above the band.
-//
-// Which of the two leads is the whole question the chart answers, so the band between them is
-// red while work is arriving faster than it is finished and green while it is not.
+// ORDER IS SIGNIFICANT: the legend and the tooltip read in this order, and the band is painted with the
+// series that declares it -- created takes the higher `order`, so both lines are drawn above the band.
 const CREATED_RESOLVED_SERIES_STYLE:Record<CreatedResolvedKey|NonWorkingKey, SeriesStyle<CreatedResolvedKey>> = {
   created: {
     swatch: 'rect',
@@ -94,28 +85,18 @@ function paleGreen():string {
   return getCSSVariable('--display-green-scale-2', '#b1efc8');
 }
 
-// Both series are counted at the same instants, so a cursor reads them by position. The burndown's
-// `series-at-x` exists because its guideline runs at another rate; borrowing it here would report
-// points this chart never draws together.
+// Both series are counted at the same instants, so a cursor reads them by index; the burndown's `series-at-x`
+// exists because its guideline runs at another rate, which here would report points the chart never draws together.
 const INTERACTION:ChartOptions<'line'>['interaction'] = { mode: 'index', intersect: false };
 
-// The words standing in for the picture: what each series closed each day at, which is the utterance
-// the burndown makes of its own series. The reader's locale and the zone the axis placed the points
-// in are handed over by the shared hook rather than re-derived here, because a summary keyed to
-// another zone would announce days the axis does not draw them under.
-//
-// It is spoken in `js.burndown_chart.chart_day` and `chart_value`, the generic pair for a value on a
-// day: no created-resolved wording exists for it, and this work adds no translation key.
+// Each series spoken as the value it closed each day at, in the generic `chart_day` and `chart_value`
+// pair of the burndown: no created-resolved wording exists, and no translation key is added here.
 const describeSeries:NonNullable<UseSeriesChartOptions<CreatedResolvedKey>['describe']> = (series, t, locale, zone) => (
   spokenDays(closingValuesPerDay(series, zone), t, locale)
 );
 
-// The name the chart gives itself, which is what names its canvas and what its spoken description
-// opens with: the payload's own series labels in the order the legend reads them, so a reader meets
-// the chart in their own language -- Rails translated those labels into the payload. The non-working
-// days stand among the legend entries without being a series the chart counts, so they are no part of
-// the name, and a payload carrying no entry at all has no series to be named after and falls back to
-// the title of the axis, which is the unit the chart is counted in.
+// The name the chart gives itself and what its spoken description opens with: the payload's own labels,
+// Rails having translated them, with the non-working days no part of it and the axis title the fallback.
 function chartNameOf(entries:{ id:string; label:string }[], fallback:string):string {
   const labels = entries
     .filter((entry) => entry.id !== NON_WORKING_KEY)
@@ -125,42 +106,21 @@ function chartNameOf(entries:{ id:string; label:string }[], fallback:string):str
 }
 
 interface CreatedResolvedChartProps {
-  /** The payload as Rails rendered it into the element's `chart-data` attribute. */
   chartData:string;
 
-  /**
-   * The instance's configured date format, as `GET /api/v3/configuration` publishes it and as the
-   * Angular chart read it through the timezone service's `getDateFormat()`. It is what an axis tick
-   * and a daily tooltip header are spelled in; absent, the locale's own 'L', which is what that
-   * service answers for an instance that configures none.
-   */
   dateFormat?:string;
 
-  /**
-   * The instance's configured time format, as `GET /api/v3/configuration` publishes it and as the
-   * Angular chart read it through the timezone service's `getTimeFormat()`. It is what a payload
-   * sampled by the hour is spelled in; absent, the locale's own 'LT'.
-   */
   timeFormat?:string;
 }
 
-/**
- * One sprint report's created-resolved chart, drawn where the Angular chart drew it.
- *
- * The drawing is never the only reading: the canvas is named for the series it counts and described
- * for a reader who cannot see it, with a description spoken from the same payload the lines are
- * drawn from.
- */
 export function CreatedResolvedChart({ chartData, dateFormat, timeFormat }:CreatedResolvedChartProps) {
   const { t } = useI18n();
 
-  // The series a reader has switched off, through a control standing beside the canvas. A set rather
-  // than a flag per series, because the hook marks every dataset whose series is in it: the drawing
-  // then reads as one the reader turned off rather than one the payload left out.
+  // The series a reader has switched off: the hook marks each dataset whose series is in the set, so the
+  // drawing reads as one turned off rather than one the payload left out.
   const [hiddenSeries, setHiddenSeries] = useState<ReadonlySet<CreatedResolvedKey|NonWorkingKey>>(() => new Set());
 
-  // A new set for every press: the hook derives the datasets from the set it is handed, so a set
-  // changed in place would leave the drawing as it was.
+  // A new set for every press: a set changed in place would leave the drawing as it was.
   const toggleSeries = useCallback((id:CreatedResolvedKey|NonWorkingKey) => {
     setHiddenSeries((hidden) => {
       const next = new Set(hidden);
@@ -175,9 +135,7 @@ export function CreatedResolvedChart({ chartData, dateFormat, timeFormat }:Creat
     });
   }, []);
 
-  // The reading of the values drawn, which titles the y axis. It is not the name of the chart: a
-  // reader told the picture shows "Work packages" learns the unit it counts rather than which of the
-  // report's charts they are on, so the canvas is named from the payload's own labels instead.
+  // The unit the y axis is counted in, which is not the chart's name: "Work packages" names no chart.
   const yAxisTitle = t('js.created_resolved_chart.work_packages');
 
   const {
@@ -190,34 +148,26 @@ export function CreatedResolvedChart({ chartData, dateFormat, timeFormat }:Creat
     timeFormat,
     interaction: INTERACTION,
     hiddenSeries,
-    // A click on a swatch the chart itself draws takes the same path as a press on a control beside it:
-    // the set held here is the one fact either surface reads, so the two can never disagree.
+    // A click on a swatch the chart itself draws takes the same path as a press on a control beside it.
     onToggleSeries: toggleSeries,
     idPrefix: 'op-created-resolved-chart',
     describe: describeSeries,
   });
 
-  // The handle the keys below read the drawn points through, rather than an instance this component
-  // owns: the canvas is chart.js's, and holds it for as long as the canvas is on the page.
+  // A reading handle rather than an owner: `react-chartjs-2` creates and releases the chart.
   const chartRef = useRef<Chart<'line'>|null>(null);
   const keyboard = useChartTooltipKeyboard(chartRef);
 
-  // A payload this chart cannot draw and a payload holding nothing to draw leave the reader in the
-  // same place, so both get the blankslate rather than an empty canvas. The diagnostic a malformed
-  // payload earns is the shared hook's, and is reported there once.
+  // A payload this chart cannot read and one holding nothing to draw leave the reader in the same place,
+  // so both get the blankslate; the diagnostic a malformed payload earns is the shared hook's, reported once.
   if (malformed || !hasChartData || data === null || options === null) {
     return <NoResults />;
   }
 
   const chartName = chartNameOf(legendEntries, yAxisTitle);
 
-  // The name is spoken before the days, so that what names the canvas and what describes it agree on
-  // which chart this is rather than leaving the reader to infer it from the values alone.
   const spokenDescription = description.length === 0 ? chartName : `${chartName}. ${description}`;
 
-  // One control per entry the legend draws, in the order it draws them, each reading as on while its
-  // series is drawn: the legend of a canvas is a picture, and a reader without a pointer reaches the
-  // same toggles here.
   const toggles = legendEntries.map((entry) => ({
     label: entry.label,
     shown: !hiddenSeries.has(entry.id),
@@ -230,11 +180,8 @@ export function CreatedResolvedChart({ chartData, dateFormat, timeFormat }:Creat
     <>
       <div className="position-relative mx-auto op-sprint-chart--canvas">
         <Line
-          // A reading handle rather than an owner: the keys spread below read the drawn points
-          // through it, while `react-chartjs-2` remains the single owner of the instance's lifetime
-          // and releases it when the canvas goes away. `react-chartjs-2` types the slot as one
-          // holding `undefined` between charts, so the two are reconciled here rather than by
-          // changing what either promises.
+          // A reading handle: `react-chartjs-2` types the slot as holding `undefined` between charts,
+          // which is reconciled here rather than by changing what either promises.
           ref={chartRef as unknown as RefObject<Chart<'line', SeriesPoint[]>|undefined>}
           data={data}
           options={options}
@@ -242,9 +189,7 @@ export function CreatedResolvedChart({ chartData, dateFormat, timeFormat }:Creat
           aria-label={chartName}
           aria-describedby={descriptionId}
           fallbackContent={<span id={descriptionId}>{spokenDescription}</span>}
-          // The canvas fills the box `op-sprint-chart--canvas` has already sized, so the first painted
-          // frame draws in the widget's own box instead of in the 300 by 150 canvas the browser gives
-          // one that carries no size. `maintainAspectRatio: false` leaves the drawing itself as it was.
+          // Fills the box `op-sprint-chart--canvas` has sized rather than the browser's 300 by 150 default.
           style={{ width: '100%', height: '100%', display: 'block' }}
           {...keyboard}
         />

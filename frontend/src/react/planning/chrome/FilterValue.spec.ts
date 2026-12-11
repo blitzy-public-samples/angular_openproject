@@ -80,7 +80,7 @@ const SPACER_KEY = 'js.filter.value_spacer';
 const CSRF_TOKEN = 'test-csrf-token';
 const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 
-/** A filter name and a filter value a user could type, holding markup nobody should build (AAP 0.11.4). */
+/** A filter name and a filter value a user could type, holding markup nobody should build. */
 const HOSTILE_TEXT = '<img src=x onerror="window.__filterValuePwned = true">';
 const PWNED_FLAG = '__filterValuePwned';
 
@@ -242,7 +242,7 @@ function requestUrl(input:unknown):string {
 
 /**
  * Answers the routes a case declares and rejects everything else, so a request to anything but the HAL
- * hrefs the row legitimately follows fails the case instead of passing quietly (AAP 0.10.2).
+ * hrefs the row legitimately follows fails the case instead of passing quietly.
  */
 function stubRoutes(routes:StubRoute[]):Mock {
   const byUrl = new Map(routes.map((route) => [route.url, route]));

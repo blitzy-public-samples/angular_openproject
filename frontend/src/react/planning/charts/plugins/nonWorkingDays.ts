@@ -25,23 +25,9 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-// A plugin for chart.js that renders a background band for non-working days.
-// The non-working days behave like a dataset but have no data in the chart.js sense to back it up.
-// For every non-working day, the plugin provides a gray background band. Even though days typically
-// don't have a time zone, users perceive a day to start at midnight and end at midnight of the next day.
-// This makes them subject to the time zone of the chart. While the days are just provided as dates, the zone
-// is also passed in and then used to determine the start and end of the day according to that time zone. Most of the
-// time, this will be the local time zone of the user.
-//
-// The non-working days can have a legend and be toggled like any other series. Rather than hand
-// rolling that, a caller stands them in with a dataset carrying no points: chart.js draws nothing
-// for it, but it earns a legend entry and a visibility that the default legend toggles, and this
-// plugin follows it through +datasetIndex+. The painting is hand rolled because there is no data
-// for chart.js to draw.
-//
-// The bands are painted behind the datasets, as a background. A chart whose values all sit below zero
-// is the exception: its area fill covers the whole plot, so the bands are painted over that fill
-// instead, once the filling dataset has been drawn.
+/*
+ * Draws non-working days as background bands, painted by hand: the intervals carry no data for chart.js.
+ */
 
 import {
   Animations, Chart, ChartType, Plugin, Scale,
@@ -63,7 +49,7 @@ export interface NonWorkingDaysPluginOptions {
 }
 
 declare module 'chart.js' {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- declaration merging needs the type parameter to match chart.js's declaration
   interface PluginOptionsByType<TType extends ChartType> {
     'non-working-days':NonWorkingDaysPluginOptions;
   }
@@ -74,14 +60,10 @@ export interface Band {
   width:number;
 }
 
-// The end of the fade at which the bands are fully shown. How solid they look at that point is
-// the color's own business, its alpha included.
 const SHOWN_OPACITY = 1;
 
-// An interval covers whole days in +zone+, so it starts at local midnight and runs up to the
-// end of its last day rather than its start. Advancing by a day rather than by 24 hours keeps
-// a daylight saving transition inside the band -- one falls on a Sunday, so a weekend band
-// spans it every autumn and spring.
+// An interval covers whole days in the payload's zone and ends with its last day. Advancing by a day rather
+// than 24 hours keeps a daylight-saving transition inside the band.
 export function bandFor(interval:NonWorkingInterval, scale:Scale, zone:string):Band|null {
   const from = moment.tz(interval.from, 'YYYY-MM-DD', true, zone);
   const to = moment.tz(interval.to, 'YYYY-MM-DD', true, zone).add(1, 'day');
@@ -100,7 +82,7 @@ export function bandFor(interval:NonWorkingInterval, scale:Scale, zone:string):B
   return { left, width: right - left };
 }
 
-// Exported so that the dataset standing in for the bands can wear their color in the legend.
+// Exported for the stand-in dataset's legend color, and read on demand so a theme switch reaches the next draw.
 export function nonWorkingDaysColor():string {
   return getCSSVariable('--bgColor-neutral-muted', '#818b981f');
 }
@@ -116,8 +98,7 @@ interface BandsState {
 
 const states = new WeakMap<Chart, BandsState>();
 
-// A chart with the animation turned off gets none here either. A scriptable duration is not
-// resolvable outside an element's context, so it counts as off rather than being guessed at.
+// A scriptable duration is not resolvable outside an element's context, so it counts as off rather than being guessed at.
 function fadeDuration(chart:Chart):number {
   const animation = chart.options.animation;
   const duration = animation === false ? 0 : animation?.duration;
@@ -133,28 +114,18 @@ function fade(chart:Chart, state:BandsState, opacity:number):void {
   }).update(state, { opacity });
 }
 
-// A chart whose every plotted value is negative puts the zero line at the top of the plot area or
-// above it. The area fill of the series then covers the whole plot, and the bands, painted under the
-// datasets as they are for any other chart, are painted under that fill and cannot be seen. Such a
-// chart paints its bands once the filling dataset has been drawn instead, which puts them above the
-// fill and below the strokes of the datasets drawn after it.
+// A chart whose values are all negative puts the zero line at the top, where the area fill covers the whole plot.
 function fillsThePlot(chart:Chart):boolean {
   const zero = chart.scales.y?.getPixelForValue(0);
 
   return zero !== undefined && zero <= chart.chartArea.top;
 }
 
-// The first dataset painting an area of its own, which is what can cover the bands. A chart whose
-// datasets all leave theirs unfilled has nothing for the bands to be hidden under. `fill` is a line
-// dataset's property, and the charts that band are line charts; a dataset of any other type fills
-// nothing, which is what the cast reads it as.
+// `fill` is a line dataset's own property, so a dataset of any other type reads as filling nothing.
 function fillingDatasetIndex(chart:Chart):number {
   return (chart.data?.datasets ?? []).findIndex((dataset) => Boolean((dataset as { fill?:unknown }).fill));
 }
 
-// The filling dataset the chart actually draws: a series a reader has switched off from the legend is
-// not painted, so it can neither cover the bands nor be painted over, and the bands wait for the last
-// dataset instead of disappearing with it.
 function drawnFillingDatasetIndex(chart:Chart):number {
   const index = fillingDatasetIndex(chart);
 
@@ -218,16 +189,14 @@ export const NonWorkingDaysPlugin:Plugin = {
     paintBands(chart, options);
   },
 
-  // The negative chart: the bands go over the area fill that would otherwise hide them, and the
-  // datasets drawn after the filling one keep their strokes above them.
+  // The negative chart: the bands go over the area fill, and the datasets drawn after the filling one stay above them.
   afterDatasetDraw(chart:Chart, args, options:NonWorkingDaysPluginOptions) {
     if (fillsThePlot(chart) && args.index === drawnFillingDatasetIndex(chart)) {
       paintBands(chart, options);
     }
   },
 
-  // The same case for a chart that fills nothing, or whose filling series is switched off: there is no
-  // fill to be covered, so the bands are painted once every dataset has been.
+  // A plot that fills with no filling dataset drawn, none existing or the one that does being switched off: the bands go in last.
   afterDatasetsDraw(chart:Chart, _args, options:NonWorkingDaysPluginOptions) {
     if (fillsThePlot(chart) && drawnFillingDatasetIndex(chart) === -1) {
       paintBands(chart, options);

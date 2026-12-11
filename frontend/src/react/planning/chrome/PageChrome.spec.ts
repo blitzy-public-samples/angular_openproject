@@ -913,8 +913,7 @@ describe('PageChrome', () => {
     expect(container.querySelector('#filter_status')).not.toBeNull();
 
     // The save affordance is derived from the URL alone, and this address carries no `query_props`: the
-    // page names a query that is stored exactly as it stands, so nothing is offered to save
-    // (AAP §0.14.3).
+    // page names a query that is stored exactly as it stands, so nothing is offered to save.
     expect(container.querySelector(SAVE_BUTTON_SELECTOR)).toBeNull();
     expect(titleFieldOf(container).className).not.toContain('-changed');
   });

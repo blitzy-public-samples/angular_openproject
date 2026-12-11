@@ -33,15 +33,17 @@ interface VelocityChartElementProps {
   chartData:string;
 }
 
-// The attributes Rails writes are the whole contract between the server and the chart, so the
-// payload is handed on exactly as `chart-data` carries it: unparsed and unreported, because the
-// chart owns the one diagnostic a malformed payload earns and the element must not add a second. An
-// attribute left blank is no payload rather than a broken one, which the chart shows as its
-// no-results state. The headline figures above the chart are server-rendered, and the element's own
-// class list belongs to the call site — `d-block` is one of its classes and has to keep applying.
-//
-// `chart-data` is observed so that a page which replaces the sprint's payload in place re-renders the
-// chart with it: without that, only a replaced element would ever show a new payload.
+/*
+ * The attributes Rails writes are the whole contract between the server and the chart, so the
+ * payload is handed on exactly as `chart-data` carries it: unparsed and unreported, because the
+ * chart owns the one diagnostic a malformed payload earns and the element must not add a second. An
+ * attribute left blank is no payload rather than a broken one, which the chart shows as its
+ * no-results state. The headline figures above the chart are server-rendered, and the element's own
+ * class list belongs to the call site — `d-block` is one of its classes and has to keep applying.
+ *
+ * `chart-data` is observed so that a page which replaces the sprint's payload in place re-renders the
+ * chart with it: without that, only a replaced element would ever show a new payload.
+ */
 defineReactElement<VelocityChartElementProps>({
   tag: 'op-react-velocity-chart',
   observedAttributes: ['chart-data'],

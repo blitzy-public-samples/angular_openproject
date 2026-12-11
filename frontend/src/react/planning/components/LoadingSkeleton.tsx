@@ -34,16 +34,11 @@ const SKELETON_LINE_STYLE:CSSProperties = { width: '100%', height: '16px' };
 export interface LoadingSkeletonProps {
   loading:boolean;
 
-  /** Number of placeholder rows to render. */
   rows?:number;
 
-  /** Which placeholder shape each row renders. */
   variant?:'title' | 'content' | 'line';
 
-  /**
-   * Class of the placeholder's root element, i.e. the hook a view is waited on by.
-   * The planner passes `op-team-planner--wp-loading-skeleton`.
-   */
+  /** Class of the root element: an unstyled hook the consumer overrides. */
   className?:string;
 }
 

@@ -38,17 +38,8 @@ declare module 'chart.js' {
 
 const MODE = 'series-at-x';
 
-// The built-in index mode reads the same array index from every dataset, which only lines up
-// when they share their x values. Series sampled at different rates need matching by position.
-// Series that don't span the same interval as currently hovered, should not be considered at all.
-// E.g. on the burndown chart, the "remaining" series is most of the time sampled each hour. The "guideline"
-// series spanning the same interval is only sampled once per day. While the sprint is running, the "remaining (projection)"
-// starts at the current point in time, which is where "remaining" ends. When hovering over "remaining",
-// the matching "guideline" should be found, but not the "remaining (projection)".
-//
-// Matching by position means reading each series in ascending x. SeriesAtXPlugin holds a chart to
-// that, and is registered from here rather than left to the caller, so that asking for the mode and
-// being held to its terms are the same act -- there is no way to take one without the other.
+// The built-in index mode reads the same array index from every dataset, which only lines up when they share
+// their x values; series sampled at different rates must be matched by position, read in ascending x.
 export function seriesAtX(chart:Chart, position:{ x:number }, useFinalPosition?:boolean):InteractionItem[] {
   const items:InteractionItem[] = [];
 
@@ -75,8 +66,6 @@ function placedAt(points:Element[], index:number, useFinalPosition?:boolean):Pla
   return { index, x, skip: skip === true };
 }
 
-// A skipped point is a gap in the line: it holds its place in the array, and its x with it, but
-// nothing is drawn there. Walks from +from+ in +step+ to the first point that is.
 function drawnFrom(points:Element[], from:number, step:number, useFinalPosition?:boolean):Placed|null {
   for (let index = from; index >= 0 && index < points.length; index += step) {
     const placed = placedAt(points, index, useFinalPosition);
@@ -89,21 +78,8 @@ function drawnFrom(points:Element[], from:number, step:number, useFinalPosition?
   return null;
 }
 
-// In ascending order the cursor falls between two neighboring points, and only those two can be
-// nearest to it. Each step looks at the middle of what is left and throws away the half the cursor
-// is not in, so a series of any length is read about a dozen points deep rather than end to end.
-// The ends are read first: they are the span the series runs over, which decides whether it counts
-// at all, and they seed the halving without a further read.
-//
-// That the order holds is not checked here: SeriesAtXPlugin refuses a chart carrying an
-// unordered dataset while it is updating, so one can never reach an event. A dataset with
-// nothing drawn in it is a different matter and is settled on the spot, there being no span
-// to place the cursor against.
-//
-// The halving reads a midpoint's x without asking whether it is drawn, which it can because a gap
-// keeps its place on the axis: chart.js skips a point whose value is null, and places it at its own
-// x all the same. A point whose x is the missing one parses to null instead, which leaves the
-// dataset marked unordered, and so it never arrives here.
+// The halving reads a midpoint's x without asking whether it is drawn, which it can because a gap keeps
+// its place on the axis; that the order holds is not checked here, SeriesAtXPlugin refuses an unordered one.
 function runningIndex(meta:ChartMeta, x:number, useFinalPosition?:boolean):number {
   const points = meta.data;
   let low = drawnFrom(points, 0, 1, useFinalPosition);
@@ -113,11 +89,8 @@ function runningIndex(meta:ChartMeta, x:number, useFinalPosition?:boolean):numbe
     return -1;
   }
 
-  // A series built from one sample is a whole chart of one value: the axis has a single instant to
-  // place it at, so there is no interval a cursor could be inside of, and the span test below would
-  // leave the point a window no wider than itself with its tooltip unreachable. A series holding one
-  // *drawn* point among several is a different matter -- its span is the interval its points cover,
-  // and it is over once the cursor has passed it -- so this is stated on the series' own length.
+  // A series of one sample has no interval a cursor could be inside of, and the span test below would
+  // leave its tooltip unreachable.
   if (points.length === 1) {
     return low.index;
   }
@@ -136,8 +109,6 @@ function runningIndex(meta:ChartMeta, x:number, useFinalPosition?:boolean):numbe
     }
   }
 
-  // A gap can leave the halving standing on a point that is not drawn, so the nearest drawn one
-  // to either side takes its place.
   const left = low.skip ? drawnFrom(points, low.index, -1, useFinalPosition) : low;
   const right = high.skip ? drawnFrom(points, high.index, 1, useFinalPosition) : high;
 
@@ -158,10 +129,8 @@ function usesSeriesAtX(chart:Chart):boolean {
     .some((mode) => mode === MODE);
 }
 
-// series-at-x requires the data to be ordered in ascending x order. The following holds a chart to that order
-// at the first moment the answer is knowable and before any cursor can arrive. chart.js writes +_sorted+ while parsing,
-// part way through an update, so the hooks before that one would see the metaset default and refuse every chart.
-// All data sets are checked regardless of whether they are hidden or not. But datasets with empty data are exempted.
+// chart.js writes `_sorted` while parsing, part way through an update, so the hooks before that one would
+// see the metaset default and refuse every chart: this runs at the first moment the answer is knowable.
 export const SeriesAtXPlugin:Plugin = {
   id: MODE,
 
@@ -182,6 +151,5 @@ export const SeriesAtXPlugin:Plugin = {
   },
 };
 
-// Registered here, with the interaction mode, so that the two (the order enforcement and the interaction mode)
-// cannot be taken apart.
+// Registered here with the mode, so the order enforcement and the interaction mode cannot be taken apart.
 Chart.register(SeriesAtXPlugin);

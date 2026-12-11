@@ -30,7 +30,7 @@
  *
  * Only the network is stubbed: the query client is a real one, so a case that runs two gestures sees
  * the cache the second one is served from. The stub answers the capabilities address the endpoint
- * builder produces and rejects every other one, which is the closure check of AAP 0.10.2.
+ * builder produces and rejects every other one, which is the closure check.
  */
 
 import { renderHook, waitFor } from '@testing-library/react';
@@ -136,6 +136,7 @@ function mountHook(options:{
   principals?:{ id:string; name:string; href:string }[];
   queryProps?:QueryProps;
   projectId?:string;
+  onReadFailure?:(error:unknown) => void;
 } = {}) {
   const wrapper = ({ children }:{ children:ReactNode }) => createElement(
     QueryProvider,
@@ -148,6 +149,7 @@ function mountHook(options:{
       principals: options.principals ?? PRINCIPALS,
       queryProps: options.queryProps,
       projectId: options.projectId ?? PROJECT_ID,
+      onReadFailure: options.onReadFailure,
     }),
     { wrapper },
   );
@@ -344,14 +346,16 @@ describe('useAssignablePrincipals', () => {
     expect(requests).toHaveLength(1);
   });
 
-  it('answers that nothing is known when the read failed, so no lane is marked on a failed request', async () => {
+  it('answers that nothing is known when the read failed, and reports the failure once', async () => {
+    const message = 'The capabilities could not be read.';
     const fetchMock = vi.fn(() => Promise.resolve(
-      jsonResponse(500, { _type: 'Error', message: 'The capabilities could not be read.' }),
+      jsonResponse(500, { _type: 'Error', message }),
     ));
 
     vi.stubGlobal('fetch', fetchMock);
 
-    const { result } = mountHook();
+    const onReadFailure = vi.fn<(error:unknown) => void>();
+    const { result } = mountHook({ onReadFailure });
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -361,6 +365,63 @@ describe('useAssignablePrincipals', () => {
       expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: false });
     });
     expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: false });
+
+    // A failure nothing surfaces is a lane that stays unmarked with no reason given, so it reaches the
+    // caller once, carrying the failure the request produced.
+    await waitFor(() => {
+      expect(onReadFailure).toHaveBeenCalledTimes(1);
+    });
+    expect((onReadFailure.mock.calls[0][0] as Error).message).toBe(message);
+  });
+
+  it('reports a failure once however often it renders, and a later failure again', async () => {
+    const fetchMock = vi.fn(() => Promise.resolve(
+      jsonResponse(500, { _type: 'Error', message: 'The capabilities could not be read.' }),
+    ));
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onReadFailure = vi.fn<(error:unknown) => void>();
+    const wrapper = ({ children }:{ children:ReactNode }) => createElement(
+      QueryProvider,
+      { client },
+      children,
+    );
+    // The reporter is a fresh function on every render, so only the hook's memory of the failure it last
+    // reported keeps a re-render from raising the same failure a second time.
+    const { rerender } = renderHook(
+      (props:{ principals:{ id:string; name:string; href:string }[] }) => useAssignablePrincipals({
+        principals: props.principals,
+        projectId: PROJECT_ID,
+        onReadFailure: (error:unknown) => onReadFailure(error),
+      }),
+      { wrapper, initialProps: { principals: PRINCIPALS } },
+    );
+
+    await waitFor(() => {
+      expect(onReadFailure).toHaveBeenCalledTimes(1);
+    });
+
+    rerender({ principals: PRINCIPALS });
+    expect(onReadFailure).toHaveBeenCalledTimes(1);
+
+    // A read that fails for the lanes of a later render is a new failure, so it is reported again.
+    rerender({ principals: PRINCIPALS.slice(0, 1) });
+    await waitFor(() => {
+      expect(onReadFailure).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('reports nothing when the read succeeds', async () => {
+    stubCapabilities([capability(ADA, PROJECT_HREF)]);
+    const onReadFailure = vi.fn();
+    const { result } = mountHook({ onReadFailure });
+
+    await waitFor(() => {
+      expect(result.current.assignablesFor(PROJECT_HREF)).toEqual({ answered: true, assignable: [ADA] });
+    });
+
+    expect(onReadFailure).not.toHaveBeenCalled();
   });
 
   it('answers from the read of the latest render, not the one it was mounted with', async () => {

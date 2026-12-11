@@ -52,7 +52,7 @@ const OTHER_NOTICE_MESSAGE = 'Only the first 100 results are shown.';
  */
 const AUTO_DISMISS_MS = 5000;
 
-/** A hostile string a work package subject or a meeting title could carry (AAP 0.11.4). */
+/** A hostile string a work package subject or a meeting title could carry. */
 const HOSTILE_MESSAGE = '<img src=x onerror="window.__pwned = true">';
 
 const PWNED_FLAG = '__pwned';

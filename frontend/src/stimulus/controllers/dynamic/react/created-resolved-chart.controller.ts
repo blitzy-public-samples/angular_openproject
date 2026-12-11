@@ -31,17 +31,9 @@ import { loadElementModule } from './load-element-module';
 /** The tag the element module registers, and the key its request is remembered under. */
 const elementTag = 'op-react-created-resolved-chart';
 
-/**
- * Loads the created/resolved chart element on demand.
- *
- * The sprint report's widget names this controller on the element tag, and Stimulus loads the controller
- * itself through its dynamic loader when the widget first names it. The chart therefore stays out of the
- * initial bundle, and a chart page requests the chart's own chunk and nothing else.
- */
+/** Loads the created/resolved chart element, and the React tree behind it, when the Rails view names this controller. */
 export default class CreatedResolvedChartElementLoader extends Controller {
   connect():void {
-    // The specifier is a literal so the bundler keeps the element, and the view graph it pulls in, in a
-    // chunk of its own.
     loadElementModule(elementTag, () => import('core-elements/react-created-resolved-chart-element'));
   }
 }

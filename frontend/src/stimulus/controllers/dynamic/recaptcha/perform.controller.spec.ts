@@ -335,10 +335,10 @@ describe('PerformController', () => {
 
     it('leaves the gem\'s flow alone when it connects', async () => {
       const submitSpy = spyOnFormSubmit();
-      // The gem's nonced bootstrap defines this global and has already invoked it
-      // while the page parsed, so the flow is running by the time the lazily loaded
-      // controller connects. Starting it again would run a second execution beside
-      // the gem's own, which the page never did.
+      // The gem's nonced bootstrap calls this name and has already started its
+      // execution while the page parsed, so the flow is running by the time the
+      // lazily loaded controller connects. Starting it again would run a second
+      // execution beside the gem's own, which the page never did.
       const execute = vi.fn<() => void>();
       vi.stubGlobal('executeRecaptchaForLogin', execute);
 
@@ -506,6 +506,20 @@ describe('PerformController', () => {
       await ctx.mount(MISSING_FIELD_HTML);
 
       expect(() => window.submitRecaptchaForm!(TOKEN)).not.toThrow();
+
+      expect(consoleError).toHaveBeenCalledOnce();
+      expect(submitSpy).not.toHaveBeenCalled();
+    });
+
+    it('logs one error and submits nothing when a v3 call names no element', async () => {
+      const submitSpy = spyOnFormSubmit();
+      const consoleError = spyOnConsoleError();
+      await ctx.mount(V3_HTML);
+
+      // The shape the gem's bootstrap calls with: the id of the field to fill
+      // first, then the token. An id no element carries is reported, never thrown.
+      expect(() => window.submitRecaptchaForm!(`${V3_FIELD_ID}-absent`, TOKEN))
+        .not.toThrow();
 
       expect(consoleError).toHaveBeenCalledOnce();
       expect(submitSpy).not.toHaveBeenCalled();

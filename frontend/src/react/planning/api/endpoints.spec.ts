@@ -386,8 +386,7 @@ describe('the planning api endpoints', () => {
     it('carries the base path of the deployment the page is served from', () => {
       window.appBasePath = '/openproject';
 
-      // The call sites used to prepend the base path themselves; the builders do it now, so the
-      // addresses are unchanged for a deployment mounted under a relative root.
+      // Each builder returns the complete address, base path included, so the client is handed it unchanged.
       expect({
         dialog: endpoints.timeEntryDialogPath('42'),
         deleteDialog: endpoints.workPackagesBulkDeleteDialogPath(['42'], undefined),

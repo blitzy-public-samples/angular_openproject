@@ -158,9 +158,9 @@ describe('planning locale context', () => {
   });
 
   it('never fetches the date format configuration', () => {
-    // The closed list of endpoints this migration may call does not include
-    // `GET /api/v3/configuration`, the endpoint behind the Angular calendar's date format. Reading
-    // the locale is a DOM-only operation, so no request may leave this module.
+    // The endpoint module publishes no builder for the application configuration resource, so this
+    // module cannot read the configured date format at all. Reading the locale is a DOM-only
+    // operation, and no request may leave this module.
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
 
@@ -181,8 +181,8 @@ describe('planning locale context', () => {
   });
 
   it('exposes no date-format API', () => {
-    // A date format could only come from the configuration endpoint, which is outside the closed
-    // list, so the export surface stays at this one reader and nothing may be added silently.
+    // A date format could only come from the configuration resource, which this module has no builder
+    // for, so the export surface stays at this one reader and nothing may be added silently.
     expect(Object.keys(localeModule).sort()).toEqual(['readLocale']);
     expect('default' in localeModule).toBe(false);
   });

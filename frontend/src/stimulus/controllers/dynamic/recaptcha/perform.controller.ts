@@ -66,7 +66,7 @@ function isTokenField(element:Element | null):element is Element & TokenField {
   return element !== null && 'value' in element;
 }
 
-/**
+/*
  * The global callbacks the captcha vendors call by name on the captcha
  * verification page. reCAPTCHA v2 and hCaptcha reach `submitRecaptchaForm`
  * through the `data-callback` attribute of their widget, reCAPTCHA v3 and
@@ -81,11 +81,9 @@ function isTokenField(element:Element | null):element is Element & TokenField {
  * reCAPTCHA v3's flow is started by the nonced bootstrap the gem emits, which
  * runs while the page parses and calls `submitRecaptchaForm` by name once its
  * token arrives. It is never re-run from here: a second execution would run
- * beside the one the gem has already begun, which is a request to the vendor the
- * page never made before this controller existed. The view defines
- * `submitRecaptchaForm` in the page itself for that flow, because the gem calls
- * it while the page is still being parsed, before this lazily fetched chunk can
- * have connected.
+ * beside the one the gem has already begun. This controller is that name's only
+ * definer — the gem reaches it from inside the promise its `api2/reload` round
+ * trip settles, which is later than the `connect()` that installed it.
  */
 export default class RecaptchaPerformController extends Controller<HTMLFormElement> {
   static values = {

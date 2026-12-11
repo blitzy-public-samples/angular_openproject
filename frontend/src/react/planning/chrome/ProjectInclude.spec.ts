@@ -108,7 +108,7 @@ const BETA_HREF = '/api/v3/projects/7';
 const ALPHA_ID = '8';
 const HOSTILE_ID = '9';
 
-/** A project name shaped like markup, as a user could name one (AAP 0.11.4). */
+/** A project name shaped like markup, as a user could name one. */
 const HOSTILE_NAME = '<img src=x onerror="window.__pwned = true">';
 const PWNED_FLAG = '__pwned';
 
@@ -696,7 +696,7 @@ describe('ProjectInclude', () => {
 
       expect(rowIdsOf(container)).toEqual([]);
       expect(listOf(container)).toBeNull();
-      // Regression #42908: an empty result must not leave the list waiting on its skeleton.
+      // An empty result must not leave the list waiting on its skeleton.
       expect(container.querySelector(LOADING_SELECTOR)).toBeNull();
       expect(queryOrFail<HTMLElement>(container, NO_RESULTS_SELECTOR).textContent).toBe(echoKey(NO_RESULTS_KEY));
     });

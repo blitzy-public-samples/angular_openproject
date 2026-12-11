@@ -31,55 +31,32 @@ import { apiGet } from '../api/client';
 import { capabilitiesPath, encodeFilters } from '../api/endpoints';
 import { extractCollection, findLink } from '../api/hal';
 import type { QueryProps } from '../query/useQueryProps';
-import { useQueryClient } from '../state/QueryProvider';
+import { useQuery, useQueryClient } from '../state/QueryProvider';
 import { queryKeys } from '../state/keys';
 import type { PlannerPrincipal } from './AddAssignee';
 import type { PlannerProjectAssignables } from './backgroundEvents';
 
-/**
- * Which principals a project lets its work packages be assigned to — the port of the replaced
- * planner's `assigneeCaps$`.
+/*
+ * Which principals a project lets its work packages be assigned to — the port of the replaced planner's
+ * `assigneeCaps$`. The capabilities endpoint is asked for the assignment action, the lanes' principals and the projects
+ * the query's `project` filter names, or the page's own project when it names none.
  *
- * The question is asked of the capabilities endpoint with the filters the replaced planner sent: the
- * assignment action, the principals the timeline draws lanes for, and the projects the query's
- * `project` filter names (or the page's own project when it names none). The answer is read as one
- * list of principal addresses per project, keyed by the project's API address, which is what a work
- * package's `project` relation points at.
- *
- * The question is asked as soon as the lanes and their projects are known, and its answer is kept for
- * the life of the page: the lanes a card cannot be dropped on have to be shaded the instant it is
- * picked up, so the read cannot start with the gesture. Nothing is asked while the timeline draws no
- * lane or names no project, because there is nothing to mark.
+ * The read starts as the lanes fill so a lane a card cannot be dropped on is shaded as the card is picked up, and its
+ * answer is kept for the life of the mount. Nothing is asked while the timeline draws no lane or names no project, and a
+ * refusal is reported once through `onReadFailure`, because the lanes then stay unmarked and nothing else would say why.
  */
 
-/** The action a work package's assignee needs, as `Capability::ACTIONS` names it. */
 export const ASSIGNABLE_ACTION = 'work_packages/assigned';
 
-/** The filter name the planner's projects travel in. */
 const PROJECT_FILTER_NAME = 'project';
 
-/**
- * The page size that asks for everything: the capabilities of one action are a short list per
- * principal, and a page that cut it short would mark assignable lanes as unassignable.
- */
+// A short list per principal and action; a page cut short would mark assignable lanes unassignable.
 const CAPABILITIES_PAGE_SIZE = -1;
 
-/**
- * How long the answer is trusted.
- *
- * The replaced planner took the first answer it got and kept it for the life of the page, and the
- * answer only changes when someone's permissions change, so nothing here expires: an expiring answer
- * would make a drag wait on a refetch, which is the one moment the shading cannot be late for.
- */
+// Nothing expires: the answer only changes with someone's permissions, and a refetch would make a drag wait on it.
 const ASSIGNABLES_STALE_TIME_MS = Number.POSITIVE_INFINITY;
 
-/**
- * The id one `project` filter value names.
- *
- * The filter carries ids — the chrome writes the last segment of each project's API address — while a
- * query saved by the Angular view may carry the addresses themselves, so the last segment is read in
- * both cases rather than the value being trusted as an id.
- */
+// The chrome writes a project's id as the last segment of its address; a saved query may carry the whole address.
 function projectIdOf(value:unknown):string|undefined {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return String(value);
@@ -94,13 +71,6 @@ function projectIdOf(value:unknown):string|undefined {
   return segments.length === 0 ? undefined : segments[segments.length - 1];
 }
 
-/**
- * The workspaces the capabilities are asked about, as the API's `context` filter spells them: `w` and
- * the project's id.
- *
- * The query's `project` filter decides, and the page's own project stands in when it names none —
- * exactly the two cases the replaced planner distinguished.
- */
 export function capabilityContexts(
   queryProps:QueryProps|undefined,
   projectId:string|undefined,
@@ -116,13 +86,7 @@ export function capabilityContexts(
   return projectId === undefined || projectId === '' ? [] : [`w${projectId}`];
 }
 
-/**
- * The principal addresses one capability holds, folded per project — the reduction the replaced
- * planner applied to the same collection.
- *
- * A capability that names neither its context nor its principal states nothing about who may be
- * assigned anything, so it is left out rather than counted as an empty project.
- */
+// A capability naming neither its context nor its principal says nothing about who may be assigned anything.
 export function readProjectAssignables(collection:unknown):PlannerProjectAssignables {
   return extractCollection<unknown>(collection).reduce<PlannerProjectAssignables>((byProject, capability) => {
     const project = findLink(capability, 'context')?.href;
@@ -139,43 +103,22 @@ export function readProjectAssignables(collection:unknown):PlannerProjectAssigna
 }
 
 export interface AssignablePrincipalsOptions {
-  /** The principals the timeline draws a lane for. */
   principals:PlannerPrincipal[];
-  /** The settings the view renders, whose `project` filter names the workspaces to ask about. */
   queryProps?:QueryProps;
-  /** The page's own project, used when the query's filter names none. */
   projectId?:string;
+  onReadFailure?:(error:unknown) => void;
 }
 
-/**
- * The answer about one project's assignable principals, as a gesture reads it.
- */
 export interface AssignablesAnswer {
-  /**
-   * Whether the read has answered at all.
-   *
-   * `false` says nothing is known yet — the request is in flight or it failed — and the caller marks no
-   * lane rather than marking every lane on an answer it does not have.
-   */
+  // `false` says nothing is known yet — the read is in flight or it was refused — so no lane is marked on a guess.
   answered:boolean;
-  /** The principals the project lists, `undefined` when it lists nobody. */
   assignable?:string[];
 }
 
 export interface AssignablePrincipalsResult {
-  /**
-   * The principals the given project lists as assignable, read from the answer the page already holds.
-   *
-   * The read is asked for as the lanes fill, so a gesture finds the answer here without waiting for
-   * anything: a shading that started with the gesture would otherwise be drawn for the lanes the
-   * gesture has already left.
-   */
   assignablesFor:(projectHref:string|undefined) => AssignablesAnswer;
 }
 
-/**
- * One capabilities read, from the filters a caller holds to the assignable principals per project.
- */
 function readAssignables(
   principalIds:string[],
   contexts:string[],
@@ -193,17 +136,11 @@ function readAssignables(
 
 export function useAssignablePrincipals(options:AssignablePrincipalsOptions):AssignablePrincipalsResult {
   const queryClient = useQueryClient();
+  const { onReadFailure } = options;
   const principalIds = options.principals.map((principal) => principal.id);
   const contexts = capabilityContexts(options.queryProps, options.projectId);
 
-  /*
-   * The filters the next gesture asks with.
-   *
-   * A gesture is handled by the calendar, which keeps the callbacks it was built with, so the reader
-   * below must not close over the assignees or the projects of the render that created it: the lanes
-   * an assignee gains are the lanes a later drag has to mark. The latest filters are therefore kept
-   * in one place the reader reads when it is called.
-   */
+  // Read through a ref: the calendar keeps the callbacks it was built with, so a drag must see the latest filters.
   const filters = useRef({ principalIds, contexts });
   const principalKey = principalIds.join(',');
   const contextKey = contexts.join(',');
@@ -213,34 +150,29 @@ export function useAssignablePrincipals(options:AssignablePrincipalsOptions):Ass
     filters.current = { principalIds, contexts };
   });
 
-  /*
-   * Ask as soon as the lanes and their projects are known, which is when the replaced planner's
-   * `assigneeCaps$` asked: its answer fed the events it drew, so it was subscribed while the timeline
-   * was filling rather than when a card was picked up.
-   *
-   * The answer is kept for the life of the mount, as the replaced planner's `shareReplay(1)` kept it:
-   * a drag then marks its lanes immediately instead of waiting for a read that started with the
-   * gesture, and a second gesture is never turned away by a staleness window. Nothing is asked while
-   * the timeline draws no lane or names no project, because there is nothing to mark.
-   */
+  const { error } = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => readAssignables(principalIds, contexts, signal),
+    staleTime: ASSIGNABLES_STALE_TIME_MS,
+    enabled: principalKey !== '' && contextKey !== '',
+  });
+
+  // Once per failure: a re-render cannot repeat it, while a read that fails for later lanes is a new one.
+  const reportedReadFailure = useRef<unknown>(null);
+
   useEffect(() => {
-    if (principalKey === '' || contextKey === '') {
+    if (error === null || reportedReadFailure.current === error) {
       return;
     }
 
-    const current = filters.current;
-
-    void queryClient.prefetchQuery({
-      queryKey,
-      queryFn: ({ signal }) => readAssignables(current.principalIds, current.contexts, signal),
-      staleTime: ASSIGNABLES_STALE_TIME_MS,
-    }).catch(() => undefined);
-  }, [contextKey, principalKey, queryClient, queryKey]);
+    reportedReadFailure.current = error;
+    onReadFailure?.(error);
+  }, [error, onReadFailure]);
 
   const assignablesFor = useCallback((projectHref:string|undefined):AssignablesAnswer => {
     const current = filters.current;
 
-    // Nothing to ask about: no lane to mark, no workspace to ask in, or no project to ask for.
+    // Nothing to ask about, so nothing is unknown: no lane to mark, no workspace to ask in, or no project.
     if (projectHref === undefined
       || current.principalIds.length === 0
       || current.contexts.length === 0) {

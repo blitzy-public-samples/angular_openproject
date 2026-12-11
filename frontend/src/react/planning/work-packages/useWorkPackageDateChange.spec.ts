@@ -26,8 +26,8 @@
 //++
 
 /*
- * The one optimistic write path the calendar and the team planner share, pinned to the guarantees the
- * plan states for it: a drag or a resize asks the work package form endpoint first and patches only
+ * The one optimistic write path the calendar and the team planner share, pinned to the guarantees that
+ * hold for it: a drag or a resize asks the work package form endpoint first and patches only
  * once that form has accepted the change; the body it patches with is the payload the Angular views
  * sent, `lockVersion` included and `_meta` absent; a form that refuses a change produces no PATCH at
  * all; and a `409`, a `422` and a transport failure each put the previous dates back, report the
@@ -67,6 +67,17 @@ import type {
   WorkPackageDateChangeInput,
 } from './useWorkPackageDateChange';
 import type { WorkPackageChangeValues } from './useWorkPackageForm';
+
+/*
+ * The request body the replaced Angular view sends for one fixed five-day drag, and where each of its members
+ * comes from: `ResourceChangeset#minimalPayload` supplies `lockVersion` and the empty `_links`, `#applyChanges`
+ * adds the changed values as attributes unless the reference document declares the property as a relation, and
+ * `OpWorkPackagesCalendarService#moveToDates` sets the work package's `duration` and the dragged start date and
+ * leaves the due date to be recomputed server-side, which is why the body carries no `dueDate` and no `_meta`.
+ *
+ * This fixture is the authority for the assertion that reads it: a change to `buildWorkPackagePayload` is
+ * justified against it rather than the fixture regenerated to match.
+ */
 import goldenPatch from './workPackageDateChangePatch.golden.json';
 
 const WORK_PACKAGE_ID = 42;
@@ -517,7 +528,8 @@ describe('useWorkPackageDateChange', () => {
 
       const patchBody = bodyOf(requests[1]);
 
-      // Equality rather than a subset match: an added or a dropped key is a changed request.
+      // Equality rather than a subset match: the body contract fixed at the fixture's import is what the write
+      // path must keep, so an added, dropped or altered key is a changed request and not a fixture to update.
       expect(patchBody).toEqual(goldenPatch);
       expect(patchBody.lockVersion).toBe(LOCK_VERSION);
       expect(patchBody).not.toHaveProperty('_meta');

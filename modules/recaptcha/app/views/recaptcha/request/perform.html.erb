@@ -23,19 +23,6 @@
                        callback: "submitRecaptchaForm",
                        site_key: widget_site_key %>
 
-      <%# reCAPTCHA v3 is the one captcha type whose flow the page starts itself: the gem's own nonced
-          bootstrap runs while this page is parsed and calls `submitRecaptchaForm` by name once the vendor
-          hands back a token, while the controller that also installs that name is fetched on demand and can
-          arrive after the call, leaving the token with nowhere to go. The name therefore has to exist in the
-          page before the vendor answers, which is why this branch alone defines it: no other captcha type
-          starts a flow ahead of the controller. %>
-      <%= nonced_javascript_tag do %>
-        function submitRecaptchaForm(id, val) {
-          document.getElementById(id).value = val;
-          document.getElementById('submit_captcha').submit();
-        }
-      <% end %>
-
       <p><%= t("recaptcha.button_please_wait") %></p>
     <% elsif captcha_type == ::OpenProject::Recaptcha::TYPE_TURNSTILE %>
       <% input_name = "turnstile-response" %>

@@ -33,25 +33,19 @@ import {
 } from '../react/planning/team-planner/teamPlannerLayoutStyles';
 import { defineReactElement } from './react-element-base';
 
-// The Team Planner's element carries no inputs: the Rails view renders the tag with no options at
-// all, and everything the planner shows comes from the URL, from the page context Rails wrote into
-// the document and from the API. No attribute is read here, so a `data-` attribute added later is a
-// change to the page's behaviour rather than a convenience of this host.
-//
-// The body class the Angular entry point put on the document to lay the page out for the planner is
-// declared as a body class instead, so the base adds it while an element is connected and removes it
-// when the last one disconnects -- which is what a Turbo visit away from the planner needs.
-//
-// The page layout that entry point's component-scoped sheet used to supply is installed by this host
-// instead: the layout rules that sheet held are declared below and the base puts them in the document
-// before the first render, so the planner's grid has the height it lays its panes out in.
-//
-// The chrome's shared sheet is installed here for the same reason: the breadcrumb's rules are an Angular
-// component's `styleUrls` and reach no React mount, so the host installs them, once per document for both
-// planning views.
-//
-// No provider and no toast wraps the view from here: the base already supplies the error boundary, the
-// mount's own query client and the page context, and the view renders its own toast inside.
+/*
+ * The Team Planner's element, mounted by the Rails view in place of the Angular `opce-team-planner-view`.
+ *
+ * It carries no inputs: the Rails view renders the tag with no options at all, and everything the planner shows comes
+ * from the URL, from the page context Rails wrote into the document and from the API. No attribute is read here, so a
+ * `data-` attribute added later is a change to the page's behaviour rather than a convenience of this host.
+ *
+ * The page class `router--team-planner` and the page-layout rules the Angular component's scoped sheet carried are
+ * declared below, because a React mount never creates that component: the base adds the class on connect and removes it
+ * on the last disconnect, and installs the rules before the first render, so the planner's grid has the height it lays
+ * its panes out in. The chrome's shared sheet is installed here for the same reason, once per document for both
+ * planning views.
+ */
 defineReactElement<Record<string, never>>({
   tag: 'op-react-team-planner-view',
   bodyClasses: ['router--team-planner'],

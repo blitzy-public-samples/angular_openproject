@@ -30,7 +30,7 @@ import type { FormEvent, KeyboardEvent, ReactElement } from 'react';
 import { createPortal } from 'react-dom';
 import { apiPatch, apiPost } from '../api/client';
 import { buildQueryString, queryFormPath, sameOriginHref } from '../api/endpoints';
-import { HalApiError, HalLinkError, messageFor } from '../api/errors';
+import { HalApiError, HalLinkError } from '../api/errors';
 import type { HalApiFieldError } from '../api/errors';
 import { extractEmbedded, findLink } from '../api/hal';
 import type { HalResourceShape } from '../api/hal';
@@ -386,9 +386,6 @@ const MODAL_TITLE_ID = 'spotModalTitle';
 /** The name field, which the settings-menu page object fills in by that name. */
 const NAME_INPUT_ID = 'save-query-name';
 
-/** The name field's error slot, wired to the field by id. */
-const NAME_ERROR_ID = 'save-query-name-error';
-
 const TITLE_KEY = 'js.label_save_as';
 const NAME_LABEL_KEY = 'js.modals.label_name';
 const CANCEL_KEY = 'js.button_cancel';
@@ -426,7 +423,6 @@ export function SaveQueryModal({
   const { save, isSaving } = useSaveQuery();
 
   const [name, setName] = useState('');
-  const [fieldError, setFieldError] = useState<string | null>(null);
 
   /** The id of the save whose answer may still be applied; an older one is discarded. */
   const requestId = useRef(0);
@@ -436,7 +432,7 @@ export function SaveQueryModal({
   const nameFieldRef = useRef<HTMLInputElement | null>(null);
   const dialogRef = useQueryDialogFocus({ open, initialFocusRef: nameFieldRef });
 
-  // Closing ends the dialog's lifetime: nothing typed, reported or still in flight survives it.
+  // Closing ends the dialog's lifetime: nothing typed or still in flight survives it.
   useEffect(() => {
     if (open) {
       return;
@@ -446,7 +442,6 @@ export function SaveQueryModal({
     abortRef.current?.abort();
     abortRef.current = null;
     setName('');
-    setFieldError(null);
   }, [open]);
 
   // An unmount is the same boundary: the save is cancelled and its answer discarded.
@@ -473,7 +468,6 @@ export function SaveQueryModal({
 
     const controller = new AbortController();
     abortRef.current = controller;
-    setFieldError(null);
 
     try {
       const saved = await save({
@@ -497,11 +491,11 @@ export function SaveQueryModal({
         return;
       }
 
-      // The API's message states the refusal; anything else — a missing link, an
-      // unreadable answer — is reported with the translated fallback. The dialog stays
-      // open with what was typed so that it can be corrected, and nothing navigates.
+      // The API's message states the refusal; anything else — a missing link, an unreadable
+      // answer — is reported with the translated fallback. The toast is the only channel, as it was
+      // in the dialog this one replaces, so one refusal is named once: the dialog stays open with
+      // what was typed so that the name can be corrected, and nothing navigates.
       const fallback = t(FAILURE_KEY);
-      setFieldError(messageFor(error, fallback));
       toast.showApiError(error, fallback);
     }
   };
@@ -558,19 +552,10 @@ export function SaveQueryModal({
                   value={name}
                   autoComplete="off"
                   autoFocus
-                  aria-invalid={fieldError !== null}
-                  aria-describedby={fieldError === null ? undefined : NAME_ERROR_ID}
                   onChange={(event) => setName(event.target.value)}
                 />
               </div>
             </div>
-            {fieldError === null
-              ? null
-              : (
-                <div className="form--field-errors" id={NAME_ERROR_ID}>
-                  <span className="form--validation-error">{fieldError}</span>
-                </div>
-              )}
           </div>
         </div>
 

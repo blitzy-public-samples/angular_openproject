@@ -29,11 +29,8 @@ import * as Turbo from '@hotwired/turbo';
 import { useEffect, useMemo, useState } from 'react';
 
 /**
- * The URL state the planning views render from, as the Rails page left it.
- *
- * `queryId` is routed by path (`/calendars/:id`, `/team_planners/:id`), the
- * other three travel in the query string. A value that is not present is
- * `undefined`, never `null` and never an empty string.
+ * The URL state the planning views render from, as the Rails page left it: `queryId` by path, the other three in
+ * the query string, an absent value `undefined` — never `null`, never an empty string.
  */
 export interface UrlState {
   queryId?:string;
@@ -42,7 +39,6 @@ export interface UrlState {
   cview?:string;
 }
 
-/** A date or view change, as the calendar and the planner report it. */
 export interface ViewStateUpdate {
   date:string;
   view:string;
@@ -60,18 +56,10 @@ export interface NavigationPort {
 export type PopStateListener = (state:UrlState) => void;
 
 /*
- * Every Turbo visit the planning views issue goes through this port: the split view, the split
- * create, and the full view a work package opens in from the views that have no split view of their
- * own — which the Angular service opens with a frameless `Turbo.visit` as well. A page the Angular
- * views opened as a whole document goes through `documentNavigation` below instead.
- *
- * It exists so a spec can assert on the visit without mocking a module. The
- * browser-mode runner this repository uses does not apply `vi.mock()`, and
- * `@hotwired/turbo` is a frozen ESM namespace whose `visit` cannot be redefined
- * by `vi.spyOn`. The default port delegates to the real Turbo; a spec passes a
- * stub port instead, except the one case that drives this default port and
- * catches its `turbo:before-visit` event. `turbo-angular-wrapper.ts` injects
- * `visit` for the same reason.
+ * Every Turbo visit the planning views issue goes through this port: the split view, the split create, and the
+ * full view a work package opens in from a view with no split view of its own. A spec asserts on the visit
+ * through a stub port instead of mocking a module: the browser-mode runner does not apply `vi.mock()`, and
+ * `@hotwired/turbo` is a frozen ESM namespace whose `visit` cannot be redefined.
  */
 export const turboNavigation:NavigationPort = {
   visit: (location, options) => {
@@ -79,24 +67,15 @@ export const turboNavigation:NavigationPort = {
   },
 };
 
-/**
- * A whole-document navigation: the browser loads the address as its own page, outside any Turbo
- * frame and outside Turbo's visit pipeline.
- *
- * It cannot be expressed through `NavigationPort`, because a document load and a Turbo visit are
- * told apart by the mechanism itself and not by an option a caller passes.
- */
 export interface DocumentNavigationPort {
   assign(location:string):void;
 }
 
 /*
- * The document navigations the planning views issue go through this port, which performs the
- * `window.location.href` assignment the replaced Angular views performed.
- *
- * It is a port for the same reason `turboNavigation` is one: a spec asserts on the navigation
- * without mocking a module, and `window.location` cannot be redefined the way a module's export
- * can. The default port assigns the location; a spec passes a recording port instead.
+ * The document navigations the planning views issue go through this port, which assigns the address the browser
+ * loads as its own page, outside any Turbo frame and outside Turbo's visit pipeline — a load a `NavigationPort`
+ * visit cannot express, the two being told apart by the mechanism rather than by an option. It is a port for the
+ * reason `turboNavigation` is one: `window.location` cannot be redefined the way a module's export can.
  */
 export const documentNavigation:DocumentNavigationPort = {
   assign: (location) => {
@@ -105,11 +84,8 @@ export const documentNavigation:DocumentNavigationPort = {
 };
 
 /**
- * The current path stripped of an open details pane (and of a create pane), so a
- * link can be built relative to the list that is rendering right now.
- *
- * A work package's or gantt chart's own id suffix is stripped too, so the create
- * path still resolves from a full work package view.
+ * The current path without an open details pane, a create pane, or a work package's or gantt chart's own id
+ * suffix, so a create path still resolves from a full work package view.
  */
 export function basePathWithoutDetails(pathname:string = window.location.pathname):string {
   return pathname
@@ -118,10 +94,7 @@ export function basePathWithoutDetails(pathname:string = window.location.pathnam
     .replace(/\/(work_packages|gantt)\/[^/]+(\/[^/]+)?$/, '/$1');
 }
 
-/**
- * Reads the planning views' URL state, freshly on every call. Nothing is cached,
- * so no value is ever carried over from an earlier page.
- */
+/** Reads the URL state freshly on every call: nothing is cached, so no value carries over from an earlier page. */
 export function readUrlState(
   pathname:string = window.location.pathname,
   search:string = window.location.search,
@@ -138,16 +111,11 @@ export function readUrlState(
   };
 }
 
-/**
- * Writes the date and view the user navigated to into the URL as a new history
- * entry, leaving the current URL untouched when there is nothing to record.
- */
 export function setViewState({ date, view }:ViewStateUpdate):void {
   const url = new URL(window.location.href);
 
-  // A split view is open and already carries these parameters in its details URL.
-  // Pushing here would add a spurious entry that browser-back restores with the
-  // split view still visible.
+  // A split view is open and already carries these parameters in its details URL; pushing here would add a
+  // spurious entry that browser-back restores with the split view still visible.
   if (url.pathname.includes('/details/')) {
     return;
   }
@@ -159,9 +127,8 @@ export function setViewState({ date, view }:ViewStateUpdate):void {
   url.searchParams.set('cdate', date);
   url.searchParams.set('cview', view);
 
-  // The `turbo` state key is what makes browser-back trigger Turbo's restoration
-  // visit, which reloads the page and resets an open split view frame. A plain
-  // state (`null`, `{}`) would change that history behaviour silently.
+  // The `turbo` state key is what makes browser-back trigger Turbo's restoration visit, which reloads the page
+  // and resets an open split view frame; a plain state (`null`, `{}`) would change that history behaviour.
   window.history.pushState({ turbo: { restorationIdentifier: crypto.randomUUID() } }, '', url);
 }
 
@@ -170,9 +137,8 @@ function visitDetails(
   extraParams:Record<string, string>|undefined,
   navigation:NavigationPort,
 ):void {
-  // Keep the query the list is rendering with, then let the caller override or
-  // extend it. Passing the parameters through untouched is what keeps the
-  // opened pane showing the same work packages.
+  // Keep the query the list is rendering with, then let the caller override or extend it: passing the parameters
+  // through untouched is what keeps the opened pane showing the same work packages.
   const params = new URLSearchParams(window.location.search);
 
   if (extraParams) {
@@ -187,10 +153,7 @@ function visitDetails(
   });
 }
 
-/**
- * Opens a work package in the split view of the list currently rendered, keeping
- * the current query parameters.
- */
+/** Opens a work package in the split view of the list currently rendered, keeping its query parameters. */
 export function visitSplitView(
   id:string,
   extraParams?:Record<string, string>,
@@ -199,10 +162,7 @@ export function visitSplitView(
   visitDetails(id, extraParams, navigation);
 }
 
-/**
- * Opens the split create form of the list currently rendered, carrying the
- * parameters the caller composed (the planner sends the dates and the assignee).
- */
+/** Opens the split create form of the list rendered, carrying the caller's parameters (the planner's dates). */
 export function visitSplitCreate(
   extraParams?:Record<string, string>,
   navigation:NavigationPort = turboNavigation,
@@ -211,13 +171,9 @@ export function visitSplitCreate(
 }
 
 /**
- * Opens a work package in the full view, which Rails renders as its own page.
- *
- * Frameless, like `WorkPackagesCalendarService.openFullView`: Turbo replaces the
- * whole document body through its visit pipeline, so the `turbo:before-visit`
- * hooks and the snapshot cache behave exactly as they do on any other visit. A
- * plain `window.location.href` assignment would reload the document instead and
- * bypass that pipeline.
+ * Opens a work package in the full view, which Rails renders as its own page: a frameless Turbo visit, so
+ * `turbo:before-visit` hooks and the snapshot cache behave as on any other visit, where a plain
+ * `window.location.href` assignment would reload the document and bypass that pipeline.
  */
 export function openFullView(id:string|number, navigation:NavigationPort = turboNavigation):void {
   navigation.visit(workPackageFullPath(id));
@@ -228,21 +184,12 @@ function workPackageFullPath(id:string|number):string {
   return `${window.appBasePath ?? ''}/work_packages/${id}`;
 }
 
-/**
- * The page of a meeting, as `PathHelperService#meetingPath` builds it, with its id encoded so an id
- * carrying a separator cannot add a segment to the path.
- */
+/** A meeting's own page; its id is encoded so one carrying a separator cannot add a segment to the path. */
 export function meetingDocumentPath(id:string|number):string {
   return `${window.appBasePath ?? ''}/meetings/${encodeURIComponent(String(id))}`;
 }
 
-/**
- * Opens a meeting's own page as a whole-document navigation.
- *
- * The Angular calendar this tree replaces assigned `window.location.href` for a meeting click
- * (`wp-calendar.component.ts`), so the target is reached with a document load. `openFullView` is
- * left as the frameless Turbo visit its other callers use; this is the mechanism those clicks had.
- */
+/** Opens a meeting's own page as a whole-document navigation, which is how a meeting click reaches that page. */
 export function openMeetingDocument(
   id:string|number,
   navigation:DocumentNavigationPort = documentNavigation,
@@ -250,14 +197,7 @@ export function openMeetingDocument(
   navigation.assign(meetingDocumentPath(id));
 }
 
-/**
- * Opens a work package's full page as a whole-document navigation, which is what the Angular
- * calendar did for a work package click outside the calendar page's split view
- * (`wp-calendar.component.ts`: `window.location.href = pathHelper.workPackagePath(wp.displayId)`).
- *
- * The id passed is the one the URL should carry, so a semantic `displayId` reaches the path as it
- * did there, and `workPackageFullPath` supplies the same shape `pathHelper.workPackagePath` did.
- */
+/** Opens a work package's full page as a whole-document navigation; the id passed is the one the URL carries. */
 export function openWorkPackageDocument(
   id:string|number,
   navigation:DocumentNavigationPort = documentNavigation,
@@ -265,10 +205,7 @@ export function openWorkPackageDocument(
   navigation.assign(workPackageFullPath(id));
 }
 
-/**
- * Re-reads the URL state on every back/forward navigation. Returns the
- * unsubscriber, which removes the very listener it added.
- */
+/** Re-reads the URL state on every back/forward navigation; returns the unsubscriber that removes its listener. */
 export function subscribeToPopState(
   listener:PopStateListener,
   target:Window = window,
@@ -290,19 +227,16 @@ export interface UseUrlStateResult extends UrlState {
 }
 
 /**
- * The current URL state, re-read whenever the browser navigates through its
- * history, together with the writers a view needs. The returned object keeps its
- * identity until the URL state changes, so it can be used in a dependency array.
+ * The URL state a view renders from, re-read on every history navigation, together with the writers it needs.
+ * The returned object keeps its identity until the URL state changes, so it can be used in a dependency array.
  *
- * A write this hook issued is not read back: `setViewState` records a navigation
- * the view initiated, and feeding it back would make a view that drives its
- * calendar from `cdate` fight the calendar that reported the change.
+ * A write this hook issued is not read back: feeding it back would make a view that drives its calendar from
+ * `cdate` fight the calendar that reported the change, so it re-reads only on `popstate`.
  */
 export function useUrlState():UseUrlStateResult {
   const [state, setState] = useState<UrlState>(() => readUrlState());
 
-  // The listener is removed on unmount through the returned unsubscriber, so no
-  // `popstate` handler outlives the view that registered it.
+  // Removed on unmount through the returned unsubscriber, so no `popstate` handler outlives the view.
   useEffect(() => subscribeToPopState(setState), []);
 
   return useMemo(() => ({

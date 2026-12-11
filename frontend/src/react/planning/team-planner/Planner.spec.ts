@@ -26,7 +26,7 @@
 //++
 
 /*
- * The Team Planner body, held against the contract the planner's page object and the plan's own
+ * The Team Planner body, held against the contract the planner's page object and the view's own write
  * guarantees describe.
  *
  * Every rendering case mounts the real `Planner` with the real FullCalendar instance inside it: the
@@ -44,7 +44,7 @@
  *
  * Only the network is stubbed; the query client, the page context and the toast provider are the
  * injected real ones. The stub answers the addresses the endpoint builders produce and rejects every
- * other one, so a request outside the closed set fails the case that made it (AAP 0.10.2). Every
+ * other one, so a request outside the closed set fails the case that made it. Every
  * fixture value is synthetic, every message compared is one the stub answered with, and no case
  * asserts a shipped sentence: the translator echoes the key it was asked for.
  */
@@ -147,7 +147,7 @@ const CONFLICT_MESSAGE = 'The work package was changed by someone else in the me
 const CONSTRAINT_MESSAGE = 'The work package could not be saved.';
 
 // A subject that would create an element and run a handler if any layer put it into the DOM as
-// markup (AAP 0.11.4). The flag it would set is named once, so payload and assertion cannot drift.
+// markup. The flag it would set is named once, so payload and assertion cannot drift.
 const PWNED_FLAG = '__pwned';
 const HOSTILE_TEXT = `<img src=x onerror=window.${PWNED_FLAG}=true>`;
 
@@ -546,7 +546,7 @@ let requests:RecordedRequest[] = [];
  *
  * The transport classifies a throw out of `fetch` into a typed error the case may not inspect, so a
  * stray request is recorded here as well and the surrounding `afterEach` fails the case that left one
- * behind. That record is the closure check of AAP 0.10.2.
+ * behind. That record is the closure check.
  */
 const unexpectedRequests:string[] = [];
 
@@ -767,7 +767,7 @@ interface MountOptions {
   props?:Partial<PlannerProps>;
   /** The page to inject, for a case about the global planner the default project page is not. */
   context?:PageContext;
-  /** Let the provider own the client, so unmounting tears the client down (AAP 0.12.3). */
+  /** Let the provider own the client, so unmounting tears the client down. */
   ownClient?:boolean;
 }
 
@@ -1122,11 +1122,10 @@ describe('Planner', () => {
       }));
 
       // The inventory of the addresses this tree's endpoint builders produce: one builder per address,
-      // and nothing reached that no builder produces (AAP 0.10.2). A builder-level closed set, not a
-      // restatement of AAP 0.14.2's endpoint table — the capabilities address is the one member that
-      // table has no row for, named here so the two inventories are reconciled where the plan settles
-      // them rather than silently diverging, and the status list is a member because the cards read
-      // their closed treatment from it.
+      // and nothing reached that no builder produces. A builder-level closed set rather than a list of
+      // whichever requests one case happens to make: the capabilities address is the one member no
+      // work-package card asks for, named here so the set stays complete rather than silently diverging,
+      // and the status list is a member because the cards read their closed treatment from it.
       expect(new Set(requests.map((request) => pathnameOf(request.url))))
         .toEqual(new Set([
           WEEK_DAYS_PATH, NON_WORKING_DAYS_PATH, WORK_PACKAGES_PATH, CAPABILITIES_PATH, STATUSES_PATH,
@@ -1761,7 +1760,7 @@ describe('Planner', () => {
       ));
 
       // The page turns this into the Turbo frame visit of `details/<id>`; the card asks for the same
-      // split view the drop, the select-create and the info button ask for (AAP 0.13 B8).
+      // split view the drop, the select-create and the info button ask for.
       expect(handlers.onOpenWorkPackage).toHaveBeenCalledWith(String(WORK_PACKAGE_ID), 'split');
     });
 
@@ -2253,9 +2252,13 @@ describe('Planner', () => {
 
       await runGesture(calendar, 'eventDragStart', dragStartGesture(workPackageOf(calendar)));
       await waitUntil(() => requestsTo(CAPABILITIES_PATH).length >= 1, 'the capabilities read');
+      await waitUntil(() => toastText(container, 'error') !== '', 'the report of the failed read');
 
-      // A failed read is not reported as a query failure: the lanes simply stay unmarked, and the
-      // gesture that asked continues to its drop.
+      // The failed read is reported once, in the API's own words: a lane stays unmarked because nothing is
+      // known about it, not because it was ruled out, and only the message says which of the two it was.
+      expect(container.querySelectorAll('.op-toast.-error')).toHaveLength(1);
+      expect(toastText(container, 'error')).toContain(API_ERROR_MESSAGE);
+
       expect(laneShades(calendar, ADA)).toBe(0);
       expect(laneShades(calendar, GRACE)).toBe(0);
 
@@ -2265,10 +2268,9 @@ describe('Planner', () => {
         { newResource: { id: GRACE } },
       );
 
+      // The gesture that found no shading continues to its drop all the same.
       await runGesture(calendar, 'eventDrop', drop);
       await waitUntil(() => requestsTo(PATCH_PATH).length === 1, 'the patch');
-
-      expect(toastText(container, 'error')).toBe('');
     });
   });
 
@@ -2317,7 +2319,7 @@ describe('Planner', () => {
       stubApi({ workPackagesRoute: () => answer.promise });
 
       // The provider owns this mount's client, which is the composition the element host builds, so
-      // unmounting is what cancels the work the view left behind (AAP 0.12.3).
+      // unmounting is what cancels the work the view left behind.
       const { unmount } = mountView({ ownClient: true });
 
       await waitUntil(() => requestsTo(WORK_PACKAGES_PATH).length > 0, 'the work packages request');

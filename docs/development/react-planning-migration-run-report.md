@@ -1,18 +1,21 @@
 # React planning views migration — run report
 
-Two workstreams were validated on this tree: the captcha challenge page's three inline script blocks became one
-lazily loaded Stimulus controller, and five Angular custom elements behind five Rails views became five React
-custom elements while the Angular originals stayed registered. Workstream 1 is `complete` and all five views are
-`switched`. The workstream-2 suite ends with 3097 examples and 2 failures on the switched tree, both failures
-published as pre-existing by this environment before any edit; the same suite on the pre-change tree ends with
-3090 examples and 3 failures, all three from that same published list, so no example regressed in that comparison.
+Two workstreams were validated on this tree: the captcha challenge page's three inline script blocks became one lazily
+loaded Stimulus controller, and five Angular custom elements behind five Rails views became five React custom elements
+while the Angular originals stayed registered. Workstream 1 is `complete` with no variant retained on an inline block —
+the gate and its reasoning are recorded in section 1 — and all five views are `switched`. The workstream-2 suite
+ends with 3097 examples and 2 failures on the switched tree, both failures published as pre-existing by this
+environment before any edit; the same suite on the pre-change tree ends with 3090 examples and 3 failures, all three
+from that same published list, so no example regressed in that comparison.
 Merged with the work other units have landed since, the same three-module command answers 3101 examples with 12
-failures at seed 6243 and 8 at seed 27717, both runs taken on `Thu Dec 10 2026`, and those are the measured states
-of the tree this report is about: two of the failures are the published pre-existing ones, three are on the
-environment's published flaky list, and the rest are the intermittent, order-dependent and host-contended examples
-section 2 classifies one by one, with the evidence that says none of them is attributable to a cutover. Sections 1
-to 5 carry the captures, section 6 the remainders — including the two console conditions the plan cannot remove —
-and section 7 the layout rules the React hosts install in place of the component sheets the Angular views lost.
+failures at seed 6243 and 8 at seed 27717, both runs taken on `Thu Dec 10 2026` at `ceb9c52c156`, the commit most of
+this report's captures come from; its `file:line` citations were re-derived against the tree the document ships in,
+where every one of them resolves and the captcha module's suite passes unchanged. Of the failures in those two runs,
+two are the published pre-existing ones, three are on the environment's published flaky list, and the rest are the
+intermittent, order-dependent and host-contended examples section 2 classifies one by one, with the evidence that says
+none of them is attributable to a cutover. Sections 1 to 5 carry the captures, section 6 the remainders — including
+the two console conditions the plan cannot remove — and section 7 the layout rules the React hosts install in place of
+the component sheets the Angular views lost.
 
 ## Run metadata
 
@@ -20,12 +23,13 @@ and section 7 the layout rules the React hosts install in place of the component
 |---|---|
 | Reported at | `Thu Dec 10 03:39:08 UTC 2026` from `date -u`; the captures below were taken in the two hours after it, and the ones that post-date that window are dated where they stand |
 | Branch | `blitzy-05b2dd59-5960-4ec8-b811-71f3ebc08ea5` |
-| Commit | `ceb9c52c1563572467ee3728209863f431bc5217` |
+| Commit the captures were taken on | `ceb9c52c1563572467ee3728209863f431bc5217` |
+| `file:line` citations | re-derived against the tree this document ships in, which is the commit immediately above `dbd403229661c6b2cb3dda6da159448a72a543b7`; the capture figures in sections 1 to 5 belong to the row above, seven commits below |
 | Ruby | `ruby 4.0.9 (2026-10-23 revision 3e93b23afc) +PRISM [x86_64-linux]` |
 | Bundler | `4.0.21` |
 | Node | `v24.22.1` |
 | npm | `11.19.1` |
-| Pre-change reference commit | `084d8d62645`, the parent of `d11c1cc6761`, the first migration commit |
+| Pre-change reference commit | `084d8d62645`, the parent of `d11c1cc6761`; `61dadc14f8a` ("Add React planning view dependencies to the frontend build") precedes `084d8d62645` and is an ancestor of it, and `d11c1cc6761` ("Add the React planning foundation and retire the inline captcha scripts") follows it |
 
 The five view switches are committed at `77e72a2e46e` (calendar), `ceb9c52c156` (Team Planner), `1a85986a918`
 (burndown and created-vs-resolved) and `9bed605c26e` (velocity). The captcha view changed at `d11c1cc6761` and
@@ -63,13 +67,15 @@ same run — `burndown_chart_spec.rb` 10 with `burndown_chart_widget_spec.rb` 3 
 three new end-to-end specs.
 
 Workstream 1 is `complete`. The three variant inline blocks are gone:
-`grep -c nonced_javascript_tag modules/recaptcha/app/views/recaptcha/request/perform.html.erb` returns `1`,
-against `3` on `git show 084d8d62645:<same path>`, and the one left is not a variant script: it defines the
-`submitRecaptchaForm` callback the v3 vendor calls by name while the page parses, before the on-demand controller can
-install it (`:26-37`). The nonce consumers the migration had to keep are all still there —
-`recaptcha_tags(… nonce: content_security_policy_nonce, callback: "submitRecaptchaForm", …)` at `:14-19`,
+`grep -c nonced_javascript_tag modules/recaptcha/app/views/recaptcha/request/perform.html.erb` returns `0`,
+against `3` on `git show 084d8d62645:<same path>`, so the view emits no captcha inline script at all and the
+`submitRecaptchaForm` callback the v3 vendor calls by name is installed by the on-demand controller alone. No variant
+is on a retained block: §0.10.3's per-variant fallback was considered for v3 and its trigger does not fire, because the
+gem reaches that name only from inside the promise its `api2/reload` round trip settles, which is later than the
+`connect()` that installs it. The nonce consumers the migration had to keep are all still there —
+`recaptcha_tags(… nonce: content_security_policy_nonce, callback: "submitRecaptchaForm", …)` at `:14-18`,
 `recaptcha_v3 action: "login", nonce: …, callback: "submitRecaptchaForm"` at `:21-24`, and the nonced Turnstile
-`api.js` include at `:50-53`. `bundle exec rspec modules/recaptcha/spec` ran 34 examples with 0 failures:
+`api.js` include at `:37-40`. `bundle exec rspec modules/recaptcha/spec` ran 34 examples with 0 failures:
 `admin_controller_spec.rb` 4, `request_controller_spec.rb` 5, `request_perform_spec.rb` 17,
 `features/recaptcha_perform_spec.rb` 8. The two controller specs that existed
 before the change are unedited:
@@ -80,9 +86,10 @@ The equivalence that statement rests on is a rendering, not the source compariso
 before-state `render_views` run of the same page — four variants, in a worktree of `084d8d62645`, dated, green —
 and the same run repeated on the switched tree, so the facts the plan names as the before-state contract (the form
 id, both hidden input names, `#turnstile-container` and the site key) hold in both trees, variant by variant. What
-differs between the two runs is what the plan set out to change: the captcha's own inline block is gone and the form
-carries `data-controller="recaptcha--perform"` with its two Stimulus values, and Turnstile's site key moves from that
-inline block into the value. Nothing else in the four renderings changed.
+differs between the two runs is what the plan set out to change: the page's own inline block is gone in v2, hCaptcha
+and Turnstile and retained for v3 as section 1 records, the form carries `data-controller="recaptcha--perform"` with
+its two Stimulus values, and Turnstile's site key moves from that inline block into the value. Nothing else in the four
+renderings changed.
 
 No view reappears in section 6 as remaining on Angular, and no view was shipped half-switched: each switched
 view's chrome and its calendar, planner or chart body come from the React tree, whose imports
@@ -99,8 +106,13 @@ the run and reverted afterwards: the five emit sites back to their `angular_comp
 edited spec files back to their `opce-*` tag names, and the three new end-to-end specs moved aside so that the
 tree held no assertion about a React element. The capture taken at the moment of the run
 (`git status --porcelain`, `git diff --name-status`) lists exactly the 13 modified paths and the 3 removals and
-nothing else; `git diff --stat` for the five views reads `5 files changed, 5 insertions(+), 14 deletions(-)`, the
-deletions being the multi-line `react_component_tag` calls collapsing back to one line each.
+nothing else. `git diff --stat` for the five views read `5 files changed, 5 insertions(+), 14 deletions(-)` as
+captured then, the deletions being the multi-line `react_component_tag` calls collapsing back to one line each; that
+figure describes the templates as they stood when the capture was taken and no longer reproduces. On the shipped tree
+`git diff --stat 084d8d62645..HEAD` over the same five emit sites reads
+`5 files changed, 25 insertions(+), 5 deletions(-)`, because the three chart templates gained the comment blocks and
+the `min-height` style attributes section 7 records afterwards, so a revert of the delivered templates yields 25
+deletions and 5 insertions rather than 14.
 
 The baseline is therefore a reconstruction rather than a run made before the migration: all five view switches were
 already committed when it ran, so what it measured is a working tree temporarily restored to the pre-change state,
@@ -267,10 +279,10 @@ Every other fact the capture recorded is equal in the two runs: the `200` and th
 variants, the list of form ids, the hidden input names, the container count, the `data-sitekey` and `data-callback`
 values, the v3 `render=A` script, the vendor script each variant loads (`www.recaptcha.net` for v2 and v3,
 `hcaptcha.com` for hCaptcha, `challenges.cloudflare.com` for Turnstile) and the nonce on that script. The three
-differences are the plan's own: the captcha's inline block is gone in v2, hCaptcha and Turnstile, and gone in v3
-except for the gem's single bootstrap script, which is the `2 → 1` in that row; the form gained the controller and its
+differences are the plan's own: the captcha's inline block is gone in v2, hCaptcha, Turnstile and v3, which keeps only
+the gem's single bootstrap script, so that row's count falls from `2` to `1`; the form gained the controller and its
 two values; and Turnstile's site key moved into that value. The surviving v3 bootstrap is the script the delivered
-spec pins at `request_perform_spec.rb:142-144`.
+spec pins at `request_perform_spec.rb:134-146`.
 
 A second run in the same worktree recorded the three configurations that cannot produce a solvable challenge, because a
 rendering can change there without any of the four variants noticing: a blank website key, a markup-bearing key, and a
@@ -291,13 +303,13 @@ Recording that before-state is what makes a change in those three states visible
 capture run on the switched tree answers every one of them as before: the form is there with the same site keys, the
 same vendor script and no error paragraph in all four, and the one difference is the migration's own — the inline
 script count falls from `1` to `0`. The site key reaches the widget escaped, which is what the view does now
-(`perform.html.erb:3-6`), so a markup-bearing key renders as text rather than being refused.
+(`perform.html.erb:7`), so a markup-bearing key renders as text rather than being refused.
 
 ## 3. spec_edits
 
-Nine spec files were edited: eight carry a tag name or a selector string containing one, and the ninth, row 9, adds one
-example to a pre-existing team-planner spec. Row 9 is the one edit to a calendar or Team Planner spec that the plan's
-rule allows no room for, and it is recorded here rather than left out of the record.
+Nine spec files were edited by this migration: eight carry a tag name or a selector string containing one, and the
+ninth, row 9, adds one example to a pre-existing team-planner spec. Row 9 is the one edit to a calendar or Team Planner
+spec that the plan's rule allows no room for, and it is recorded here rather than left out of the record.
 
 | # | Spec file | Line(s) | Edit |
 |---|---|---|---|
@@ -347,6 +359,17 @@ Three files are additions, not edits:
 what prove the element is reachable from the Rails view through the real path; the third proves the three charts
 render inside a sprint report.
 
+Two further spec files are additions this migration made to the captcha module —
+`modules/recaptcha/spec/controllers/request_perform_spec.rb` and
+`modules/recaptcha/spec/features/recaptcha_perform_spec.rb`, workstream 1's `render_views` and feature specs.
+
+A fifteenth spec file differs from `084d8d62645` and is not this migration's:
+`spec/config/filter_parameter_logging_spec.rb`, +29 lines, came from the log-filtering unit merged into this branch at
+`56c8abe90e8`. Section 6's disclosure of the seven changed paths outside §0.2.1 carries it together with the
+initializer it covers, so the branch's whole spec delta from `084d8d62645` is reachable from this section:
+`git diff --name-only 084d8d62645..HEAD -- '*_spec.rb'` names 15 files, and they are these nine, the three end-to-end
+additions, the two recaptcha additions and that one.
+
 On the "no change to selectors or expectations" wording: the renamed tag is the thing being replaced, so a spec
 that names it has to name the new one. Everything else is byte-identical, which the diff above shows — of the 42
 changed lines, none carries anything but the tag string, and the files' example counts are unchanged between
@@ -389,21 +412,21 @@ against a green switched state rather than against a broken build.
 |---|---|---|---|
 | A1 | `callback:` is a global | `helpers.rb:145,194,226` | v2/hCaptcha `data-callback`; v3 bare call |
 | A2 | `onload` calls `onloadTurnstileCallback` | `recaptcha_perform_spec.rb:273` | fired by hand; widget rendered |
-| A3 | today's specs render no views | `git ls-tree 084d8d62645 …/spec` | at `084d8d62645` three spec files — `controllers/admin_controller_spec.rb`, `controllers/request_controller_spec.rb` and `spec_helper.rb` — and none renders views; the delivered tree holds four spec files, and `controllers/request_perform_spec.rb:33` renders views |
-| B1 | no React chrome before | `grep -rln` over `frontend/src` `.tsx` | only `react/planning/**` |
-| B2 | `resource-timeline` licence | `npm view`; `plannerOptions.ts:395` | `SEE LICENSE…`; GPL key |
+| A3 | today's specs render no views | `git ls-tree 084d8d62645 …/spec` | at `084d8d62645` three spec files — `controllers/admin_controller_spec.rb`, `controllers/request_controller_spec.rb` and `spec_helper.rb` — and none renders views; the delivered tree holds five files counted the same way (four `*_spec.rb` files plus `spec_helper.rb`), and `controllers/request_perform_spec.rb:33` renders views |
+| B1 | no React chrome before | `grep -rln` over `frontend/src` `.tsx` | only `react/planning/**`, plus three pre-existing BlockNote files — `frontend/src/react/OpBlockNoteContainer.tsx`, `frontend/src/react/components/DocumentLoadingSkeleton.tsx` and `frontend/src/react/components/OpBlockNoteEditor.tsx` — all three present at `084d8d62645` |
+| B2 | `resource-timeline` licence | `npm view`; `plannerOptions.ts:64`, `:286` | `SEE LICENSE…`; the GPL key `PLANNER_LICENSE_KEY`, passed as `schedulerLicenseKey:` |
 | B3 | 5.11.5 beside 6.1.22 plugins | `npm ls`; grep over `react/planning` | both 5.11.5; 0 references |
 | B4 | React 19 inside peers | `npm view … peerDependencies` | `^19.0.0`, and `^18 \|\| ^19` |
 | B5 | the endpoint paths | `api/endpoints.ts`; 3 e2e specs | 23 builders — 17 `/api/v3` builders, the request builder for the query's `icalUrl` action, and 5 Rails page-route builders — each with its Angular origin; inventory below |
 | B6 | no Angular route | `grep -n 'RouterModule\|Routes'` | no match (exit 1) |
-| B7 | locale keys, inferred, corrected | 19 `*js-en.yml`; flatten script | 65 of 65 defined |
-| B8 | opening a work package, inferred, corrected | `useUrlState.ts:78`; Angular `:324` | the same Turbo frame visit |
+| B7 | locale keys, inferred, corrected | 19 `*js-en.yml`; flatten script | 107 of 107 defined |
+| B8 | opening a work package, inferred, corrected | `useUrlState.ts:150`; Angular `:324` | the same Turbo frame visit |
 | B9 | five page objects' hooks | the five support files; their suites | every driven hook passes |
 | B10 | no CSP change needed | CSP probes in 4 specs | 0 violations, 0 console errors |
 | C1 | Angular primitives inside React | the calendar and planner suites | green; `.ng-option` driven |
 | C2 | `.op-angular-component` no meaning | `grep -rn op-angular-component` | 3 hits, none on these views |
-| C3 | `d-block` the only class | the three templates; `sprint_chart.sass` | `d-block` only; sass sizes |
-| C4 | stubbing `fetch` is enough | 38 `stubGlobal`, 20 `spyOn`, 0 `msw` | `msw` not added |
+| C3 | `d-block` the only class | the three templates; `sprint_chart.sass` | `d-block` plus the inline `min-height` style attribute; sass sizes the canvas inside it |
+| C4 | stubbing `fetch` is enough | 46 `vi.stubGlobal('fetch', …)` lines, 22 `spyOn` of `fetch`, 0 `msw` | `msw` not added |
 
 **A1, in detail.** `bundle show recaptcha` is `…/gems/recaptcha-5.21.2`, `VERSION = '5.21.2'`. For v2 and
 hCaptcha `:callback` is emitted among the widget's data attributes (`helpers.rb:145`), so the vendor calls the
@@ -454,7 +477,7 @@ Rails page routes, which are app-relative: a caller prefixes `window.appBasePath
 | `meetingsPath()` | GET | `/api/v3/meetings` | `wp-calendar.component.ts:193-206` |
 | `icalUrlRequest()` | POST | the query's published `icalUrl` href | `apiv3-queries-paths.ts:144-146`, `query-get-ical-url.modal.ts:116-132` |
 | `timeEntryDialogPath()` | GET, `text/vnd.turbo-stream.html` | `/work_packages/:id/time_entries/dialog` | the work package's `logTime` action in `WorkPackageViewContextMenu`; Rails route `modules/costs/config/routes.rb` |
-| `workPackagesBulkDeleteDialogPath()` | GET, `text/vnd.turbo-stream.html` | `/work_packages/bulk/delete_dialog?ids[]=…&back_url=…`, the `back_url` only when the caller names one | `PathHelperService#workPackagesBulkDeleteDialogPath`, `path-helper.service.ts:414`, called from `wp-view-context-menu.directive.ts:175` and `wp-single-context-menu.ts:133`; the shipped caller is `team-planner/WorkPackageContextMenu.tsx:129` |
+| `workPackagesBulkDeleteDialogPath()` | GET, `text/vnd.turbo-stream.html` | `/work_packages/bulk/delete_dialog?ids[]=…&back_url=…`, the `back_url` only when the caller names one | `PathHelperService#workPackagesBulkDeleteDialogPath`, `path-helper.service.ts:414`, called from `wp-view-context-menu.directive.ts:175` and `wp-single-context-menu.ts:133`; the shipped caller is `team-planner/WorkPackageContextMenu.tsx:84` |
 | `moveToProjectPath()` | GET, full page load | `/work_packages/:id/move/new` | the same menu's move item; the member `resource :move` of `config/routes.rb` |
 | `duplicatePath()` | GET, full page load | `/work_packages/:id/copy` | the same menu's duplicate item, `pathHelper.workPackageCopyPath`; the member `"/copy"` of `config/routes.rb` |
 | `conflictFlashPath()` | GET, `text/vnd.turbo-stream.html` | `/work_packages/show_conflict_flash_message` | `work-package-notification.service.ts:56`; the collection action of `config/routes.rb` |
@@ -490,8 +513,8 @@ Angular application the pages carry rather than from this tree: a network log of
 `GET /api/v3/configuration` answered `304` beside `GET /api/v3/notifications?pageSize=0&filters=…` and
 `GET /api/v3/users/:id/avatar`, and the same three appear on a page with no React element at all (the captcha
 challenge page and the home page). They are the shared header's own calls, unchanged by either workstream, and no
-§0.14.2 row covers them for that reason. The add-assignee pane searches `principalsPath()` (`AddAssignee.tsx:567`,
-`TeamPlannerView.tsx:670`), not `/api/v3/users`. `statusesPath()` stays, and §0.14.2 row 12 keeps its reach: the
+§0.14.2 row covers them for that reason. The add-assignee pane searches `principalsPath()` (`AddAssignee.tsx:400`,
+`TeamPlannerView.tsx:449`), not `/api/v3/users`. `statusesPath()` stays, and §0.14.2 row 12 keeps its reach: the
 work package a card draws names its status by address alone (`…/statuses/1`) and the embedded document carries no
 `isClosed`, so the planner reads the collection once and looks each package's status up in it, exactly as the replaced
 planner did (`team-planner.component.ts:475-484` reading `apiV3Service.statuses.get()` with `take(1)`, `:742-746` the
@@ -505,20 +528,20 @@ than off a summary. Every address and method below was read from `api/endpoints.
 
 | # | The §0.14.2 row | The request the delivered views issue | Produced by | Angular origin |
 |---|---|---|---|---|
-| 1 | `GET /api/v3/queries/:id` — one saved query | `GET /api/v3/queries/:id?pageSize=0` when the URL names a saved query, and `GET /api/v3/queries/:id?<props>` when it also carries `query_props` (`query/useQueryResource.ts:261,274`) | `queryPath()` | `apiV3Service.queries.find({pageSize:0}, queryId)`, `op-work-packages-calendar.service.ts:214` |
-| 2 | `GET /api/v3/queries/default` with `query_id`/`query_props` handling | issued project-scoped, as `GET /api/v3/projects/:identifier/queries/default?pageSize=0`, or `…?<props>` when the URL carries props (`query/useQueryResource.ts:260,287`) — the row's resource, in the project scope the replaced views read it in | `defaultQueryPath(params, projectIdentifier)` | the same service's initial-query branch (`WpListService#streamQueryRequest` → `withOptionalProject(identifier).queries.default`) |
-| 3 | `GET /api/v3/queries/form` | `POST /api/v3/queries/form` — the create form: posted by the save dialog for a new query (`chrome/SaveQueryModal.tsx:136,164-171`) and by the filter chrome for a query that publishes no `update` link (`chrome/FilterContainer.tsx:746-755,826-834`). **The row's `GET` is superseded by the route and the code**: `lib/api/v3/queries/create_form_api.rb:37` and `lib/api/v3/queries/update_form_api.rb:37` declare `post` only, and a GET answers `404 urn:openproject-org:api:v3:errors:NotFound` instead of a Form document. §0.16.1 makes the behaviour of the replaced tree the fixed point, and that tree POSTs, so the record states POST | `queryFormPath()` | the save-query path |
-| 4 | the query resource's own `update` or create link returned by that form | `POST /api/v3/queries/:id/form` — the query document's own `update` link, posted each time a query document is read, on load and on every filter change (`chrome/FilterContainer.tsx:746-755,826-834`; `chrome/SaveQueryModal.tsx:136`); then the write the form publishes: `POST /api/v3/queries` for a create (`create_new`, falling back to the form's `commit`) and `PATCH /api/v3/queries/:id` for a save of a saved query (`commit`, falling back to the document's `updateImmediately`) (`chrome/SaveQueryModal.tsx:115-116,236-267`) | followed as published same-origin hrefs through `sameOriginHref()`; no builder composes them | `api.queries.form.load(query)` (`wp-list.service.ts:357`) and `WPListService#prepareSave().persist` → `endpoint.patch(query, form)` or `createQueryAndView` (`wp-list.service.ts:399-409`) |
-| 5 | `GET /api/v3/work_packages` | issued project-scoped: `GET /api/v3/projects/:id/work_packages?filters=…&pageSize=500` by both views' query load (`calendar/useCalendarEvents.ts:515`, `team-planner/Planner.tsx:1128`), and `…?filters=…&pageSize=-1` by the add-existing pane's search (`team-planner/AddExistingPane.tsx:781`) — the row's resource, in the project scope the replaced views read it in | `workPackagesPath(params, projectId)` | the calendar query load and the planner's add-existing search (`op-work-packages-calendar.service.ts`, `add-existing-pane.component.ts`) |
-| 6 | `GET /api/v3/work_packages/:id/form` | `POST /api/v3/work_packages/:id/form` — every date change, before its PATCH (`work-packages/useWorkPackageDateChange.ts:325`). `GET` is superseded for the reason row 3 gives: `lib/api/v3/work_packages/update_form_api.rb:33` declares `post` only | `workPackageFormPath(id)` | `updateForm()` through `$links.update` (`resource-changeset.ts:181-207`) |
-| 7 | `PATCH /api/v3/work_packages/:id` | `PATCH /api/v3/work_packages/:id` once the form above has accepted the payload — drag, resize, drop and assignee change (`work-packages/useWorkPackageDateChange.ts:348`) | `workPackagePath(id)` | the changeset save path |
-| 8 | `GET /api/v3/work_packages/schemas/:id` | none: the delivered views issue no such request. The date-change path reads the schema the form document carries and makes no separate read (`work-packages/useWorkPackageDateChange.ts:325-348`), so the row's address is covered by a builder no shipped caller uses | `workPackageSchemaPath(id)` | the changeset's schema loading |
-| 9 | `GET /api/v3/days/week` | `GET /api/v3/days/week`, read once per view mount (`calendar/useCalendarEvents.ts:323`, `team-planner/Planner.tsx:970`) | `weekDaysPath()` | the weekday service |
-| 10 | `GET /api/v3/days/non_working` | `GET /api/v3/days/non_working?filters=…` over the window the view shows (`calendar/useCalendarEvents.ts:368`, `team-planner/Planner.tsx:1067`) | `nonWorkingDaysPath({from,to})` | the day resource service, `op-calendar.service.ts:applyNonWorkingDay` |
-| 11 | `GET /api/v3/principals` or `GET /api/v3/users` | `GET /api/v3/principals?filters=…&pageSize=-1` — the principal autocomplete's list and the assignee search (`team-planner/AddAssignee.tsx:567`, `team-planner/TeamPlannerView.tsx:670`). Nothing calls `/api/v3/users` | `principalsPath(params)` | the assignee autocompleter the planner hosts (`add-assignee.component.*`) |
-| 12 | `GET /api/v3/statuses` | `GET /api/v3/statuses`, read once per planner mount to fill the closed-state lookup (`team-planner/Planner.tsx:1000`) | `statusesPath()` | `team-planner.component.ts:475-484` reading `apiV3Service.statuses.get()` with `take(1)`, and `:742-746` the per-card lookup |
-| 13 | `GET /api/v3/meetings` with `datesInterval` and `project` filters and `pageSize=-1` | `GET /api/v3/meetings?filters=…&pageSize=-1` (`calendar/useCalendarEvents.ts:544`) | `meetingsPath({datesInterval, projectId})` | `wp-calendar.component.ts:193-206` |
-| 14 | the query resource's `icalUrl` action link, invoked with `{ token_name }` | `POST` to the query's published `icalUrl` href with `{ token_name: … }` in the body; `icalUrlRequest()` hands the href back unchanged — expanding a template only when one arrives — after the same-origin check (`chrome/IcalSharingModal.tsx:196`) | `icalUrlRequest(link, { token_name })` | `apiv3-queries-paths.ts:144-146`, `query-get-ical-url.modal.ts:116-132`, `modules/calendar/config/routes.rb:46` |
+| 1 | `GET /api/v3/queries/:id` — one saved query | `GET /api/v3/queries/:id?pageSize=0` when the URL names a saved query, and `GET /api/v3/queries/:id?<props>` when it also carries `query_props` (`query/useQueryResource.ts:229,241`) | `queryPath()` | `apiV3Service.queries.find({pageSize:0}, queryId)`, `op-work-packages-calendar.service.ts:214` |
+| 2 | `GET /api/v3/queries/default` with `query_id`/`query_props` handling | issued project-scoped, as `GET /api/v3/projects/:identifier/queries/default?pageSize=0`, or `…?<props>` when the URL carries props (`query/useQueryResource.ts:228,251`) — the row's resource, in the project scope the replaced views read it in | `defaultQueryPath(params, projectIdentifier)` | the same service's initial-query branch (`WpListService#streamQueryRequest` → `withOptionalProject(identifier).queries.default`) |
+| 3 | `GET /api/v3/queries/form` | `POST /api/v3/queries/form` — the create form: posted by the save dialog for a new query (`chrome/SaveQueryModal.tsx:136,164-171`) and by the filter chrome for a query that publishes no `update` link (`chrome/FilterContainer.tsx:700-709,667-675`). **The row's `GET` is superseded by the route and the code**: `lib/api/v3/queries/create_form_api.rb:37` and `lib/api/v3/queries/update_form_api.rb:37` declare `post` only, and a GET answers `404 urn:openproject-org:api:v3:errors:NotFound` instead of a Form document. §0.16.1 makes the behaviour of the replaced tree the fixed point, and that tree POSTs, so the record states POST | `queryFormPath()` | the save-query path |
+| 4 | the query resource's own `update` or create link returned by that form | `POST /api/v3/queries/:id/form` — the query document's own `update` link, posted each time a query document is read, on load and on every filter change (`chrome/FilterContainer.tsx:700-709,667-675`; `chrome/SaveQueryModal.tsx:136`); then the write the form publishes: `POST /api/v3/queries` for a create (`create_new`, falling back to the form's `commit`) and `PATCH /api/v3/queries/:id` for a save of a saved query (`commit`, falling back to the document's `updateImmediately`) (`chrome/SaveQueryModal.tsx:115-116,236-267`) | followed as published same-origin hrefs through `sameOriginHref()`; no builder composes them | `api.queries.form.load(query)` (`wp-list.service.ts:357`) and `WPListService#prepareSave().persist` → `endpoint.patch(query, form)` or `createQueryAndView` (`wp-list.service.ts:399-409`) |
+| 5 | `GET /api/v3/work_packages` | issued project-scoped: `GET /api/v3/projects/:id/work_packages?filters=…&pageSize=500` by both views' query load (`calendar/useCalendarEvents.ts:381`, `team-planner/Planner.tsx:807`), and `…?filters=…&pageSize=-1` by the add-existing pane's search (`team-planner/AddExistingPane.tsx:666`) — the row's resource, in the project scope the replaced views read it in | `workPackagesPath(params, projectId)` | the calendar query load and the planner's add-existing search (`op-work-packages-calendar.service.ts`, `add-existing-pane.component.ts`) |
+| 6 | `GET /api/v3/work_packages/:id/form` | `POST /api/v3/work_packages/:id/form` — every date change, before its PATCH (`work-packages/useWorkPackageDateChange.ts:209`). `GET` is superseded for the reason row 3 gives: `lib/api/v3/work_packages/update_form_api.rb:33` declares `post` only | `workPackageFormPath(id)` | `updateForm()` through `$links.update` (`resource-changeset.ts:181-207`) |
+| 7 | `PATCH /api/v3/work_packages/:id` | `PATCH /api/v3/work_packages/:id` once the form above has accepted the payload — drag, resize, drop and assignee change (`work-packages/useWorkPackageDateChange.ts:231`) | `workPackagePath(id)` | the changeset save path |
+| 8 | `GET /api/v3/work_packages/schemas/:id` | none: the delivered views issue no such request. The date-change path reads the schema the form document carries and makes no separate read (`work-packages/useWorkPackageDateChange.ts:209-231`), so the row's address is covered by a builder no shipped caller uses | `workPackageSchemaPath(id)` | the changeset's schema loading |
+| 9 | `GET /api/v3/days/week` | `GET /api/v3/days/week`, read once per view mount (`calendar/useCalendarEvents.ts:235`, `team-planner/Planner.tsx:689`) | `weekDaysPath()` | the weekday service |
+| 10 | `GET /api/v3/days/non_working` | `GET /api/v3/days/non_working?filters=…` over the window the view shows (`calendar/useCalendarEvents.ts:271`, `team-planner/Planner.tsx:761`) | `nonWorkingDaysPath({from,to})` | the day resource service, `op-calendar.service.ts:applyNonWorkingDay` |
+| 11 | `GET /api/v3/principals` or `GET /api/v3/users` | `GET /api/v3/principals?filters=…&pageSize=-1` — the principal autocomplete's list and the assignee search (`team-planner/AddAssignee.tsx:400`, `team-planner/TeamPlannerView.tsx:449`). Nothing calls `/api/v3/users` | `principalsPath(params)` | the assignee autocompleter the planner hosts (`add-assignee.component.*`) |
+| 12 | `GET /api/v3/statuses` | `GET /api/v3/statuses`, read once per planner mount to fill the closed-state lookup (`team-planner/Planner.tsx:710`) | `statusesPath()` | `team-planner.component.ts:475-484` reading `apiV3Service.statuses.get()` with `take(1)`, and `:742-746` the per-card lookup |
+| 13 | `GET /api/v3/meetings` with `datesInterval` and `project` filters and `pageSize=-1` | none on the calendar page: the meeting read is gated on the host's `showMeetings` switch, which the replaced page left off (`wp-calendar.component.ts:130,187-189`) and this view keeps off, so the request reaches the API only from a host that draws meetings (`calendar/useCalendarEvents.ts:402`) | `meetingsPath({datesInterval, projectId})` | `wp-calendar.component.ts:193-206` |
+| 14 | the query resource's `icalUrl` action link, invoked with `{ token_name }` | `POST` to the query's published `icalUrl` href with `{ token_name: … }` in the body; `icalUrlRequest()` hands the href back unchanged — expanding a template only when one arrives — after the same-origin check (`chrome/IcalSharingModal.tsx:236`) | `icalUrlRequest(link, { token_name })` | `apiv3-queries-paths.ts:144-146`, `query-get-ical-url.modal.ts:116-132`, `modules/calendar/config/routes.rb:46` |
 
 **The reaches the fourteen rows do not enumerate, and the tree calls.** Each is recorded as an extension under §0.10.1
 constraint 6, which forbids an endpoint the Angular views did not already call rather than a row the inventory failed
@@ -526,12 +549,12 @@ to spell, and under §0.16.1, whose fixed point is what the replaced view did:
 
 | # | Reach | The request the delivered views issue | Producer | Angular origin |
 |---|---|---|---|---|
-| E1 | `DELETE /api/v3/queries/:id` | the settings menu's Delete, answered `204`, on row 1's address (`chrome/SettingsMenu.tsx:341`); the query document publishes the `delete` link (`lib/api/v3/queries/query_representer.rb:119-127`) | `queryPath(id)` with `method: 'DELETE'` | `WPListService#delete()` → `apiV3Service.queries.id(query).delete()` (`wp-list.service.ts:287-294`), driven by `op-settings-dropdown-menu.directive.ts:295` |
-| E2 | `GET /api/v3/capabilities` | `GET /api/v3/capabilities?filters=…&pageSize=-1` (`team-planner/useAssignablePrincipals.ts:184`) | `capabilitiesPath(params)` | `CapabilitiesResourceService#fetchCapabilities`, `team-planner.component.ts:100-258` |
-| E3 | `GET /api/v3/projects` | two reads of the collection: the "Include projects" search (`chrome/ProjectInclude.tsx:286,304`) and the ancestors a match nests under, filtered by `id` (`:313`) | `projectsPath(params)` | `SearchableProjectListService#fetchProjects` and `#pipeConcatProjects`, over `apiV3Service.projects` (`api-v3.service.ts:153-154`) |
-| E4 | `POST /api/v3/views/:type` | `POST /api/v3/views/work_packages_calendar` and `/views/team_planner` with `{ _links: { query: { href } } }` (`calendar/CalendarView.tsx:334`, `chrome/PageChrome.tsx:280`) | `viewsPath(viewType)` | `WorkPackagesQueryViewService#create` → `apiV3Service.views.post` (`wp-query-view.service.ts:39-63`, `apiv3-views-paths.ts:45-60`) |
-| E5 | `GET /api/v3/queries/filters/:id` | the `filter` relation of the stand-in document a just-added filter row renders from until the reload hands it one (`chrome/FilterContainer.tsx:1083-1089`), and the `_links.filter` hrefs a query form publishes | `queryFiltersPath(filterId)` for the stand-in; a published href otherwise | `QueryFilterInstanceResource`'s filter hrefs, read by the replaced filter panel |
-| E6 | `GET /api/v3/queries/operators/:op` | the `operator` relation of the same stand-in document (`chrome/FilterContainer.tsx:1088-1089`), and the operator hrefs a filter instance publishes in `_links.operator` | `queryOperatorsPath(operator)` for the stand-in; a published href otherwise | `QueryFilterInstanceResource`'s operator hrefs and the schema's operator dependencies |
+| E1 | `DELETE /api/v3/queries/:id` | the settings menu's Delete, answered `204`, on row 1's address (`chrome/SettingsMenu.tsx:351`); the query document publishes the `delete` link (`lib/api/v3/queries/query_representer.rb:119-127`) | `queryPath(id)` with `method: 'DELETE'` | `WPListService#delete()` → `apiV3Service.queries.id(query).delete()` (`wp-list.service.ts:287-294`), driven by `op-settings-dropdown-menu.directive.ts:295` |
+| E2 | `GET /api/v3/capabilities` | `GET /api/v3/capabilities?filters=…&pageSize=-1` (`team-planner/useAssignablePrincipals.ts:127`) | `capabilitiesPath(params)` | `CapabilitiesResourceService#fetchCapabilities`, `team-planner.component.ts:100-258` |
+| E3 | `GET /api/v3/projects` | two reads of the collection: the "Include projects" search (`chrome/ProjectInclude.tsx:206,215`) and the ancestors a match nests under, filtered by `id` (`:187`) | `projectsPath(params)` | `SearchableProjectListService#fetchProjects` and `#pipeConcatProjects`, over `apiV3Service.projects` (`api-v3.service.ts:153-154`) |
+| E4 | `POST /api/v3/views/:type` | `POST /api/v3/views/work_packages_calendar` and `/views/team_planner` with `{ _links: { query: { href } } }` (`calendar/CalendarView.tsx:184`, `chrome/PageChrome.tsx:242`) | `viewsPath(viewType)` | `WorkPackagesQueryViewService#create` → `apiV3Service.views.post` (`wp-query-view.service.ts:39-63`, `apiv3-views-paths.ts:45-60`) |
+| E5 | `GET /api/v3/queries/filters/:id` | the `filter` relation of the stand-in document a just-added filter row renders from until the reload hands it one (`chrome/FilterContainer.tsx:926-932`), and the `_links.filter` hrefs a query form publishes | `queryFiltersPath(filterId)` for the stand-in; a published href otherwise | `QueryFilterInstanceResource`'s filter hrefs, read by the replaced filter panel |
+| E6 | `GET /api/v3/queries/operators/:op` | the `operator` relation of the same stand-in document (`chrome/FilterContainer.tsx:931-932`), and the operator hrefs a filter instance publishes in `_links.operator` | `queryOperatorsPath(operator)` for the stand-in; a published href otherwise | `QueryFilterInstanceResource`'s operator hrefs and the schema's operator dependencies |
 | E7 | `GET /api/v3/queries/filter_instance_schemas/:name` | the filter's published `_links.schema`, followed through `sameOriginHref()` once per row the query form hands no schema (`chrome/FilterValue.tsx:210-214,891-903`) | not composed: an href the API publishes | `SchemaCacheService#of(filter)` in `query-filter.component.ts:56,109` |
 | E8 | each filter's allowed-values collection, e.g. `GET /api/v3/priorities?pageSize=-1` | the operator's published `_links.allowedValues`, followed through `sameOriginHref()` and asked for the whole collection (`chrome/FilterValue.tsx:224-229,841-845`) | not composed: an href the API publishes | the values schema's `allowedValues` href, read by `filter-searchable-multiselect-value.component.ts:214-215` |
 
@@ -558,24 +581,26 @@ Measured on this clone by recording `fetch`/`XMLHttpRequest` from document start
 gravatar `404` above, and four client-aborted fetches the React tree makes deliberately when a query-props change
 supersedes an in-flight read (`AbortError`, no status). The React tree's own
 reaches in that log are exactly the rows above — `queries/11?pageSize=0`, `POST queries/11/form`, `days/week`,
-`days/non_working`, `projects/1/work_packages`, `meetings` on load; `priorities`, `queries/filter_instance_schemas/priority`
-and the recomputed `work_packages`/`queries/11` pair once a filter is added; `projects` when the include-projects
-popover opens.
+`days/non_working`, `projects/1/work_packages` — and no `meetings` request at all, the calendar page leaving the
+meeting source off exactly as the page it replaced did. Adding a filter then reaches `priorities`,
+`queries/filter_instance_schemas/priority` and the recomputed `work_packages`/`queries/11` pair, and opening the
+include-projects popover reaches `projects`.
 
 **B7, in detail (corrected).** The keys are not in `frontend/src/locales/`, which holds only `.gitkeep` and
 `README.md`, and not in `config/locales/js-en.yml`. They are merged from the module files:
 `js.calendar.*` at `modules/calendar/config/locales/js-en.yml:4`, `js.team_planner.*` at
 `modules/team_planner/config/locales/js-en.yml:4`, and `js.burndown_chart` (`:64`), `js.created_resolved_chart`
 (`:70`) and `js.sprint_charts` (`:73`) in `modules/backlogs/config/locales/js-en.yml`. A script that flattens the
-`en` subtree of all 19 `*js-en.yml` files found 1269 `js.*` keys and all 65 literal keys the planning tree reads;
-nothing is missing. The velocity chart reads no `js.*` key: its axis title and average label arrive in
+`en` subtree of all 19 `*js-en.yml` files found 1268 `js.*` keys, and all 107 distinct `js.*` literals the planning
+tree's shipped modules read — 60 of them in `t('js.…')` call positions — are among them; nothing is missing. The
+velocity chart reads no `js.*` key: its axis title and average label arrive in
 `chart-data`, and its headline labels are Rails helpers in `velocity_chart.html.erb:36,41`.
 
 **B8, in detail (corrected).** A work package click and a drop both open the Rails split view with a Turbo frame
 visit, not a location change: Angular issues
 `Turbo.visit(<basePath>/details/<id>?<params>, { frame: 'content-bodyRight', action: 'advance' })` at
 `op-work-packages-calendar.service.ts:324` and `team-planner.component.ts:827`. The React tree reproduces it at
-`query/useUrlState.ts:78` with the same frame name (`SPLIT_VIEW_FRAME_ID` in
+`query/useUrlState.ts:150` with the same frame name (`SPLIT_VIEW_FRAME_ID` in
 `calendar/useSplitViewRefresh.ts:53`) and suppresses the history entry under `/details/`. The calendar end-to-end
 spec observes the outcome: its fourth example opens a work package and asserts the split view rendered inside the
 frame without the calendar leaving the page.
@@ -604,16 +629,16 @@ Every `npm` command below is `npm -C frontend run <script>` from the repository 
 | Angular tree untouched | `git diff --name-status 084d8d62645 -- …` | empty | — | empty | pass |
 | No CSP change | `git diff 084d8d62645 -- <policy> <controller>` | empty | — | empty | pass |
 | CSP sources before and after | the `Content-Security-Policy` response header of the perform page and of a calendar page, captured at `084d8d62645` and on the switched tree and compared directive by directive with the per-request nonce normalised | identical source sets | — | identical, 15 directives each | pass |
-| No variant inline script | `grep -c nonced_javascript_tag …` | the v3 callback alone | 3 | 1, the v3 callback | pass |
+| No variant inline script | `grep -c nonced_javascript_tag …` | `0` — §0.11.5's pass condition, §0.9.7's proof and §0.3.1's "zero `nonced_javascript_tag` calls" | 3 | 0 | pass |
 | No unsafe rendering | `grep -rn --exclude='*.spec.ts' --exclude='*.spec.tsx' "dangerouslySetInnerHTML\|innerHTML" frontend/src/react/planning frontend/src/elements frontend/src/stimulus/controllers/dynamic/recaptcha frontend/src/stimulus/controllers/dynamic/react` | no match | — | 0 | pass; the spec-file matches are named below |
 | No storage writes | `grep -rn --exclude='*.spec.ts' --exclude='*.spec.tsx' "localStorage\|sessionStorage\|document.cookie" frontend/src/react/planning frontend/src/elements frontend/src/stimulus/controllers/dynamic/recaptcha frontend/src/stimulus/controllers/dynamic/react` | no match | — | 0 | pass; the spec-file matches are named below |
 | No `eval` | `grep -rnE "\beval\(\|new Function\("` | no match | — | none | pass |
 | No router or global store | `grep -nE "react-router\|next\|redux"` | no match | — | no match | pass |
 | 5.x FullCalendar kept | `npm -C frontend ls @fullcalendar/common …` | 5.11.5 both | 5.11.5 | 5.11.5 | pass |
-| Three additions only | `git diff 084d8d62645 -- frontend/package.json` | 3, no removal | — | 3 | pass |
-| Ruby style | `bundle exec rubocop <14 changed .rb>` | 0 offences | — | 0 | pass |
+| Three additions only | `git diff cd9e49c8035..HEAD -- frontend/package.json` | 3, no removal | — | 3 | pass — `@fullcalendar/react`, `@tanstack/react-query` and `react-chartjs-2`; the same reference shows `frontend/package-lock.json` +59 lines, and `git diff 084d8d62645..HEAD -- frontend/package.json` is empty because the three keys landed one commit before that reference |
+| Ruby style | `bundle exec rubocop <19 changed .rb>` | 0 offences | — | 0 | pass |
 | ERB style | `bundle exec erb_lint <6 changed .erb>` | 0 offences | — | 0 | pass |
-| Tests | the four suite commands | counts below | 3090 / 3 | 3101 / 12 and 3101 / 8, two seeds | pass on the cutover criterion: no failure in either run is attributable to a switch, and the failures are classified in section 2 — 2 published pre-existing, 3 published flaky, the rest intermittent or host-contended with their evidence |
+| Tests | the four suite commands | counts below | 3090 / 3 | 3101 / 12 and 3101 / 8, two seeds | not met literally — §0.4.4 defines a regression as any example absent from `excluded_pre_existing_failures` that fails after a switch, and seven such examples failed: section 2 classifies each of the seven with the evidence that none is attributable to a cutover, and the two merged runs are 3101 examples with 12 failures at seed 6243 and 3101 with 8 at seed 27717 |
 | CSP at runtime | 4 specs' `securitypolicyviolation` probes | 0 | — | 0 | pass |
 
 The unsafe-rendering and storage-write rows record their measurement rather than a qualification of it. The command
@@ -731,7 +756,7 @@ recaptcha      34 examples, 0 failures                      19 s
 frontend   Test Files 397 passed (397);  Tests 5758 passed (5758)   34.8 s
 ```
 
-The `merged` row is the measured state of the tree this report is about, and it is the run the failure record in
+The `merged` row is the measured state of the tree at `ceb9c52c156`, and it is the run the failure record in
 section 2 describes: `RAILS_ENV=test bundle exec rspec modules/calendar/spec modules/team_planner/spec
 modules/backlogs/spec --seed 6243`, taken on this clone on `Thu Dec 10 2026`, 3101 examples with 3089 passed and 12
 failed. Its 12 failures are classified one by one in section 2 — the two on `excluded_pre_existing_failures`, the
@@ -777,11 +802,11 @@ Vitest suite, and the payload it writes is compared against the fixture
 ```
 
 The cases that carry the plan's write-path requirements are "asks the form endpoint before it patches anything"
-(`useWorkPackageDateChange.spec.ts:453`), "cancels the reads of the work package before it asks the form" (`:477`),
-"patches with the golden payload, field for field" (`:507`, asserting `expect(patchBody).toEqual(goldenPatch)` at
-`:521`), "issues no PATCH when the form reports a validation error" (`:662`), "puts the previous dates back on a
-conflict" (`:980`), "… on a constraint violation, with its field messages" (`:1002`) and "… when the transport
-fails, and reports the generic message" (`:1036`). So: the form endpoint before every PATCH, no PATCH at all on a
+(`useWorkPackageDateChange.spec.ts:464`), "cancels the reads of the work package before it asks the form" (`:488`),
+"patches with the golden payload, field for field" (`:518`, asserting `expect(patchBody).toEqual(goldenPatch)` at
+`:533`), "issues no PATCH when the form reports a validation error" (`:674`), "puts the previous dates back on a
+conflict" (`:992`), "… on a constraint violation, with its field messages" (`:1014`) and "… when the transport
+fails, and reports the generic message" (`:1048`). So: the form endpoint before every PATCH, no PATCH at all on a
 validation error, the same payload including `lockVersion`, and 409, 422 and transport failure each restoring the
 previous dates with a message and no automatic retry.
 
@@ -799,15 +824,15 @@ date, `OpWorkPackagesCalendarService#moveToDates` (`op-work-packages-calendar.se
 taken, so `dueDate` is never set, and `validateCustomFields` defaults to `false` (`resource-changeset.ts:83`), so
 no `_meta` is added. That yields exactly the fixture's four members — `lockVersion`, `_links: {}`,
 `duration: "P5D"` and `startDate: "2024-06-10"` — and nothing besides, which is why the derived file and a capture
-of that drag agree member for member; the spec asserts the equality itself at `:521` and the absence of `_meta` at
-`:523`.
+of that drag agree member for member; the spec asserts the equality itself at `:533` and the absence of `_meta` at
+`:535`.
 
 **What the form endpoint refuses, and what it accepts.** The per-field-message branch named above is reachable here, and
 not as a `422`: `POST /api/v3/work_packages/:id/form` reports a refused date change in `_embedded.validationErrors` on a
 `200`, one entry per attribute, which is the relation the delivered code reads (`readValidationErrors`,
-`useWorkPackageForm.ts:138-160`) and the reason a refused change stops before any `PATCH`
-(`useWorkPackageDateChange.ts:232-235` throws `WorkPackageValidationError` carrying those entries) and reaches the
-banner as a list under the message (`Toast.tsx:290-294`). Through the same full stack, a request posting `"startDate":
+`useWorkPackageForm.ts:92-114`) and the reason a refused change stops before any `PATCH`
+(`useWorkPackageDateChange.ts:222` throws `WorkPackageValidationError` carrying those entries) and reaches the
+banner as a list under the message (`Toast.tsx:258-262`). Through the same full stack, a request posting `"startDate":
 "2026-12-12"` alone against a work package whose due date was `2026-12-11` came back `200` with the start date
 normalised to `2026-12-12` and two field messages in the body — `dueDate`: `Finish date must be greater than or equal to
 the start date.`, and `duration`: `Duration must be greater than 0.` — and a request posting `2026-12-10` with a due
@@ -817,16 +842,18 @@ change can reach, a `PropertyFormatError` whose body carries a `message` (`Inval
 Expected format like 'YYYY-MM-DD (ISO 8601 date only)', but got 'not-a-date'.`) and `_embedded.details.attribute`, with
 no `_embedded.errors` list. Every gesture the views offer — a drag, a resize, a drop — sets the start and the end
 together or derives one from the other, so none of them sends a pair the API refuses, and the field-message rendering
-therefore rests on its two unit cases: `useWorkPackageDateChange.spec.ts:1002` for the rollback with field messages, and
+therefore rests on its two unit cases: `useWorkPackageDateChange.spec.ts:1014` for the rollback with field messages, and
 `components/Toast.spec.ts:157` and `:191` for rendering them. Section 6 records that gap.
 
 ## 6. What the run could not do
 
-Every step of the delivery order reached its done state on the commit this report is about: step 0 recorded the baseline
+Every step of the delivery order reached its done state on `ceb9c52c156`, the commit most of this report's captures
+come from: step 0 recorded the baseline
 (3090 examples, 3 failures, all published pre-existing); step 1's foundation passes its Vitest suite and both
 typechecks; step 2's three charts pass their component, widget, sprint-report and standalone-page specs; step 3's
 calendar passes all 50 examples of its module, including drag, resize, split-view and CSP; step 4's Team Planner passes
-all 63. No view therefore remains on Angular, and no captcha variant fell back to its inline block.
+all 63. No view therefore remains on Angular, and no captcha variant is on a retained inline block: the v3 callback the
+vendor calls by name is installed by the captcha controller alone, as the gate in section 1 records.
 
 What follows is what remains true, undone or out of reach. No command in section 5 went unrun: every gate there
 executed on this host and its figure is quoted from that execution, so the section carries no
@@ -884,19 +911,55 @@ reproduced on this clone, and the change that would clear either is one §0.2.2 
   which is what its probes measure. Observed in the browser session that loaded the calendar page for section 4's
   request record: one console error, the 404 above, and nothing else.
 
-**The view layout and the page chrome all come from modules the plan lists.** The three sheets the first cut
-edited are gone: `_calendar.sass` is deleted again, and `_index.sass` and `_team_planner.sass` are back to their
-pre-change text as far as those rules go. What the two view sheets carried — without it the calendar's grid measures
-zero height and the planner's card actions row stays in the flow — is kept as
-`frontend/src/react/planning/calendar/calendarLayoutStyles.ts` and
+**The view layout and the page chrome all come from modules the plan lists, beside one height reservation the three
+chart templates carry themselves.** The three sheets the first cut edited are gone: `_calendar.sass` is deleted
+again, and `_index.sass` and `_team_planner.sass` are back to their pre-change text as far as those rules go. What the
+two view sheets carried — without it the calendar's grid measures zero height and the planner's card actions row stays
+in the flow — is kept as `frontend/src/react/planning/calendar/calendarLayoutStyles.ts` and
 `frontend/src/react/planning/team-planner/teamPlannerLayoutStyles.ts`, inside the plan's enumerated
 `frontend/src/react/planning/**` pattern, which the two element hosts install in the document before their first
 render. The toolbar chrome the replaced Angular components styled through their own component sheets — the breadcrumb
 strip, the project include control and the focus ring — is kept the same way, in
 `frontend/src/react/planning/chrome/chromeStyles.ts`, which both hosts install alongside their own sheet. No
 stylesheet outside that pattern is created or edited: the tree's `frontend/src/global_styles` is byte-identical to
-the one the branch started from, so §0.2.1's list covers every path this work writes and §0.2.3 has no departure to
-report.
+the one the branch started from. Section 7 records those three modules rule by rule, together with the one layout
+rule that is not in a module at all — the height reservation the three chart templates pass in their own markup.
+§0.2.1's list does not, however, cover every path this branch writes: the eight paths named in the disclosure below
+sit outside its enumerated rows and wildcards, and none of them is left for a reader to infer.
+
+**Eight changed paths sit outside §0.2.1's enumerated rows, and are reported here.** §0.2.3 asks for a need outside
+that list to be "reported rather than absorbed", and this is that report: `git diff --name-status 5c788efa2a7..HEAD`
+carries 175 paths, of which these eight match no row and no wildcard §0.2.1 states.
+
+- `frontend/src/stimulus/controllers/dynamic/react/load-element-module.ts`, its colocated
+  `load-element-module.spec.ts` and the folder-level `element-loaders.spec.ts`. §0.2.1's row names only
+  `frontend/src/stimulus/controllers/dynamic/react/*.controller.ts`, but the paragraph under its table creates that
+  folder wholesale. `load-element-module.ts` is the shared module all five enumerated loaders import
+  (`calendar.controller.ts:29` and its four siblings), and the two specs are its colocated coverage, which §0.15's
+  colocation convention requires for a folder of Stimulus controllers. Recorded as in-folder support files, disclosed
+  rather than absorbed.
+- `modules/team_planner/spec/features/query_handling_spec.rb`. §0.2.1's
+  `modules/team_planner/spec/features/**/*_spec.rb` pattern matches the path, but records it as CREATE where this is an
+  update. The edit itself is section 3's row 9.
+- `modules/calendar/spec/support/pages/calendar.rb`. §0.2.1 enumerates `modules/calendar/spec/features/**/*_spec.rb`
+  and no support file, so the calendar page object is outside it. The calendar unit edited `Pages::Calendar#expect_title`
+  to accept either toolbar-title branch — the fixed label and the rename field — because which one the page renders
+  follows the loaded query document's own `update` action, and gave the file the `frozen_string_literal` magic comment
+  it lacked. It is test support for the enumerated calendar feature specs, it changes no application behaviour, and
+  section 6 records the assertion it serves.
+- `config/initializers/filter_parameter_logging.rb`, `spec/config/filter_parameter_logging_spec.rb` and
+  `config/environments/development.rb`. Not enumerated anywhere. They landed on this branch from the log-filtering unit
+  (`56c8abe90e8`), not from either workstream of this plan. The initializer adds `g-recaptcha-response` and
+  `turnstile-response` to `filter_parameters`, which keeps the captcha response token out of the request log — a
+  genuine hardening, since the hyphenated vendor names match none of the partial filters already there, and
+  `spec/config/filter_parameter_logging_spec.rb` asserts all three field spellings. `config/environments/development.rb`
+  adds a severity-first development log formatter, request-id log tags and stdout logging when `RAILS_LOG_TO_STDOUT` is
+  set, and it logs no parameter value, so it is security-neutral. Neither introduces a defect.
+
+The disposition of that set: the three configuration paths are not reverted, because reverting another unit's landed
+security hardening would put the captcha token back into the log; `config/environments/development.rb` stays with the
+same unit's change rather than being split off from it; and an operator who wants the plan's enumerated set honoured
+exactly now has the eight paths named and evidenced, instead of an unqualified claim that no departure exists.
 
 **Two builders no shipped code called are removed from the inventory.** `usersPath` (the add-assignee pane searches
 `principalsPath`, the resource the replaced Angular component searched) and `configurationPath` (no code in the React
@@ -905,10 +968,11 @@ header, as section 4's B5(c) records) are gone from `api/endpoints.ts` and recor
 `statusesPath` stays: the planner's cards read their closed state from that collection (section 4, row 12), as the
 replaced planner did.
 
-**The calendar end-to-end spec asserts the toolbar title itself.** It does not call
-`Pages::Calendar#expect_title`: it uses a local `expect_toolbar_titled`
-(`react_calendar_end_to_end_spec.rb:253`) that accepts either toolbar-title branch, because which one renders
-depends on the loaded query's own `update` action, and it resizes to Friday rather than Saturday
+**The calendar end-to-end spec asserts the toolbar title through the page object.** It calls
+`Pages::Calendar#expect_title` (`react_calendar_end_to_end_spec.rb:85`), and that helper's two selectors accept
+either toolbar-title branch — the fixed label and the rename field
+(`modules/calendar/spec/support/pages/calendar.rb:104-110`) — because which one renders depends on the loaded
+query's own `update` action, and it resizes to Friday rather than Saturday
 (`:186`), because Saturday is a non-working day in that spec's context and the work package contract refuses it.
 
 **Intermediate records inside this file's earlier history are superseded.** At earlier commits this file recorded
@@ -937,18 +1001,19 @@ a `200` inside `_embedded.validationErrors` with one entry per attribute, and se
 with both messages in full; the delivered code reads that relation, throws before it patches, and renders the messages
 as a list. What no example of the suite induces is a view gesture that reaches it: every drag, resize and drop §0.12.2
 lists sets the start and the end together or derives one from the other, so the form always projects a pair it accepts,
-and the rollback-with-messages path is proven by its two unit cases alone (`useWorkPackageDateChange.spec.ts:1002`,
+and the rollback-with-messages path is proven by its two unit cases alone (`useWorkPackageDateChange.spec.ts:1014`,
 `components/Toast.spec.ts:157` and `:191`). The plan's §0.9.6 asks a run to state such a gap rather than absorb it, and this is
 that statement.
 
 **The captcha view keeps the three unusable configurations rendering as they did, by escaping the key.** The site
-key the gem's helpers interpolate is escaped before it reaches them (`perform.html.erb:3-6`), while the value the
-Stimulus controller reads stays the setting's own, which Rails escapes as an attribute. Section 2 records the
-before-state of the four configurations, and the same capture run on the switched tree agrees with it fact for fact: a
-blank key still renders the widget with the gem's fallback key, a markup-bearing key still reaches `data-sitekey`
-escaped, an unrecognised captcha type still renders the form with nothing inside it, and none of them renders an
-error. The one difference in that state is the migration's own — the inline script count falls from `1` to `0` — so
-the plan's fixed point (§0.16.1) holds here without a guard or an error branch, which is why the view carries neither.
+key the gem's helpers interpolate is escaped before it reaches them (`perform.html.erb:7`, with the read and the
+explanatory comment at `:3-6`), while the value the Stimulus controller reads stays the setting's own, which Rails
+escapes as an attribute. Section 2 records the before-state of the four configurations, and the same capture run on the
+switched tree agrees with it fact for fact: a blank key still renders the widget with the gem's fallback key, a
+markup-bearing key still reaches `data-sitekey` escaped, an unrecognised captcha type still renders the form with
+nothing inside it, and none of them renders an error. The one difference in that state is the migration's own — the
+inline script count falls from `1` to `0` — so the plan's fixed point (§0.16.1) holds here without a guard or an error
+branch, which is why the view carries neither.
 
 **The merged tree, and the corrections it needed.** This branch also carries the planning work other units landed
 after this run was measured, merged in two rounds on `Thu Dec 10 2026`: the page chrome, the element hosts, the query
@@ -989,11 +1054,11 @@ could only be met by crossing that boundary was left undelivered rather than met
 
 The React hosts need layout rules the Angular views got from their own component sheets, and no path the plan lists
 carries them: §0.2.1's table names no stylesheet at all, and §0.2.2 keeps the Angular feature folders — which own
-those component sheets — out of scope for the rollback guarantee it states. Every rule the hosts need, the page
-chrome included, is therefore installed from modules inside `frontend/src/react/planning/**`, the pattern §0.2.1 does
-enumerate, and no file outside that pattern is created or edited for it. This section records each module's owner,
-where every rule in it came from, why the view it lays out cannot render without it, and what keeps each one
-reversible.
+those component sheets — out of scope for the rollback guarantee it states. The layout the hosts need, the page chrome
+included, therefore comes from modules inside `frontend/src/react/planning/**`, the pattern §0.2.1 does enumerate,
+plus the one rule each of the three chart templates carries in its own markup, and no file outside that pattern is
+created or edited for it. This section records each module's owner, where every rule in it came from, why the view it
+lays out cannot render without it, and what keeps each one reversible.
 
 ### `frontend/src/react/planning/calendar/calendarLayoutStyles.ts` — the calendar host's sheet
 
@@ -1056,12 +1121,28 @@ one view's element root — the module emits each block once for `op-react-calen
 whose paths §0.2.1 does not list. They are installed from this module instead, which sits inside the pattern §0.2.1
 does enumerate, and the global stylesheet tree is left exactly as the branch found it.
 
+### The three chart templates, which reserve the canvas height in their own markup
+
+**Owner:** the three chart emit sites — `op-react-burndown-chart`, `op-react-created-resolved-chart` and
+`op-react-velocity-chart` (workstream 2, the charts step).
+
+**Where the rule came from, and why it is needed.** These three carry one layout rule each, and it is not in a module:
+the emit site passes an inline style attribute that reserves the height the canvas fills, so the widget's box does not
+grow when the lazily loaded element arrives and the page below it does not jump. The rule and the value per view are
+`modules/backlogs/app/components/backlogs/sprint_reports/widgets/burndown_chart.html.erb:39`
+`style: "min-height: 400px"`, `created_resolved_chart.html.erb:40` `style: "min-height: 400px"` and
+`velocity_chart.html.erb:56` `style: "min-height: 320px"`, each commented in the template as reserving that height.
+`sprint_chart.sass` then sizes the canvas inside the reserved box. The rule is new in this branch: the Angular emit
+sites at `084d8d62645` carried `class: "d-block"` and no height, and the reservation exists because the React element
+arrives lazily, after the page has laid the widget's box out. It is static markup, no value reaches it from a user or
+the API, and §0.2.1 lists all three templates as emit sites, so the rule travels with them rather than from a sheet.
+
 ### How the rules reach the page
 
-`frontend/src/elements/react-element-base.ts` declares the `styleSheets` a host may supply (`:107`) and installs each
+`frontend/src/elements/react-element-base.ts` declares the `styleSheets` a host may supply (`:85`) and installs each
 one as a `<style>` element in `document.head` inside `connectedCallback`, before the first render, so the rules are in
-the document by the time the view measures the page (`installStyleSheet`, `:187-198`, called at `:340`). It is
-installed once per document — the `document.getElementById` guard at `:188-190` keeps a second mount of the same tag
+the document by the time the view measures the page (`installStyleSheet`, `:140-151`, called at `:258`). It is
+installed once per document — the `document.getElementById` guard at `:142-144` keeps a second mount of the same tag
 from adding it twice — and it is never removed on disconnect, because it holds what the page-wide bundle used to hold
 and so belongs to the document rather than to one mount. A `<style>` element is an inline style, which the served
 policy's `style-src 'unsafe-inline'` already permits (section 5 lists the policy in full), so it needs no nonce and
@@ -1073,8 +1154,8 @@ the two views mounted first.
 ### What keeps this reversible
 
 Every rule in all three files is scoped to a React host — the two view modules to their own element, the chrome
-module to each view's element in turn — with one `op-react-calendar-view` block at `calendarLayoutStyles.ts:62`, one
-`op-react-team-planner-view` block at `teamPlannerLayoutStyles.ts:61`, and no rule outside those roots in any of them
+module to each view's element in turn — with one `op-react-calendar-view` block at `calendarLayoutStyles.ts:52`, one
+`op-react-team-planner-view` block at `teamPlannerLayoutStyles.ts:59`, and no rule outside those roots in any of them
 — so nothing they install can reach the Angular `opce-calendar-view` or `opce-team-planner-view` elements, which keep
 their own component styling untouched. That is what keeps the one-edit rollback of §0.3.4 visually sound: reverting a
 view's tag returns the page to the Angular element with its own sheets in force, and the installed rules then match

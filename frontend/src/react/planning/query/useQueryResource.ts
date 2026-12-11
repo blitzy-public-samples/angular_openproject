@@ -43,29 +43,17 @@ import type { QueryProps, QueryPropsFilter } from './useQueryProps';
 import { readUrlState } from './useUrlState';
 
 /*
- * The query-loading hook of the planning views: one URL state becomes one request.
- *
- * A saved query is read with `pageSize: 0` and no settings, so the server answers it as it was persisted; an
- * explicit `query_props` payload is read from the default query resource with those settings as parameters and
- * wins over a saved query the URL also names; a URL that names neither reads the default query, scoped to the
- * page's project, because that is the query such a page shows — the replaced implementation loads it the same
- * way for a request that names no query id.
+ * The query-loading hook of the planning views: one URL state becomes one request. A saved query is read with
+ * `pageSize: 0` and no settings, so the server answers it as it was persisted; a `query_props` payload is sent
+ * as parameters to the query resource the URL names, winning over the settings a saved query stores; a URL that
+ * names neither reads the default query of the page's project.
  *
  * The settings a saved query renders with are derived from the document that arrived rather than by a second
- * request, which is the adaptation the Angular calendar makes by re-reading the query: the hook reports what
- * that document stores and leaves the window to the view that knows the one on screen.
- *
- * Nothing here writes to the URL — `setViewState` owns that — and nothing is cached outside React: the query
- * client belongs to the mounted view (see `../state/QueryProvider`), so two views on one page share neither a
- * cache entry nor a request.
- *
- * One divergence from the Angular list service is deliberate: a failed load surfaces through `error` so the view
- * renders its failed-load state, where the Angular path silently fell back to the default query.
+ * request, and the visible window is the view's. Nothing here writes the URL (`setViewState` owns that), and
+ * nothing is cached outside React: the query client belongs to the mounted view. A failed load surfaces through
+ * `error`, so the view renders its failed-load state instead of falling back to the default query.
  */
 
-/**
- * The inputs of {@link useQueryResource}.
- */
 export interface QueryResourceOptions {
   /** First day of the visible window, `YYYY-MM-DD`; it replaces the window the query itself carries. */
   startDate?:string;
@@ -74,28 +62,21 @@ export interface QueryResourceOptions {
   /** Whether a request may be issued at all. `false` issues none. Defaults to `true`. */
   enabled?:boolean;
   /**
-   * The query a save of this view adopted, when there is one.
-   *
-   * A save writes the new query's id into the address with the History API, which is not a navigation:
-   * nothing re-reads the URL that way, and a page whose own state did not change runs no further render,
-   * so the load would keep asking for the query the save replaced. The id the save adopted is therefore
-   * handed in and wins over the URL read, which is what makes the load follow the address the save wrote.
+   * The query a save of this view adopted, when there is one. A save writes the new id with the History API,
+   * which is not a navigation, so nothing re-reads the URL and the load would keep asking for the query the
+   * save replaced. This id is handed in for that reason and wins over the one the URL carries.
    */
   queryId?:string;
 }
 
-/**
- * What {@link useQueryResource} reports.
- */
 export interface QueryResourceState {
   /** The query document, once it has loaded. */
   query?:HalResourceShape;
   /**
-   * The settings the query renders with: the URL's own, or the ones the loaded document describes.
-   *
-   * Absent while nothing has loaded, after a refused read, and on a page whose only document is the
-   * default query — that one describes the work package table's default, and both views open such a page
-   * on their own settings instead.
+   * The settings the query renders with: the URL's own, or the ones the loaded document describes. Absent
+   * while nothing has loaded, after a refused read, and on a page whose only document is the default query —
+   * that one describes the work package table's default, and both views open such a page on their own
+   * settings instead.
    */
   queryProps?:QueryProps;
   /** Whether a request is in flight. */
@@ -108,17 +89,13 @@ export interface QueryResourceState {
 
 /**
  * The settings a loaded query describes, with the visible window replacing the one it stored when a caller
- * names one.
+ * names both bounds. It is the Angular `encodeQueryJsonParams` applied to a HAL query document, so a query
+ * saved from any page opens here with the settings it was saved with.
  *
- * This is the port of the Angular `encodeQueryJsonParams` applied to a HAL query document, so a query saved
- * from any page opens here with the settings it was saved with. Every member is read defensively: a document
- * missing a relation, or carrying one of an unexpected shape, yields the settings it does describe instead of
- * throwing, because a query load must not take a planning view down.
- *
- * A caller that names both bounds of a window gets the stored `datesInterval` replaced by that window; a
- * caller that names none gets the settings exactly as the document stores them, its own window included.
- * Neither gets `pp` or `pa`: the pagination is the view's, and both views pin it on the one request they
- * send, together with the window they show.
+ * Every member is read defensively: a document missing a relation, or carrying one of an unexpected shape,
+ * yields the settings it does describe instead of throwing, because a query load must not take a planning
+ * view down. The derivation emits no pagination of its own: the window replacement brings `pp` and `pa` with
+ * it, because the window and the page size are both the view's statement about what it shows.
  */
 export function deriveQueryPropsFromQuery(
   query:HalResourceShape,
@@ -145,17 +122,13 @@ export function deriveQueryPropsFromQuery(
 }
 
 /**
- * The query of the page the view is rendered on.
- *
- * Must be called inside a `QueryProvider` and a `PageContextProvider`: the request runs on the query
- * client of the mounted view, and the project the default query is read for is the one the page was
- * rendered for.
+ * The query of the page the view is rendered on. Must be called inside a `QueryProvider` and a
+ * `PageContextProvider`: the request runs on the query client of the mounted view, and the project the
+ * default query is read for is the one the page was rendered for.
  */
 export function useQueryResource(options:QueryResourceOptions = {}):QueryResourceState {
   const { startDate, endDate, enabled = true, queryId: adoptedQueryId } = options;
   const urlState = readUrlState();
-  // The id a save adopted comes first: the address it wrote is read here on every render, and a save
-  // that changed nothing else on the page would leave this hook reading the one it replaced.
   const queryId = adoptedQueryId ?? urlState.queryId;
   const { queryProps } = urlState;
   const { project } = usePageContext();
@@ -177,12 +150,11 @@ export function useQueryResource(options:QueryResourceOptions = {}):QueryResourc
   const document = result.data;
 
   const derivedProps = useMemo(() => {
-    // Settings the URL carries are the settings in force. A page that names a saved query sends none, and
-    // the document it answers with is the only statement of the settings that query renders with.
+    // Settings the URL carries are the settings in force. A page that names a saved query sends none, and the
+    // document it answers with is the only statement of the settings that query renders with.
     //
     // A page that names no query keeps the view's own defaults instead: the document it reads is the work
-    // package table's default query, which filters to the work packages the table opens on, and neither the
-    // calendar nor the planner has ever opened on that set.
+    // package table's default query, and neither the calendar nor the planner has ever opened on that set.
     if (request.kind !== 'saved' || document === undefined) {
       return undefined;
     }
@@ -230,14 +202,10 @@ interface QueryRequestDefault {
 type QueryRequest = QueryRequestSaved|QueryRequestProps|QueryRequestDefault;
 
 /**
- * The one request the URL state calls for.
- *
- * A `query_props` payload takes precedence over the settings a saved query stores, which is why it is read as a
- * parameter set against the query resource the URL names. Its normalised form is both the settings the view
- * renders with and, with the window written into the filters, part of the cache identity: two windows of one
- * query are two resources, and a filter change has to miss the cache in order to reload.
- *
- * A URL that names neither is answered by the default query of the page's project.
+ * The one request the URL state calls for. A `query_props` payload wins over the settings a saved query
+ * stores, so it is sent as parameters against the query resource the URL names. Its normalised form is both
+ * the settings the view renders with and, with the window written into the filters, part of the cache
+ * identity: two windows of one query are two resources, and a filter change has to miss the cache to reload.
  */
 function buildQueryRequest(
   queryId:string|undefined,
@@ -267,8 +235,7 @@ function buildQueryRequest(
   }
 
   if (queryId !== undefined) {
-    // `pageSize: 0` keeps the collection out of the answer: the settings are derived from the document itself,
-    // so embedded work packages would only cost the request its size.
+    // `pageSize: 0` keeps the collection out of the answer: the settings are derived from the document itself.
     return {
       kind: 'saved',
       url: queryPath(queryId, { pageSize: 0 }),
@@ -276,12 +243,9 @@ function buildQueryRequest(
     };
   }
 
-  // A URL naming neither a saved query nor its settings shows the default query, scoped to the page's
-  // project: that is the query such a page renders, and the one the replaced implementation reads for a
-  // request without a query id (`WpListService#streamQueryRequest` ->
-  // `ApiV3QueriesPaths#find` -> `withOptionalProject(identifier).queries.default`). `pageSize: 0` keeps
-  // the collection out of the answer, because the chrome reads the document's own filters and its form
-  // for the schemas, never the work packages the collection would carry.
+  // A URL naming neither a saved query nor its settings shows the default query of the page's project, which is
+  // the query such a page renders. `pageSize: 0` keeps the collection out of the answer, because the chrome
+  // reads the document's own filters and its form for the schemas, never the work packages it would carry.
   return {
     kind: 'default',
     url: defaultQueryPath({ pageSize: 0 }, projectIdentifier),
@@ -297,11 +261,9 @@ function memberOf(document:HalResourceShape, name:string):unknown {
 }
 
 /**
- * Whether the document is a query the server has stored.
- *
- * A stored query names itself with an id; the draft the API renders for a request that names none carries a
- * null id, and `new` is the id that stands for a query the user has not saved yet. The Angular encoder this
- * port replaces reads a document's persistence the same way before it decides what to write back.
+ * Whether the document is a query the server has stored: a stored query names itself with an id, the draft
+ * the API renders for a request that names none carries a null id, and `new` is the id of a query the user has
+ * not saved yet.
  */
 function isPersistedQuery(document:HalResourceShape):boolean {
   const id = memberOf(document, 'id');
@@ -324,10 +286,7 @@ function embeddedObject(document:HalResourceShape, rel:string):Record<string, un
   return asRecord(asRecord(memberOf(document, '_embedded'))?.[rel]);
 }
 
-/**
- * The last path segment of an href, decoded the way the Angular link reader decodes it, or `undefined` when
- * there is no segment to read. A malformed escape is handed back as written rather than thrown.
- */
+/** The last path segment of an href, decoded; a malformed escape is handed back as written. */
 function segmentOf(href:string|null|undefined):string|undefined {
   if (typeof href !== 'string') {
     return undefined;
@@ -453,14 +412,11 @@ function timelineProps(document:HalResourceShape):Partial<QueryProps> {
 }
 
 /**
- * `hl` and `hla`: the highlighting mode, and the attributes highlighted while it is `inline`.
- *
- * A stored query always states its mode, `inline` included. Leaving `hl` out does not mean `inline` to the
- * server: the mode a query stores survives a request only through that parameter, and a request without it
- * renders the query in the instance's configured default highlighting mode instead. Only a document that is
- * not a stored query leaves the `inline` mode out, which is what the encoder this port replaces does. The
- * attributes travel as `hla` in the inline mode alone, the only mode whose highlighted attributes a request
- * can state.
+ * `hl` and `hla`: the highlighting mode, and the attributes highlighted while it is `inline`. Leaving `hl` out
+ * does not mean `inline` to the server — a request without it renders the query in the instance's configured
+ * default mode — so a stored query always states its mode, `inline` included, and only a document that is not
+ * a stored query omits it. The attributes travel as `hla` in the inline mode alone, the only mode whose
+ * highlighted attributes a request can state.
  */
 function highlightingProps(document:HalResourceShape):Partial<QueryProps> {
   const mode = asString(memberOf(document, 'highlightingMode'));
@@ -523,17 +479,13 @@ function filtersOf(document:HalResourceShape):QueryPropsFilter[] {
 }
 
 /**
- * One filter of the document, or `undefined` when it cannot be represented.
+ * One filter of the document, or `undefined` when it cannot be represented: a filter whose name or operator
+ * cannot be read is dropped rather than sent unnamed, because the API would refuse the request and a name
+ * chosen by guesswork would narrow the query to something else.
  *
- * A filter whose name or operator cannot be read is dropped rather than sent unnamed: the API would refuse the
- * request, and a name chosen by guesswork would silently narrow the query to something else.
- *
- * Its values are read from whichever of the two arrays the API renders them in. A filter on records — an
- * assignee, a status, a project — publishes its values as resource links under `_links.values`; every other
- * filter, a text filter or a window included, carries them as the filter's own `values` array and publishes no
- * links at all, the two being alternatives of one representer rather than a pair. Reading only one of them
- * drops the values of every filter of the other kind, which is what turned a saved query's text filter into an
- * unfiltered request the API refused.
+ * Its values are read from whichever of the two arrays the API renders them in — `_links.values` for a filter
+ * on records, the filter's own `values` for a text filter or a window — because reading only one of them drops
+ * the values of every filter of the other kind.
  */
 function filterOf(entry:unknown):QueryPropsFilter|undefined {
   const record = asRecord(entry);
@@ -560,10 +512,9 @@ function filterOf(entry:unknown):QueryPropsFilter|undefined {
 }
 
 /**
- * One filter value in the form the `filters` parameter carries.
- *
- * A boolean travels as `t`/`f`, an empty value as nothing, a resource as its id and a link as the last segment
- * of its href. A link that carries no href still names the value in its title, so that is what is sent.
+ * One filter value in the form the `filters` parameter carries: a boolean as `t`/`f`, an empty value as
+ * nothing, a resource as its id, a link as the last segment of its href, and a link with no href as the title
+ * that still names the value.
  */
 function filterValueParam(value:unknown):string {
   if (typeof value === 'boolean') {

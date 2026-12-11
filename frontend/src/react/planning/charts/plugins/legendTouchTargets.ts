@@ -25,27 +25,17 @@
 // See COPYRIGHT and LICENSE files for more details.
 //++
 
-// A plugin for chart.js that widens the legend's hit boxes to a size a pointer can be aimed at.
-//
-// The legend is drawn inside the canvas, so its entries are targets of the drawing rather than
-// elements the browser can size: chart.js lays each entry out as tall as its label's line -- around 12
-// CSS px at the default font -- and reads a click against a box of that size. That is below the
-// smallest target a pointer can be expected to hit, so the boxes are widened after the layout to the
-// minimum, about their own centres. Nothing that is drawn moves with them: chart.js places the painted
-// entries from its own row widths, and the hit testing is the only reader of these boxes.
-//
-// A widening is clamped twice, because a target that reaches outside the drawing, or onto its
-// neighbour, trades one unusable target for two: the box stays inside the canvas, and it grows by at
-// most half the gap to a neighbour it stands beside, so that two neighbours widening towards each
-// other meet rather than cross.
+/*
+ * Widens the legend's hit boxes to the size a pointer can be aimed at: chart.js draws the legend inside the
+ * canvas and hit-tests an entry against a box as tall as its label's line, so a touch lands on nothing.
+ */
 
 import { Chart, Plugin } from 'chart.js';
 
 // The smallest target a pointer can be expected to hit, in CSS pixels.
 export const MIN_TOUCH_TARGET = 24;
 
-// chart.js keeps the legend's hit boxes as a field of the legend element that its published types do
-// not carry: they are the library's internals, read and written here through the shape it holds.
+// chart.js keeps the legend's hit boxes in a field its published types do not carry, so the shape is declared here.
 interface LegendHitBox {
   left:number;
   top:number;
@@ -57,9 +47,8 @@ interface LegendWithHitBoxes {
   legendHitBoxes?:LegendHitBox[];
 }
 
-// A box as it was fitted and as this plugin left it: a layout pass that fitted the legend again
-// computes its boxes anew, and comparing them with the widening recorded last time is how a pass tells
-// a fresh fit from one that left the widened boxes standing, whose widening must not be repeated.
+// A box as it was fitted and as this plugin left it: comparing a box with the widening recorded last time is
+// how a pass tells a fresh fit, whose box must be widened, from one it left standing, whose must not be again.
 interface BoxGeometry {
   original:LegendHitBox;
   widened:LegendHitBox;
@@ -83,14 +72,10 @@ function legendBoxes(chart:Chart):LegendHitBox[]|undefined {
   return boxes === undefined || boxes.length === 0 ? undefined : boxes;
 }
 
-// Whether two spans of one axis overlap: the boxes standing beside each other along an axis are the
-// ones whose spans do.
 function spansOverlap(startA:number, lengthA:number, startB:number, lengthB:number):boolean {
   return startA < startB + lengthB && startB < startA + lengthA;
 }
 
-// The distance between two boxes that stand beside each other along an axis, in the direction the axis
-// runs: the nearer edges are the facing ones, and boxes that already overlap leave no distance at all.
 function gapBetween(startOf:(box:LegendHitBox) => number, endOf:(box:LegendHitBox) => number) {
   return (a:LegendHitBox, b:LegendHitBox):number => Math.max(
     startOf(b) - endOf(a),
@@ -99,9 +84,8 @@ function gapBetween(startOf:(box:LegendHitBox) => number, endOf:(box:LegendHitBo
   );
 }
 
-// How far a box may grow on each side along one axis: half the nearest gap to a box it stands beside,
-// and never past the edge of the canvas on either side. Half, because the neighbour widens towards it
-// by half of that same gap, which leaves the two meeting rather than crossing.
+// Half the nearest gap to a box it stands beside, and never past the edge of the canvas: the neighbour
+// widens towards it by that same half, which leaves the two meeting rather than crossing.
 function wideningRoom(
   boxes:LegendHitBox[],
   index:number,
@@ -131,13 +115,10 @@ function wideningRoom(
   );
 }
 
-// One dimension of a box grown about its own centre: the minimum where there is room for it, and what
-// the room leaves where there is not. A box that is already big enough is left exactly as it is.
 function grownLength(current:number, room:number):number {
   return current >= MIN_TOUCH_TARGET ? current : Math.min(MIN_TOUCH_TARGET, current + (2 * room));
 }
 
-// The width every box is widened to, measured against the layout as chart.js fitted it.
 function widenedWidths(boxes:LegendHitBox[], canvasWidth:number):number[] {
   return boxes.map((box, index) => grownLength(box.width, wideningRoom(
     boxes,
@@ -149,8 +130,7 @@ function widenedWidths(boxes:LegendHitBox[], canvasWidth:number):number[] {
   )));
 }
 
-// The height every box is widened to, measured against the boxes as they stand after the widening
-// above: a box that grew sideways now stands beside neighbours the fitted layout put it clear of.
+// Measured after the widening above: a box that grew sideways now stands beside neighbours the fit put it clear of.
 function widenedHeights(boxes:LegendHitBox[], widths:number[], canvasHeight:number):number[] {
   const widenedHorizontally = boxes.map((box, index) => ({ ...box, width: widths[index] }));
 
@@ -164,8 +144,7 @@ function widenedHeights(boxes:LegendHitBox[], widths:number[], canvasHeight:numb
   )));
 }
 
-// A box of the given size, centred on the box it grows out of: the painted entry and the target aimed
-// at it therefore stay in the same place.
+// Centred on the box it grows out of, so the painted entry and the target aimed at it stay in the same place.
 function centredOn(original:LegendHitBox, width:number, height:number):LegendHitBox {
   return {
     left: original.left - ((width - original.width) / 2),
@@ -175,9 +154,8 @@ function centredOn(original:LegendHitBox, width:number, height:number):LegendHit
   };
 }
 
-// What this layout pass started from: the box as chart.js fitted it, unless the box still holds exactly
-// the widening written last time, in which case the legend was not fitted again and the geometry
-// recorded then is the one to measure from.
+// The box as chart.js fitted it, unless the box still holds exactly the widening written last time, in which
+// case the legend was not fitted again and that widening's original is the one to measure from.
 function fittedBoxes(boxes:LegendHitBox[], previous:BoxGeometry[]):LegendHitBox[] {
   return boxes.map((box, index) => {
     const last = previous[index];
@@ -189,10 +167,8 @@ function fittedBoxes(boxes:LegendHitBox[], previous:BoxGeometry[]):LegendHitBox[
 export const LegendTouchTargetsPlugin:Plugin = {
   id: 'legend-touch-targets',
 
-  // After the update, which is where the boxes hold their final place on the canvas and nothing has been
-  // drawn from them yet: the legend plugin places the boxes absolutely in its own `afterUpdate`, so a box
-  // measured any earlier is one that drawing is about to move. The built-in plugin runs first, chart.js
-  // notifying them in the order they were registered.
+  // After the update, where the boxes hold their final place and nothing has been drawn from them yet: the
+  // legend plugin places them in its own afterUpdate, and chart.js notifies plugins in the order they registered.
   afterUpdate(chart) {
     const boxes = legendBoxes(chart);
 
