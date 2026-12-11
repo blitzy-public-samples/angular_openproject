@@ -24,7 +24,7 @@ the component sheets the Angular views lost.
 | Reported at | `Thu Dec 10 03:39:08 UTC 2026` from `date -u`; the captures below were taken in the two hours after it, and the ones that post-date that window are dated where they stand |
 | Branch | `blitzy-05b2dd59-5960-4ec8-b811-71f3ebc08ea5` |
 | Commit the captures were taken on | `ceb9c52c1563572467ee3728209863f431bc5217` |
-| `file:line` citations | re-derived against the tree this document ships in, which is the commit immediately above `dbd403229661c6b2cb3dda6da159448a72a543b7`; the capture figures in sections 1 to 5 belong to the row above, seven commits below |
+| `file:line` citations | re-derived against `36761e5244ccebfe1376502db17b2d2722ec021a`, the commit immediately above `dbd403229661c6b2cb3dda6da159448a72a543b7`; that tree and the one that carries this document differ in this file alone, so every citation resolves unchanged. The capture figures in sections 1 to 5 belong to the row above, which is eight commits below the citation base |
 | Ruby | `ruby 4.0.9 (2026-10-23 revision 3e93b23afc) +PRISM [x86_64-linux]` |
 | Bundler | `4.0.21` |
 | Node | `v24.22.1` |
@@ -75,7 +75,15 @@ gem reaches that name only from inside the promise its `api2/reload` round trip 
 `connect()` that installs it. The nonce consumers the migration had to keep are all still there —
 `recaptcha_tags(… nonce: content_security_policy_nonce, callback: "submitRecaptchaForm", …)` at `:14-18`,
 `recaptcha_v3 action: "login", nonce: …, callback: "submitRecaptchaForm"` at `:21-24`, and the nonced Turnstile
-`api.js` include at `:37-40`. `bundle exec rspec modules/recaptcha/spec` ran 34 examples with 0 failures:
+`api.js` include at `:37-40`. That include is kept, and two of its details changed on purpose: its URL lost the
+`?onload=onloadTurnstileCallback` hint because the loader executes while the page parses, before the on-demand
+controller chunk can define any global, so a name handed to the vendor there could only be looked up before it exists;
+and it gained `preload_links_header: false` because the early-hint `Link: rel=preload` header a plain include adds
+carries no nonce, so the browser blocks that preload and reports a CSP violation on every load, while the element that
+does execute keeps its nonce. The view's own comment at `:30-36` gives both reasons, and the delivered spec pins both:
+`request_perform_spec.rb:194-202` asserts that the loader's `src` carries no `onload` and keeps its nonce, and
+`request_perform_spec.rb:209-216` asserts that the response's `Link` header names no `challenges.cloudflare.com`.
+`bundle exec rspec modules/recaptcha/spec` ran 34 examples with 0 failures:
 `admin_controller_spec.rb` 4, `request_controller_spec.rb` 5, `request_perform_spec.rb` 17,
 `features/recaptcha_perform_spec.rb` 8. The two controller specs that existed
 before the change are unedited:
@@ -86,10 +94,11 @@ The equivalence that statement rests on is a rendering, not the source compariso
 before-state `render_views` run of the same page — four variants, in a worktree of `084d8d62645`, dated, green —
 and the same run repeated on the switched tree, so the facts the plan names as the before-state contract (the form
 id, both hidden input names, `#turnstile-container` and the site key) hold in both trees, variant by variant. What
-differs between the two runs is what the plan set out to change: the page's own inline block is gone in v2, hCaptcha
-and Turnstile and retained for v3 as section 1 records, the form carries `data-controller="recaptcha--perform"` with
-its two Stimulus values, and Turnstile's site key moves from that inline block into the value. Nothing else in the four
-renderings changed.
+differs between the two runs is what the plan set out to change: no variant retains a view-authored block — the page's
+own inline block is gone in v2, hCaptcha, Turnstile and v3 alike, v3 keeping only the gem's own nonced bootstrap
+script, whose count falls `2` → `1` as section 2's table records — the form carries `data-controller="recaptcha--perform"`
+with its two Stimulus values, and Turnstile's site key moves from that inline block into the value. Nothing else in the
+four renderings changed.
 
 No view reappears in section 6 as remaining on Angular, and no view was shipped half-switched: each switched
 view's chrome and its calendar, planner or chart body come from the React tree, whose imports
@@ -365,8 +374,9 @@ Two further spec files are additions this migration made to the captcha module �
 
 A fifteenth spec file differs from `084d8d62645` and is not this migration's:
 `spec/config/filter_parameter_logging_spec.rb`, +29 lines, came from the log-filtering unit merged into this branch at
-`56c8abe90e8`. Section 6's disclosure of the seven changed paths outside §0.2.1 carries it together with the
-initializer it covers, so the branch's whole spec delta from `084d8d62645` is reachable from this section:
+`56c8abe90e8`. Section 6's disclosure of the eight changed paths that depart from §0.2.1 as written carries it
+together with the initializer it covers, so the branch's whole spec delta from `084d8d62645` is reachable from this
+section:
 `git diff --name-only 084d8d62645..HEAD -- '*_spec.rb'` names 15 files, and they are these nine, the three end-to-end
 additions, the two recaptcha additions and that one.
 
@@ -411,7 +421,7 @@ against a green switched state rather than against a broken build.
 | ID | Assumption | Settled by (command or file) | Answer recorded |
 |---|---|---|---|
 | A1 | `callback:` is a global | `helpers.rb:145,194,226` | v2/hCaptcha `data-callback`; v3 bare call |
-| A2 | `onload` calls `onloadTurnstileCallback` | `recaptcha_perform_spec.rb:273` | fired by hand; widget rendered |
+| A2 | `onload` calls `onloadTurnstileCallback` | `recaptcha_perform_spec.rb:273` | the loader addresses no name; the controller defines `window.onloadTurnstileCallback` and renders from the loader's own `load` event, and the hand-fired callback rendered the widget once |
 | A3 | today's specs render no views | `git ls-tree 084d8d62645 …/spec` | at `084d8d62645` three spec files — `controllers/admin_controller_spec.rb`, `controllers/request_controller_spec.rb` and `spec_helper.rb` — and none renders views; the delivered tree holds five files counted the same way (four `*_spec.rb` files plus `spec_helper.rb`), and `controllers/request_perform_spec.rb:33` renders views |
 | B1 | no React chrome before | `grep -rln` over `frontend/src` `.tsx` | only `react/planning/**`, plus three pre-existing BlockNote files — `frontend/src/react/OpBlockNoteContainer.tsx`, `frontend/src/react/components/DocumentLoadingSkeleton.tsx` and `frontend/src/react/components/OpBlockNoteEditor.tsx` — all three present at `084d8d62645` |
 | B2 | `resource-timeline` licence | `npm view`; `plannerOptions.ts:64`, `:286` | `SEE LICENSE…`; the GPL key `PLANNER_LICENSE_KEY`, passed as `schedulerLicenseKey:` |
@@ -438,12 +448,15 @@ the gem defines nothing and the global must exist before the call arrives. That 
 implements, and why it re-arms the v3 flow from `connect()`.
 
 **A2, in detail.** The Turnstile `api.js` request is aborted in the feature spec, `window.turnstile` is stood in
-for, and the callback the loader would fire on arrival is fired by hand after
-`wait_for_captcha_callback("onloadTurnstileCallback")` has shown the controller installed it. The controller then
+for, and `window.onloadTurnstileCallback` — one of the three globals the controller installs — is fired by hand after
+`wait_for_captcha_callback("onloadTurnstileCallback")` has shown the controller connected. The controller then
 calls `render('#turnstile-container', { sitekey: 'A', … })`, the token travels to
 `challenges.cloudflare.com/turnstile/v0/siteverify` as `response=<fixed token>`, and the server-side
-`Recaptcha::Entry` reaches version 99. `window.onloadTurnstileCallback` is therefore the function the loader
-addresses, and the widget renders once.
+`Recaptcha::Entry` reaches version 99. The delivered loader is handed no callback name: the controller initialises the
+widget itself — from `window.turnstile` when the vendor API is already there, from the loader's own `load` event while
+it is in flight, and from the document's state when the attempt concluded before this lazily fetched controller could
+listen (`perform.controller.ts:173-198`). That global stays part of the controller's contract, so a caller that fires it
+still renders the widget once, which is what this example observes.
 
 **B5, in detail.** `frontend/src/react/planning/api/endpoints.ts` is the only producer of URLs in the React
 planning tree, and the list below is the whole of it: one row per exported builder, with the method its caller uses,
@@ -627,6 +640,7 @@ Every `npm` command below is `npm -C frontend run <script>` from the repository 
 | Spec typecheck | `typecheck:spec` | 0 errors | — | exit 0 | pass |
 | Frontend lint | `lint` | 0 errors | 286 | 286, 0 new | pre-existing only |
 | Angular tree untouched | `git diff --name-status 084d8d62645 -- …` | empty | — | empty | pass |
+| Files outside §0.2.1 | `git diff --name-status 5c788efa2a7..HEAD` compared path by path against §0.2.1's rows and wildcards | no changed path outside the list | — | 175 paths; 8 depart — 7 outside the list, 1 enumerated as CREATE and updated | not met — reported in section 6 per §0.2.3, and the check cannot pass until §0.2.1 names the seven and records the eighth's mode as an update |
 | No CSP change | `git diff 084d8d62645 -- <policy> <controller>` | empty | — | empty | pass |
 | CSP sources before and after | the `Content-Security-Policy` response header of the perform page and of a calendar page, captured at `084d8d62645` and on the switched tree and compared directive by directive with the per-request nonce normalised | identical source sets | — | identical, 15 directives each | pass |
 | No variant inline script | `grep -c nonced_javascript_tag …` | `0` — §0.11.5's pass condition, §0.9.7's proof and §0.3.1's "zero `nonced_javascript_tag` calls" | 3 | 0 | pass |
@@ -924,12 +938,14 @@ strip, the project include control and the focus ring — is kept the same way, 
 stylesheet outside that pattern is created or edited: the tree's `frontend/src/global_styles` is byte-identical to
 the one the branch started from. Section 7 records those three modules rule by rule, together with the one layout
 rule that is not in a module at all — the height reservation the three chart templates pass in their own markup.
-§0.2.1's list does not, however, cover every path this branch writes: the eight paths named in the disclosure below
-sit outside its enumerated rows and wildcards, and none of them is left for a reader to infer.
+§0.2.1's list does not, however, hold for every path this branch writes: eight changed paths depart from it as written
+— seven of them matching no row and no wildcard it states, the eighth enumerated there only as a file this plan creates
+where this branch updated it — and none of them is left for a reader to infer.
 
-**Eight changed paths sit outside §0.2.1's enumerated rows, and are reported here.** §0.2.3 asks for a need outside
-that list to be "reported rather than absorbed", and this is that report: `git diff --name-status 5c788efa2a7..HEAD`
-carries 175 paths, of which these eight match no row and no wildcard §0.2.1 states.
+**Eight changed paths depart from §0.2.1 as written, and are reported here.** §0.2.3 asks for a need outside that list
+to be "reported rather than absorbed", and this is that report: `git diff --name-status 5c788efa2a7..HEAD` carries 175
+paths, seven of which match no row and no wildcard §0.2.1 states and one more of which §0.2.1 names only as a file this
+plan creates while this branch updated it.
 
 - `frontend/src/stimulus/controllers/dynamic/react/load-element-module.ts`, its colocated
   `load-element-module.spec.ts` and the folder-level `element-loaders.spec.ts`. §0.2.1's row names only
@@ -956,10 +972,19 @@ carries 175 paths, of which these eight match no row and no wildcard §0.2.1 sta
   adds a severity-first development log formatter, request-id log tags and stdout logging when `RAILS_LOG_TO_STDOUT` is
   set, and it logs no parameter value, so it is security-neutral. Neither introduces a defect.
 
-The disposition of that set: the three configuration paths are not reverted, because reverting another unit's landed
-security hardening would put the captcha token back into the log; `config/environments/development.rb` stays with the
-same unit's change rather than being split off from it; and an operator who wants the plan's enumerated set honoured
-exactly now has the eight paths named and evidenced, instead of an unqualified claim that no departure exists.
+The disposition of that set: the two log-filtering paths are not reverted, because the initializer's filter is what keeps
+the captcha token out of the request log and reverting it would put the token back, the spec beside it being the
+assertion that the filter holds; `config/environments/development.rb` arrived with that unit (`56c8abe90e8`) and stays
+with its change rather than being split off from it;
+`frontend/src/stimulus/controllers/dynamic/react/load-element-module.ts` is the shared module all five enumerated
+loaders import and its colocated `load-element-module.spec.ts` and the folder-level `element-loaders.spec.ts` are that
+folder's own coverage; `modules/calendar/spec/support/pages/calendar.rb` is the page object the enumerated calendar
+spec drives; and `modules/team_planner/spec/features/query_handling_spec.rb` is an enumerated path whose only departure
+is the mode this report records. No in-scope change removes any of those six — one is the other unit's landed change,
+three are files inside a folder the plan creates, one is support for an enumerated path, and one is an enumerated path
+whose only departure is the mode — so §0.10.1 constraint 3's mechanical check cannot pass on this branch until the plan's
+owner names the seven in §0.2.1 and records the eighth's mode as an update. That check is the "Files outside §0.2.1" row
+of section 5, and this report is the "reported rather than absorbed" record §0.2.3 asks for.
 
 **Two builders no shipped code called are removed from the inventory.** `usersPath` (the add-assignee pane searches
 `principalsPath`, the resource the replaced Angular component searched) and `configurationPath` (no code in the React
