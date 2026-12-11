@@ -27,6 +27,10 @@
 
 import { Component } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
+import { translate } from '../i18n/useI18n';
+
+/** The plain message the default fallback shows: an existing key, read through the view's translator. */
+const INTERNAL_ERROR_KEY = 'js.error.internal';
 
 export interface ErrorBoundaryProps {
   children:ReactNode;
@@ -42,7 +46,9 @@ interface ErrorBoundaryState {
 
 /**
  * Contains a render-time exception to the view it happened in, so the server-rendered page around it keeps
- * its header, toolbar and split view. A rejected request is not its concern: the view's own toast and empty
+ * its header, toolbar and split view. The message it shows is a plain one, because an exception's own text is
+ * written for a developer and tells the user nothing: `componentDidCatch` writes the thrown value to the log,
+ * which is where the exception belongs. A rejected request is not its concern: the view's own toast and empty
  * states report it, so a network failure never blanks the view.
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
@@ -62,22 +68,19 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   render():ReactNode {
-    const { error, hasError } = this.state;
+    const { hasError } = this.state;
 
     if (hasError) {
-      return this.props.fallback ?? this.renderDefaultFallback(error);
+      return this.props.fallback ?? this.renderDefaultFallback();
     }
 
     return this.props.children;
   }
 
-  private renderDefaultFallback(error:unknown):ReactNode {
-    const rawMessage:unknown = error instanceof Error ? error.message : '';
-    const message = typeof rawMessage === 'string' ? rawMessage.trim() : '';
-
+  private renderDefaultFallback():ReactNode {
     return (
       <div className={'op-planning-error'} role="alert">
-        {message || null}
+        {translate(INTERNAL_ERROR_KEY)}
       </div>
     );
   }

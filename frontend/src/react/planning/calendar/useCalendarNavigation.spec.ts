@@ -107,16 +107,29 @@ describe('calendar navigation', () => {
     });
 
     /*
-     * What `cdate` may be worth once the reader has had it: a day it recognises, or nothing at all.
+     * What `cdate` may be worth once the reader has had it: a day that exists, or nothing at all.
      *
-     * FullCalendar parses `initialDate` inside its own constructor and throws for a value it cannot
-     * read, which leaves the error boundary showing that message in place of the whole grid. The two
-     * well-formed rows are the other half of the rule: a day of the right shape is passed through
-     * untouched, `2024-02-31` included, because that is what the calendar has always made of it.
+     * FullCalendar parses `initialDate` inside its own constructor and, rather than refusing an
+     * impossible date, rolls it forward. The roll can carry the date out of the four-digit range the
+     * library's own ISO formatting reads back — `9999-99-99` becomes the year 10007, whose expanded
+     * `+010007-06-07` form matches no `YYYY-MM`, so its month formatter throws and the error
+     * boundary's message takes the whole grid's place. A day no year, month and leap-year rule
+     * produces is therefore treated as absent, exactly as a value of another shape is, while a day
+     * that exists is passed through untouched.
      */
     const CDATE_READINGS:[string, string|undefined][] = [
       ['2024-06-10', '2024-06-10'],
-      ['2024-02-31', '2024-02-31'],
+      ['2024-02-29', '2024-02-29'],
+      ['0024-02-29', '0024-02-29'],
+      ['2000-02-29', '2000-02-29'],
+      ['2023-02-29', undefined],
+      ['1900-02-29', undefined],
+      ['2024-02-30', undefined],
+      ['2024-02-31', undefined],
+      ['2024-04-31', undefined],
+      ['2024-00-10', undefined],
+      ['2024-13-01', undefined],
+      ['9999-99-99', undefined],
       ['NONSENSE', undefined],
       ['2024-6-10', undefined],
       ['2024-06-10T10:00:00', undefined],

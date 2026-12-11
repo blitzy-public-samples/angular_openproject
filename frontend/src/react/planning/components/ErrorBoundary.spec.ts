@@ -52,6 +52,14 @@ const BOUNDARY_LOG_LABEL = 'React planning view failed to render';
 const CHILD_TEXT = 'child content';
 const HANDLED_FAILURE_TEXT = 'The query could not be loaded.';
 const HOSTILE_MESSAGE = '<img src=x onerror="window.pwned = true">';
+const RAW_THROWN_TEXT = 'render failed';
+
+/**
+ * The key the default fallback reads, and whatever the translator answers it. The assertions compare
+ * against the stub's answer rather than against a translation, which no spec asserts.
+ */
+const ERROR_MESSAGE_KEY = 'js.error.internal';
+const TRANSLATED_MESSAGE = 'translated-placeholder';
 
 type BoundaryOptions = Omit<ErrorBoundaryProps, 'children'>;
 
@@ -105,6 +113,8 @@ function mountBoundary(children:ReactNode, options:BoundaryOptions = {}) {
 describe('ErrorBoundary', () => {
   let consoleErrorSpy:MockInstance<typeof console.error>;
 
+  const translateMock = vi.fn();
+
   const boundaryLogCalls = () => consoleErrorSpy.mock.calls
     .filter(([first]) => first === BOUNDARY_LOG_LABEL);
 
@@ -114,10 +124,18 @@ describe('ErrorBoundary', () => {
       // `onCaughtError` as well. Silencing keeps the spec output readable; the
       // assertions below count only the entries the boundary itself writes.
     });
+
+    // The fallback reads its message through the global translator, as every
+    // view does, so the expected text comes from the stub rather than from a
+    // translation this spec would have to spell out.
+    translateMock.mockReset();
+    translateMock.mockReturnValue(TRANSLATED_MESSAGE);
+    vi.stubGlobal('I18n', { t: translateMock, locale: 'en' });
   });
 
   afterEach(() => {
     consoleErrorSpy.mockRestore();
+    vi.unstubAllGlobals();
   });
 
   it('renders its children while nothing throws', () => {
@@ -129,15 +147,18 @@ describe('ErrorBoundary', () => {
     expect(boundaryLogCalls()).toHaveLength(0);
   });
 
-  it('replaces the view with the default fallback and logs once when a child throws during render', () => {
+  it('replaces the view with the plain default fallback and logs once when a child throws during render', () => {
     const { container, queryByText } = mountBoundary(
-      createElement(ChildView, { shouldThrow: true, message: 'render failed' }),
+      createElement(ChildView, { shouldThrow: true, message: RAW_THROWN_TEXT }),
     );
 
     const fallback = container.querySelector('[role="alert"]');
 
     expect(fallback).toHaveClass('op-planning-error');
-    expect(fallback).toHaveTextContent('render failed');
+    expect(fallback).toHaveTextContent(TRANSLATED_MESSAGE);
+    expect(translateMock).toHaveBeenCalledWith(ERROR_MESSAGE_KEY, {});
+    // The exception's own text is for the log: the user is shown a plain message.
+    expect(container).not.toHaveTextContent(RAW_THROWN_TEXT);
     expect(queryByText(CHILD_TEXT)).toBeNull();
 
     const boundaryLogs = boundaryLogCalls();
@@ -159,12 +180,13 @@ describe('ErrorBoundary', () => {
     expect(container).not.toHaveTextContent(CHILD_TEXT);
   });
 
-  it('renders the caught error message as text rather than as markup', () => {
+  it('keeps a thrown markup message out of the view instead of rendering it as text', () => {
     const { container } = mountBoundary(
       createElement(ChildView, { shouldThrow: true, message: '<b>bold</b>' }),
     );
 
-    expect(container.querySelector('.op-planning-error')).toHaveTextContent('<b>bold</b>');
+    expect(container.querySelector('.op-planning-error')).toHaveTextContent(TRANSLATED_MESSAGE);
+    expect(container).not.toHaveTextContent('<b>bold</b>');
     expect(container.querySelector('b')).toBeNull();
   });
 
@@ -179,12 +201,13 @@ describe('ErrorBoundary', () => {
     expect(boundaryLogCalls()).toHaveLength(0);
   });
 
-  it('renders a hostile message literally without creating markup from it', () => {
-    const { container, getByText } = mountBoundary(
+  it('never shows a hostile thrown message, so it can create no markup', () => {
+    const { container, queryByText } = mountBoundary(
       createElement(ChildView, { shouldThrow: true, message: HOSTILE_MESSAGE }),
     );
 
-    expect(getByText(HOSTILE_MESSAGE)).toHaveTextContent(HOSTILE_MESSAGE);
+    expect(container.querySelector('.op-planning-error')).toHaveTextContent(TRANSLATED_MESSAGE);
+    expect(queryByText(HOSTILE_MESSAGE)).toBeNull();
     expect(container.querySelector('img')).toBeNull();
     expect((window as unknown as Record<string, unknown>).pwned).toBeUndefined();
   });
@@ -205,9 +228,8 @@ describe('ErrorBoundary', () => {
 
   /**
    * A component can throw any value, `null` included, and the boundary must
-   * contain every one of them. The object case carries a `message` property
-   * without being an `Error`, so a fallback reading `error.message` blindly
-   * would render that text where nothing is expected.
+   * contain every one of them. The thrown value is logged once and never read
+   * for the message, so each of these renders the same plain one.
    */
   it.each<[string, unknown]>([
     ['a thrown string', 'boom'],
@@ -215,7 +237,7 @@ describe('ErrorBoundary', () => {
     ['a thrown undefined', undefined],
     ['a thrown number', 42],
     ['a thrown plain object with a message property', { message: 'not an error' }],
-  ])('contains %s and renders the empty default fallback', (_thrownKind, thrownValue) => {
+  ])('contains %s and renders the plain default fallback', (_thrownKind, thrownValue) => {
     const ThrowingView = ():ReactNode => {
       throw thrownValue;
     };
@@ -225,7 +247,7 @@ describe('ErrorBoundary', () => {
     const fallback = container.querySelector('[role="alert"]');
 
     expect(fallback).toHaveClass('op-planning-error');
-    expect(fallback?.textContent).toBe('');
+    expect(fallback).toHaveTextContent(TRANSLATED_MESSAGE);
     expect(queryByText(CHILD_TEXT)).toBeNull();
 
     const boundaryLogs = boundaryLogCalls();

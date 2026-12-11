@@ -30,7 +30,7 @@ import { readUrlState, setViewState, subscribeToPopState } from '../query/useUrl
 import { CalendarViewName, calendarViewOrUndefined } from './calendarOptions';
 
 export interface CalendarNavigationState {
-  /** `cdate` verbatim: a `YYYY-MM-DD` day, absent when the URL carries none or carries another shape. */
+  /** `cdate` verbatim: a `YYYY-MM-DD` day that exists, absent when the URL carries none, carries another shape or names a day no month has. */
   date?:string;
   /** `cview` narrowed to a view this calendar registers, absent when the URL names one it does not. */
   view?:CalendarViewName;
@@ -65,20 +65,62 @@ export function formatCalendarDate(date:Date):string {
   return `${year}-${month}-${day}`;
 }
 
-const CALENDAR_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const CALENDAR_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-/** Only the shape of `cdate` is checked: `2024-02-31` passes through for FullCalendar to roll over, and only a value it cannot parse becomes "no day". */
-export function calendarDateOrUndefined(value?:string|null):string|undefined {
-  return value !== null && value !== undefined && CALENDAR_DATE_PATTERN.test(value)
-    ? value
-    : undefined;
+/** The length of each month of a common year, January first; February's 29th is the leap year's. */
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+const FEBRUARY = 2;
+
+/** The Gregorian rule, read from the year's own number because `Date.UTC` maps a year 0-99 onto the 19xx years. */
+function isLeapYear(year:number):boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function daysInMonth(year:number, month:number):number {
+  return month === FEBRUARY && isLeapYear(year) ? 29 : DAYS_IN_MONTH[month - 1];
 }
 
 /**
- * The calendar's window as the URL carries it. A `cdate` that is not a `YYYY-MM-DD` day is dropped, because
- * FullCalendar parses `initialDate` inside its constructor and throws for a value it cannot parse, which would
- * replace the whole grid with the error boundary's message; a `cview` this calendar does not register is dropped
- * for the same throw, its plugin belonging to the Team Planner, which writes its own view names into the parameter.
+ * `cdate` verbatim when it names a day that exists, and "no day" otherwise.
+ *
+ * The value reaches FullCalendar as `initialDate`, which it parses inside its own constructor and,
+ * rather than refusing an impossible day, rolls it forward: `2024-02-31` becomes 2 March. That roll
+ * can also carry the date out of the four-digit range the library's own ISO formatting reads back —
+ * `9999-99-99` becomes the year 10007, whose expanded `+010007-06-07` form matches no `YYYY-MM`, so
+ * its month formatter throws and the error boundary's message takes the whole grid's place. The
+ * shape is therefore checked first and the day's existence second, and a day that no year, month and
+ * leap-year rule produces is treated as absent, exactly as a value of another shape is.
+ */
+export function calendarDateOrUndefined(value?:string|null):string|undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+
+  const parts = CALENDAR_DATE_PATTERN.exec(value);
+
+  if (parts === null) {
+    return undefined;
+  }
+
+  const year = Number(parts[1]);
+  const month = Number(parts[2]);
+  const day = Number(parts[3]);
+
+  if (month < 1 || month > 12) {
+    return undefined;
+  }
+
+  return day >= 1 && day <= daysInMonth(year, month) ? value : undefined;
+}
+
+/**
+ * The calendar's window as the URL carries it. A `cdate` that names no existing `YYYY-MM-DD` day is
+ * dropped, because FullCalendar parses `initialDate` inside its constructor and rolls an impossible
+ * date forward, which can leave the four-digit range its own ISO formatting reads back and throw,
+ * replacing the whole grid with the error boundary's message; a `cview` this calendar does not
+ * register is dropped for the same throw, its plugin belonging to the Team Planner, which writes its
+ * own view names into the parameter.
  */
 export function readCalendarNavigation(
   search?:string,

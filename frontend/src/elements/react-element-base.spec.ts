@@ -743,7 +743,10 @@ describe('react element host', () => {
 
       connect(element, sibling);
 
-      expect(element.querySelector('.op-planning-error')).toHaveTextContent('view exploded');
+      // The boundary's fallback renders in place of the view, with a plain message: the exception's own
+      // text stays in the log beside it rather than in the element.
+      expect(element.querySelector('.op-planning-error')).not.toBeNull();
+      expect(element).not.toHaveTextContent('view exploded');
       expect(sibling).toHaveTextContent('Sibling');
       expect(queryClientOf(sibling)).toBeDefined();
 
