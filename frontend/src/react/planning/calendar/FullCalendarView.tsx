@@ -74,8 +74,9 @@ import { useCalendarNavigation } from './useCalendarNavigation';
 import { useSplitViewRefresh } from './useSplitViewRefresh';
 
 /*
- * The calendar area of the calendar page: one FullCalendar instance over the work packages
- * and the meetings of the query the page resolved from the URL.
+ * The calendar area of the calendar page: one FullCalendar instance over the work packages of the query
+ * the page resolved from the URL, over the meetings of that window when a host asks to see them, and over
+ * the shading of the days nobody works.
  *
  * This file is the wiring only. Every rule it applies — which options the calendar runs with,
  * which class marks a day nobody works, what a drag writes back — lives in `./calendarOptions`
@@ -116,6 +117,29 @@ export interface FullCalendarViewProps {
    * than a blank page (AAP 0.12.1).
    */
   loadFailed?:boolean;
+
+  /**
+   * Whether the calendar draws the meetings that fall into its window.
+   *
+   * Off unless a caller sets it, which is the replaced component's own `showMeetings` switch: the calendar
+   * page never turned it on, so on `/calendars/:id` no meeting is requested and none is drawn, exactly as
+   * the page the calendar replaces behaved (`wp-calendar.component.ts:130,187-189`). Only the grids calendar
+   * widget hosted the same component with the switch on, and that widget keeps the Angular calendar, so the
+   * page passes nothing here; the knob stays for a host that does draw them, and the meeting source, its
+   * classes and its project-prefixed title stay in place for it (AAP 0.9.2 test 12, 0.14.2 row 13).
+   */
+  showMeetings?:boolean;
+
+  /**
+   * Whether the settings that decide which work packages belong on the grid are still being read.
+   *
+   * A page that names a saved query has none to hand over until that query's document arrives. The area then
+   * draws the grid, its shading and its navigation, and requests no window: the window it would draw without
+   * the settings is the default one, which they supersede the moment they arrive, so waiting keeps the first
+   * request the page makes the one that carries them. A page that names no query is never in this state — it
+   * has no settings to wait for.
+   */
+  queryPropsPending?:boolean;
 
   /**
    * Raised when the user right-clicks a work package event, carrying the document the event draws
@@ -207,7 +231,7 @@ const RESIZE_DEBOUNCE_MS = 50;
  */
 export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
   const {
-    projectId, queryProps, loadFailed, onContextMenu,
+    projectId, queryProps, loadFailed, showMeetings, queryPropsPending, onContextMenu,
   } = props;
   // The document-navigation seam: a spec injects its own recording port, production passes nothing
   // and gets the `window.location.href` assignment the Angular calendar performed.
@@ -227,6 +251,12 @@ export function FullCalendarView(props:FullCalendarViewProps):ReactElement {
     startDate: visibleRange.start,
     endDate: visibleRange.end,
     loadFailed: nothingToDraw,
+    // No window is requested while the page is still reading the settings that decide its collection, so the
+    // first window request a saved calendar makes is the one carrying them.
+    queryPropsPending,
+    // The page passes nothing: a meeting is drawn only for a host that asks for one, as the replaced
+    // component's `showMeetings` switch decided it.
+    showMeetings,
   });
   // Declared before the write path below, which reports both of its outcomes through them: a
   // refusal has to reach the user as the message the API sent, and an accepted change as the

@@ -113,6 +113,15 @@ function runningIndex(meta:ChartMeta, x:number, useFinalPosition?:boolean):numbe
     return -1;
   }
 
+  // A series built from one sample is a whole chart of one value: the axis has a single instant to
+  // place it at, so there is no interval a cursor could be inside of, and the span test below would
+  // leave the point a window no wider than itself with its tooltip unreachable. A series holding one
+  // *drawn* point among several is a different matter -- its span is the interval its points cover,
+  // and it is over once the cursor has passed it -- so this is stated on the series' own length.
+  if (points.length === 1) {
+    return low.index;
+  }
+
   if (x < low.x || x > high.x) {
     return -1;
   }

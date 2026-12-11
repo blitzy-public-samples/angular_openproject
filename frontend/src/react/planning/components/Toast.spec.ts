@@ -46,6 +46,12 @@ const FIELD_MESSAGES = ['Start date is invalid', 'Due date is invalid'];
 const NOTICE_MESSAGE = 'Only the first 500 results are shown.';
 const OTHER_NOTICE_MESSAGE = 'Only the first 100 results are shown.';
 
+/**
+ * The delay the Angular toaster gives a success before dismissing it, which the provider stands in
+ * for while the `autoHidePopups` preference is unreadable here.
+ */
+const AUTO_DISMISS_MS = 5000;
+
 /** A hostile string a work package subject or a meeting title could carry (AAP 0.11.4). */
 const HOSTILE_MESSAGE = '<img src=x onerror="window.__pwned = true">';
 
@@ -226,7 +232,7 @@ describe('Toast', () => {
     expect(container.querySelector('.op-toast--wrapper')).toBeNull();
   });
 
-  it('replaces a standing toast of the same type and keeps one toast of each type', () => {
+  it('replaces a standing toast of the same type', () => {
     const { api, container } = mountToasts();
 
     act(() => { api.showSuccess(OTHER_SUCCESS_MESSAGE); });
@@ -237,11 +243,34 @@ describe('Toast', () => {
     expect(successes).toHaveLength(1);
     expect(successes[0]).toHaveTextContent(SUCCESS_MESSAGE);
     expect(successes[0]).not.toHaveTextContent(OTHER_SUCCESS_MESSAGE);
+  });
+
+  it('drops the standing error when the success that resolved it is reported', () => {
+    const { api, container } = mountToasts();
 
     act(() => { api.showError(ERROR_MESSAGE); });
+    act(() => { api.showSuccess(SUCCESS_MESSAGE); });
 
-    expect(container.querySelectorAll('.op-toast.-success')).toHaveLength(1);
-    expect(container.querySelectorAll('.op-toast.-error')).toHaveLength(1);
+    const toasts = Array.from(container.querySelectorAll('.op-toast'));
+
+    // A resolved failure does not sit under the banner that resolved it, so exactly the newest
+    // outcome is on the page.
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toHaveClass('-success');
+    expect(toasts[0]).toHaveTextContent(SUCCESS_MESSAGE);
+  });
+
+  it('drops the standing success when a later refusal is reported', () => {
+    const { api, container } = mountToasts();
+
+    act(() => { api.showSuccess(SUCCESS_MESSAGE); });
+    act(() => { api.showError(ERROR_MESSAGE); });
+
+    const toasts = Array.from(container.querySelectorAll('.op-toast'));
+
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toHaveClass('-error');
+    expect(toasts[0]).toHaveTextContent(ERROR_MESSAGE);
   });
 
   it('renders a hostile message as literal text without creating markup from it', () => {
@@ -265,22 +294,83 @@ describe('Toast', () => {
     expect(() => render(createElement(OrphanConsumer))).toThrow(/ToastProvider/);
   });
 
-  it('never schedules a dismiss timeout, leaving the dismissal to the view or the close control', () => {
-    // The fake clock is installed before the provider mounts, so a dismiss timeout scheduled
-    // while the toast is raised would land in it, be counted below and fire on the advance.
+  it('dismisses a success toast by itself once the auto-hide delay has passed', () => {
+    // The fake clock is installed before the provider mounts, so the dismiss the provider schedules
+    // while the toast is raised lands in it and fires on the advance below.
     vi.useFakeTimers();
+
+    const { api, container } = mountToasts();
+
+    act(() => { api.showSuccess(SUCCESS_MESSAGE); });
+
+    act(() => { vi.advanceTimersByTime(AUTO_DISMISS_MS - 1); });
+
+    // The banner stands for the whole delay: it is read, not flashed away under the user.
+    expect(container.querySelector('.op-toast.-success')).toHaveTextContent(SUCCESS_MESSAGE);
+
+    act(() => { vi.advanceTimersByTime(1); });
+
+    expect(container.querySelector('.op-toast.-success')).toBeNull();
+    expect(container.querySelector('.op-toast--wrapper')).toBeNull();
+  });
+
+  it('leaves a notice standing past the auto-hide delay', () => {
+    vi.useFakeTimers();
+
+    const { api, container } = mountToasts();
+
+    act(() => { api.showNotice(NOTICE_MESSAGE); });
+
+    act(() => { vi.advanceTimersByTime(AUTO_DISMISS_MS * 4); });
+
+    // Only a success is transient: a notice reports a condition the user still has to read, exactly
+    // as the Angular toaster keeps every type but success until it is closed.
+    expect(container.querySelector('.op-toast.-info')).toHaveTextContent(NOTICE_MESSAGE);
+  });
+
+  it('clears the pending auto-dismiss when the user closes the toast', () => {
+    vi.useFakeTimers();
+    consoleErrorSpy = vi.spyOn(console, 'error');
 
     const { api, container } = mountToasts();
     const pendingOnMount = vi.getTimerCount();
 
     act(() => { api.showSuccess(SUCCESS_MESSAGE); });
 
+    expect(vi.getTimerCount()).toBe(pendingOnMount + 1);
+
+    fireEvent.click(container.querySelector<HTMLButtonElement>('.op-toast--close')!);
+
+    // The close control ends the toast, and the timer that would have ended it too goes with it, so
+    // nothing is left to fire into the provider afterwards.
     expect(vi.getTimerCount()).toBe(pendingOnMount);
 
-    act(() => { vi.advanceTimersByTime(60_000); });
+    act(() => { vi.advanceTimersByTime(AUTO_DISMISS_MS * 2); });
 
-    expect(container.querySelector('.op-toast.-success')).toHaveTextContent(SUCCESS_MESSAGE);
-    expect(container.querySelector('.op-toast--close')).not.toBeNull();
+    expect(container.querySelector('.op-toast')).toBeNull();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('leaves no pending auto-dismiss behind when the provider unmounts', () => {
+    vi.useFakeTimers();
+    consoleErrorSpy = vi.spyOn(console, 'error');
+
+    const { api, unmount } = mountToasts();
+    const pendingOnMount = vi.getTimerCount();
+
+    act(() => { api.showSuccess(SUCCESS_MESSAGE); });
+
+    expect(vi.getTimerCount()).toBe(pendingOnMount + 1);
+
+    unmount();
+
+    // The mount releases the timer it scheduled, so a view that disconnects while a success is
+    // standing leaves no timer to fire into the unmounted tree.
+    expect(vi.getTimerCount()).toBe(pendingOnMount);
+
+    act(() => { vi.advanceTimersByTime(AUTO_DISMISS_MS * 2); });
+
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
   it('renders a notice in the info toast the Angular toaster renders for one', () => {
@@ -314,7 +404,7 @@ describe('Toast', () => {
     expect(container.querySelector('.op-toast.-info')).toHaveTextContent(NOTICE_MESSAGE);
   });
 
-  it('replaces a standing notice with the next one', () => {
+  it('stacks a notice beside the standing one, the newest first', () => {
     const { api, container } = mountToasts();
 
     act(() => { api.showNotice(OTHER_NOTICE_MESSAGE); });
@@ -322,8 +412,10 @@ describe('Toast', () => {
 
     const notices = Array.from(container.querySelectorAll('.op-toast.-info'));
 
-    expect(notices).toHaveLength(1);
+    // A notice is not an outcome that supersedes the last one, so the Angular toaster keeps both
+    // and the newest reads first, where the user's eye arrives.
+    expect(notices).toHaveLength(2);
     expect(notices[0]).toHaveTextContent(NOTICE_MESSAGE);
-    expect(notices[0]).not.toHaveTextContent(OTHER_NOTICE_MESSAGE);
+    expect(notices[1]).toHaveTextContent(OTHER_NOTICE_MESSAGE);
   });
 });

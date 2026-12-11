@@ -106,6 +106,27 @@ describe('calendar navigation', () => {
       });
     });
 
+    /*
+     * What `cdate` may be worth once the reader has had it: a day it recognises, or nothing at all.
+     *
+     * FullCalendar parses `initialDate` inside its own constructor and throws for a value it cannot
+     * read, which leaves the error boundary showing that message in place of the whole grid. The two
+     * well-formed rows are the other half of the rule: a day of the right shape is passed through
+     * untouched, `2024-02-31` included, because that is what the calendar has always made of it.
+     */
+    const CDATE_READINGS:[string, string|undefined][] = [
+      ['2024-06-10', '2024-06-10'],
+      ['2024-02-31', '2024-02-31'],
+      ['NONSENSE', undefined],
+      ['2024-6-10', undefined],
+      ['2024-06-10T10:00:00', undefined],
+      ['', undefined],
+    ];
+
+    it.each(CDATE_READINGS)('reads cdate %s as the date %s', (cdate, expected) => {
+      expect(readCalendarNavigation(`?cdate=${cdate}`)).toEqual({ date: expected, view: undefined });
+    });
+
     it('reads an empty search as no date and no view', () => {
       expect(() => readCalendarNavigation('')).not.toThrow();
       expect(readCalendarNavigation('')).toEqual({ date: undefined, view: undefined });
@@ -167,6 +188,17 @@ describe('calendar navigation', () => {
 
       expect(result.current.initialView).toBeUndefined();
       expect(result.current.initialDate).toBe('2024-06-10');
+    });
+
+    it('opens on the default window when the URL carries a date FullCalendar cannot parse', () => {
+      goTo(`${CALENDAR_PATH}?cdate=NONSENSE&cview=dayGridWeek`);
+
+      const { result } = renderHook(() => useCalendarNavigation());
+
+      // The value never reaches FullCalendar, which parses `initialDate` while it is being
+      // constructed and throws for one it cannot read. The view the URL names is still honoured.
+      expect(result.current.initialDate).toBeUndefined();
+      expect(result.current.initialView).toBe('dayGridWeek');
     });
 
     it('writes the window the user navigated to as one Turbo-ready history entry', () => {
@@ -273,11 +305,14 @@ describe('calendar navigation', () => {
        * The window a history navigation restored, as the hook reports it. The Team Planner's view
        * name is the second case: the narrowing `readCalendarNavigation` applies at mount has to run
        * on the post-mount read as well, so a view this calendar does not register comes back as
-       * "no view" while the date still arrives.
+       * "no view" while the date still arrives. The third is the same rule for the date: a
+       * `cdate` FullCalendar could not parse is dropped here too, so browser-back onto a bad
+       * parameter opens the default window instead of throwing out of the calendar.
        */
       const RESTORED_WINDOWS:[string, CalendarNavigationState][] = [
         ['?cdate=2024-02-05&cview=dayGridMonth', { date: '2024-02-05', view: 'dayGridMonth' }],
         ['?cdate=2024-02-05&cview=resourceTimelineWorkWeek', { date: '2024-02-05', view: undefined }],
+        ['?cdate=NONSENSE&cview=dayGridMonth', { date: undefined, view: 'dayGridMonth' }],
       ];
 
       it.each(RESTORED_WINDOWS)('reports the window a popstate restored from %s', (search, expected) => {

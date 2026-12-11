@@ -242,6 +242,10 @@ export function CreatedResolvedChart({ chartData, dateFormat, timeFormat }:Creat
           aria-label={chartName}
           aria-describedby={descriptionId}
           fallbackContent={<span id={descriptionId}>{spokenDescription}</span>}
+          // The canvas fills the box `op-sprint-chart--canvas` has already sized, so the first painted
+          // frame draws in the widget's own box instead of in the 300 by 150 canvas the browser gives
+          // one that carries no size. `maintainAspectRatio: false` leaves the drawing itself as it was.
+          style={{ width: '100%', height: '100%', display: 'block' }}
           {...keyboard}
         />
       </div>

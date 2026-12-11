@@ -31,6 +31,7 @@ import {
 } from 'vitest';
 import {
   MAX_DISPLAYED,
+  collectionQueryProps,
   dateFilter,
   defaultQueryProps,
   parseQueryProps,
@@ -372,6 +373,51 @@ describe('useQueryProps', () => {
       expect(props.f).toBe(filters);
       expect(props.f?.[0].v).toBe(values);
       expect(JSON.stringify(props)).toBe(before);
+    });
+  });
+
+  describe('collectionQueryProps', () => {
+    it('leaves the query bookkeeping filter out and keeps every other filter in its order', () => {
+      const props:QueryProps = {
+        c: ['id'],
+        f: [
+          { n: 'manualSort', o: 'ow', v: [] },
+          { n: 'datesInterval', o: '<>d', v: ['2026-01-05', '2026-01-11'] },
+          { n: 'status', o: '*', v: [] },
+        ],
+      };
+
+      const requested = collectionQueryProps(props);
+
+      expect(requested.f).toEqual([
+        { n: 'datesInterval', o: '<>d', v: ['2026-01-05', '2026-01-11'] },
+        { n: 'status', o: '*', v: [] },
+      ]);
+      // A copy: the filter stays in the props themselves, so a query saved again keeps it.
+      expect(requested).not.toBe(props);
+      expect(props.f?.[0]).toEqual({ n: 'manualSort', o: 'ow', v: [] });
+    });
+
+    it('drops the filter key as well as the query_props name', () => {
+      expect(collectionQueryProps({ f: [{ n: 'manual_sort', o: 'ow', v: [] }] }).f).toEqual([]);
+    });
+
+    it('hands the props back untouched when they carry no bookkeeping filter', () => {
+      const props:QueryProps = { c: ['id'], f: [{ n: 'status', o: '*', v: [] }] };
+
+      expect(collectionQueryProps(props)).toBe(props);
+      expect(collectionQueryProps({ c: ['id'] })).toEqual({ c: ['id'] });
+    });
+
+    it('keeps the filter round-tripping through the props format', () => {
+      // The payload a saved calendar whose only filter is the bookkeeping one stores.
+      const payload = '{"c":["id"],"f":[{"n":"manualSort","o":"ow","v":[]},{"n":"datesInterval","o":"<>d","v":["2026-01-05","2026-01-11"]}]}';
+      const props = parseQueryProps(payload)!;
+
+      expect(serializeQueryProps(props)).toBe(payload);
+      // The request omits it and keeps the window, which is the filter that decides the collection.
+      expect(queryParamsFromProps(collectionQueryProps(props)).filters)
+        .toBe('[{"datesInterval":{"operator":"<>d","values":["2026-01-05","2026-01-11"]}}]');
     });
   });
 

@@ -27,7 +27,7 @@
 
 import type { FrameElement } from '@hotwired/turbo';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ComponentType, ReactElement } from 'react';
+import type { ComponentType, CSSProperties, ReactElement } from 'react';
 import { apiPost } from '../api/client';
 import { queryPath, viewsPath } from '../api/endpoints';
 import { findLink } from '../api/hal';
@@ -100,6 +100,17 @@ export interface CalendarAreaProps {
    * read in their place would draw a calendar the user never asked for (AAP 0.12.1, failed load).
    */
   loadFailed?:boolean;
+
+  /**
+   * Whether the settings the area draws with are still being read.
+   *
+   * Set only for a page that names a saved query: its settings arrive with that query's document, so the
+   * window requested before them is the default one and is superseded as soon as they do. The area waits
+   * for them under the page's loading state instead, which keeps the first window request the page makes
+   * the one that carries them. A page that names no query has no settings to wait for and is never in this
+   * state.
+   */
+  queryPropsPending?:boolean;
 
   /**
    * Raised when the user right-clicks a work package of the calendar, carrying the document the event
@@ -436,6 +447,26 @@ function calendarBreadcrumbItems(
 }
 
 /**
+ * The box the calendar area and its loading placeholder share.
+ *
+ * The placeholder is an overlay rather than a row above the grid: rendered out of the flow, it takes no
+ * space the calendar would take back once the load ends. A placeholder in the flow pushed the calendar
+ * down by its own two rows while the query loaded and let it jump back to the top when the node left the
+ * DOM, which is a layout shift in the first seconds of the page (QA7-F6, AAP 0.12.1).
+ *
+ * `height: 100%` is the height the area was handed before this box existed: `op-wp-calendar` sizes itself
+ * at 100 percent of its containing block, so the box has to pass the content column's height on unchanged
+ * rather than resolving the grid's own height against an auto-height box.
+ */
+const CALENDAR_BODY_STYLE:CSSProperties = { position: 'relative', height: '100%' };
+
+/**
+ * Where the placeholder is drawn: over the calendar area, covering it, and transparent to the pointer so
+ * the grid underneath stays usable while a filter edit reloads the query behind it.
+ */
+const LOADING_OVERLAY_STYLE:CSSProperties = { position: 'absolute', inset: 0, pointerEvents: 'none' };
+
+/**
  * The calendar page inside its providers: the query, the chrome and the calendar area.
  *
  * Not exported. It exists as a component of its own because `useToast` may only be called beneath the
@@ -752,6 +783,33 @@ function CalendarPage({
   // navigation of a real one, rather than the default window drawn in the place of the query that failed.
   const loadFailed = loadEnded || (error !== undefined && query === undefined);
 
+  /*
+   * The settings the area draws with.
+   *
+   * The page's own state holds the settings an edit produced, and the effect above hands it the ones the query
+   * load reports. That state lags the load by the render in which the document arrives, so the load's own
+   * value is read here until the state catches up: without it the area would draw one window with no settings
+   * at all in that render, which is the request this page must not make.
+   */
+  const shownProps = appliedProps ?? queryProps;
+
+  /*
+   * Whether the settings the area draws with are still being read.
+   *
+   * A page that names a query — in its path, in the address the element's attribute was written into, or in
+   * the id a save adopted — has no settings to hand over until that query's document arrives. The window it
+   * would draw without them is the default one, and the settings supersede it the moment they do: the page
+   * would read the whole collection twice, the first read superseded before it finished. So the area is told
+   * to wait, which it does under the loading state the page already shows, and the first window request the
+   * page makes is the one carrying the query's own settings.
+   *
+   * A page naming no query waits for nothing: it has no settings to wait for, and the default window is what
+   * it draws. Neither does a page that already holds settings — an edit of the user's own, or the ones a save
+   * left on screen — because those are what the area must keep drawing while a re-read of the query runs.
+   */
+  const namesAQuery = readUrlState().queryId !== undefined || queryId !== undefined;
+  const queryPropsPending = shownProps === undefined && namesAQuery;
+
   return (
     <PageChrome
       title={title}
@@ -776,13 +834,24 @@ function CalendarPage({
       onQuerySaved={handleQuerySaved}
       onQueryDeleted={handleQueryDeleted}
     >
-      <LoadingSkeleton loading={isLoading} />
-      <CalendarArea
-        projectId={project?.id}
-        queryProps={appliedProps}
-        loadFailed={loadFailed}
-        onContextMenu={handleContextMenu}
-      />
+      {/*
+        The placeholder is drawn over the calendar, in the box the two share, rather than above it: the
+        grid keeps its place from the first paint, so the placeholder leaving the DOM when the query
+        arrives moves nothing (QA7-F6). It still leaves the DOM rather than hiding, which is what the
+        calendar's and the planner's specs wait for, and the hook class stays on the node that carries it.
+      */}
+      <div style={CALENDAR_BODY_STYLE}>
+        <CalendarArea
+          projectId={project?.id}
+          queryProps={shownProps}
+          loadFailed={loadFailed}
+          queryPropsPending={queryPropsPending}
+          onContextMenu={handleContextMenu}
+        />
+        <div style={LOADING_OVERLAY_STYLE}>
+          <LoadingSkeleton loading={isLoading} />
+        </div>
+      </div>
       {contextMenu === undefined
         ? null
         : (

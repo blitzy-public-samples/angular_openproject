@@ -399,6 +399,21 @@ describe('the canvas it draws on', () => {
     expect(descriptionOf(firstCanvas)).toHaveAttribute('id', descriptionIdOf(firstCanvas));
     expect(descriptionOf(secondCanvas)).toHaveAttribute('id', descriptionIdOf(secondCanvas));
   });
+
+  // The size the canvas is given before anything is drawn on it is the box `op-sprint-chart--canvas`
+  // has already sized, which is what the browser paints the first frame in: chart.js writes the pixels
+  // it measures over it, and gives it back when it releases the canvas. Read off the inline style
+  // rather than the computed one, which is the box either way.
+  it('fills the box the widget sized before the chart measures the canvas', () => {
+    const { container } = mountSeries(seriesWithAPointAt('2026-10-12T23:59:59.999Z'));
+    const canvas = canvasOf(container);
+
+    Chart.getChart(canvas)?.destroy();
+
+    expect(canvas.style.width).toBe('100%');
+    expect(canvas.style.height).toBe('100%');
+    expect(canvas.style.display).toBe('block');
+  });
 });
 
 describe('the summary it speaks', () => {

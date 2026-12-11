@@ -36,7 +36,7 @@
 
 import { useCallback, useState } from 'react';
 import type {
-  FocusEvent, KeyboardEventHandler, ReactElement, RefObject,
+  FocusEvent, FocusEventHandler, KeyboardEventHandler, ReactElement, RefObject,
 } from 'react';
 import type { ActiveDataPoint, Chart } from 'chart.js';
 
@@ -135,6 +135,19 @@ export function ChartControls({ label, toggles }:ChartControlsProps):ReactElemen
           {toggle.label}
         </button>
       ))}
+      {/* Pressing a control changes the drawing, and a change nothing announces is a change a reader
+          who cannot see the canvas never learns of: this region names the series still drawn, so each
+          press is reported to the assistive technology the reader is using. The words are the
+          payload's own labels, which is what adds no translation key and keeps the announcement
+          naming the series exactly as the legend and the button name it. It stays in the DOM in both
+          the resting and the focused state of the group, because a live region inserted at the moment
+          its words change is not announced. */}
+      <span className="sr-only" role="status" aria-live="polite">
+        {toggles
+          .filter((toggle) => toggle.shown)
+          .map((toggle) => toggle.label)
+          .join(' / ')}
+      </span>
     </div>
   );
 }
@@ -285,7 +298,8 @@ function positionOf(chart:Chart, anchor:number, index:number):{ x:number, y:numb
 }
 
 /**
- * The keys that walk a chart's drawn points, and the focus the walk needs to be reachable.
+ * The keys that walk a chart's drawn points, the focus the walk needs to be reachable, and the
+ * putting away of what the walk left on the drawing.
  *
  * The result is spread onto the component that draws the chart, whose extra props land on the
  * canvas: the canvas becomes focusable for it, and reports the same points a cursor would, so the
@@ -298,7 +312,28 @@ function positionOf(chart:Chart, anchor:number, index:number):{ x:number, y:numb
 export function useChartTooltipKeyboard(chart:RefObject<Chart|null>):{
   tabIndex:number;
   onKeyDown:KeyboardEventHandler<HTMLCanvasElement>;
+  onBlur:FocusEventHandler<HTMLCanvasElement>;
 } {
+  // The one way a tooltip is taken off the drawing, shared by the key that dismisses it and by the
+  // focus leaving the canvas: a reader who tabs out of the drawing must not be left with a tooltip
+  // hanging over it, which would be a value reported for a point nothing has the focus on any more.
+  // A pointer hover that never focused the canvas is untouched by this, because the canvas it hovers
+  // never holds the focus and so never blurs.
+  const putTooltipAway = useCallback((instance:Chart):boolean => {
+    // No tooltip is drawn without the plugin that draws it, and a chart that has none has nothing to
+    // put away.
+    const { tooltip } = instance;
+
+    if (tooltip === undefined || tooltip.getActiveElements().length === 0) {
+      return false;
+    }
+
+    tooltip.setActiveElements([], { x: 0, y: 0 });
+    instance.update('none');
+
+    return true;
+  }, []);
+
   const onKeyDown = useCallback<KeyboardEventHandler<HTMLCanvasElement>>((event) => {
     // `react-chartjs-2` clears the ref with `undefined` as it unmounts the canvas, so an instance
     // that is not there is either `null` or absent, and neither can be told anything.
@@ -317,12 +352,10 @@ export function useChartTooltipKeyboard(chart:RefObject<Chart|null>):{
     }
 
     if (event.key === 'Escape') {
-      // Only a shown tooltip is cleared. With nothing to put away the key is left to the page, so
+      // Only a shown tooltip is put away. With nothing to put away the key is left to the page, so
       // that Escape still closes the dialog or the dropdown a reader may have the chart inside.
-      if (tooltip.getActiveElements().length > 0) {
+      if (putTooltipAway(instance)) {
         event.preventDefault();
-        tooltip.setActiveElements([], { x: 0, y: 0 });
-        instance.update('none');
       }
 
       return;
@@ -355,9 +388,23 @@ export function useChartTooltipKeyboard(chart:RefObject<Chart|null>):{
     event.preventDefault();
     tooltip.setActiveElements(activeElementsOf(instance, visible, anchor, target), position);
     instance.update('none');
-  }, [chart]);
+  }, [chart, putTooltipAway]);
+
+  // A keyboard reader who tabs on out of the drawing leaves the point they walked to behind them, and
+  // a tooltip left standing over a chart nothing holds the focus on reads as a value of the page rather
+  // than of the point that was being read. Nothing else is touched: a canvas a pointer hovered without
+  // ever focusing it never blurs, so the mouse's tooltip is left exactly as it was.
+  const onBlur = useCallback<FocusEventHandler<HTMLCanvasElement>>(() => {
+    const instance = chart.current;
+
+    if (!instance) {
+      return;
+    }
+
+    putTooltipAway(instance);
+  }, [chart, putTooltipAway]);
 
   // Focusable, since the walk is only reachable from the keyboard, and zero rather than any other
   // place in the tab order: the canvas is read in the order it stands among the page's controls.
-  return { tabIndex: 0, onKeyDown };
+  return { tabIndex: 0, onKeyDown, onBlur };
 }

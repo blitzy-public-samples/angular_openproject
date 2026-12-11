@@ -33,6 +33,10 @@
  * all; and a `409`, a `422` and a transport failure each put the previous dates back, report the
  * message the API sent or the generic one, and never retry.
  *
+ * A form answer that projects its own dates is the schedule the API accepted the change under, not a
+ * refusal, so those cases assert that the patch was sent and that the answer to it decides: a save that
+ * kept the dates it held reports the values that were not applied, and rolls the event back.
+ *
  * The cache is seeded and read directly, so "the event went back to its previous dates" is asserted
  * where the view reads it rather than through a rendered calendar.
  *
@@ -104,8 +108,13 @@ const SCHEDULED_START_DATE = '2024-06-10';
 /** The key the write path falls back to when the failure carries no message of its own. */
 const GENERIC_ERROR_KEY = 'js.error.internal';
 
-/** The key a change the API answered without applying is reported with, as the planner reads it. */
-const NOT_APPLIED_KEY = 'js.team_planner.cannot_drag_here';
+/**
+ * The header a change the API answered without applying is reported under, as the save path names it.
+ *
+ * It is the work package save failure header and not a permissions sentence: a date the server derives
+ * from the schedule is a constraint of its own, and the message is followed by the values it kept.
+ */
+const NOT_APPLIED_KEY = 'js.label_validation_error';
 
 /** The name a cancelled request rejects with, which is how a cancellation is told from a failure. */
 const ABORT_ERROR = 'AbortError';
@@ -170,6 +179,14 @@ const tMock = vi.fn();
  */
 function translationOf(key:string):string {
   return `<<${key}>>`;
+}
+
+/**
+ * The message a change the API answered without applying is reported with: the save-path header the
+ * translator echoed, and the values the answer did not carry under it.
+ */
+function notAppliedMessage(...attributes:string[]):string {
+  return `${translationOf(NOT_APPLIED_KEY)}\n${attributes.join(', ')}`;
 }
 
 /** `window.I18n` is one page global shared with every other spec file, so the stub is per case. */
@@ -670,32 +687,64 @@ describe('useWorkPackageDateChange', () => {
   });
 
   describe('a change the API answered without applying', () => {
-    it('issues no PATCH when the form projects the change and does not carry it', async () => {
-      const client = createQueryClient();
-      const seeded = seededWorkPackage();
-      seedWorkPackage(client, seeded);
-      installFetch({
-        // A form answers `200` with nothing under `validationErrors` and still projects the dates it
-        // had, which is a move it will not make: the projection is where that shows.
-        [FORM_URL]: () => halDocument(formAnswer({ payload: projectedWorkPackage() })),
-      });
+    /**
+     * Two projections a form answers a change it accepted with, neither of which carries the change: a
+     * date the server scheduled by its own rules (the automatically scheduled work package that follows
+     * another), and no date at all (the summary task whose children hold its dates).
+     */
+    const PROJECTIONS = [
+      { projected: 'the dates it already had', payload: projectedWorkPackage() },
+      {
+        projected: 'no dates at all',
+        payload: projectedWorkPackage({ startDate: null, dueDate: null, duration: null }),
+      },
+    ];
 
-      const view = mountDateChange(client);
-      const rejection = await rejectChange(view, { ...dateChange(DRAG_CHANGES), previous: seededValues() });
+    it.each(PROJECTIONS)(
+      'patches a change the form projected around $projected, and reports what the answer kept',
+      async ({ payload }) => {
+        const client = createQueryClient();
+        const seeded = seededWorkPackage();
+        seedWorkPackage(client, seeded);
+        const onSuccess = vi.fn();
+        installFetch({
+          // The form answers `200` with nothing under `validationErrors` and projects the work package
+          // around the change, which is a change it accepted: the projection says which of the values
+          // travel as relations, never whether the change happened.
+          [FORM_URL]: () => halDocument(formAnswer({ payload })),
+          // The save kept the dates the work package held, which is where a change the server did not
+          // apply shows.
+          [PATCH_URL]: () => halDocument(projectedWorkPackage({ lockVersion: LOCK_VERSION + 1 })),
+        });
 
-      // The form was asked once and the patch was not sent, exactly as for a reported refusal.
-      expect(requests).toHaveLength(1);
-      expect(requests[0].url).toBe(FORM_URL);
-      expect(rejection).toBeInstanceOf(WorkPackageChangeNotAppliedError);
-      // The start date is the value the change altered, and the projection kept the one it had.
-      expect((rejection as WorkPackageChangeNotAppliedError).attributes).toEqual(['startDate']);
-      // The event is back where it started, in the cache the view renders from.
-      expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
-      // The sentence the views already show for a move they will not make, and no field message.
-      expect(view.result.current.errorMessage).toBe(translationOf(NOT_APPLIED_KEY));
-      expect(tMock).toHaveBeenCalledWith(NOT_APPLIED_KEY, {});
-      expect(view.result.current.fieldErrors).toEqual([]);
-    });
+        const view = mountDateChange(client, { onSuccess });
+        const rejection = await rejectChange(view, { ...dateChange(DRAG_CHANGES), previous: seededValues() });
+
+        // The form accepted the change, so it travelled to the patch — once, and with the payload the
+        // change describes rather than the dates the projection kept.
+        expect(requestUrls()).toEqual([FORM_URL, PATCH_URL]);
+        expect(requests.map((request) => request.method)).toEqual(['POST', 'PATCH']);
+        expect(bodyOf(requests[1])).toEqual({
+          lockVersion: LOCK_VERSION,
+          _links: {},
+          duration: SEEDED_DURATION,
+          startDate: DRAGGED_START_DATE,
+        });
+        expect(rejection).toBeInstanceOf(WorkPackageChangeNotAppliedError);
+        // The start date is the value the change altered, and the answer kept the one it had.
+        expect((rejection as WorkPackageChangeNotAppliedError).attributes).toEqual(['startDate']);
+        // The event is back where it started, in the cache the view renders from, and nothing reported
+        // the change as saved.
+        expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
+        expect(onSuccess).not.toHaveBeenCalled();
+        // The save-path header and the value that was not applied — never a permissions sentence, and
+        // no field message, because a change the server did not apply carries none of its own.
+        expect(view.result.current.errorMessage).toBe(notAppliedMessage('startDate'));
+        expect(tMock).toHaveBeenCalledWith(NOT_APPLIED_KEY, {});
+        expect(tMock).not.toHaveBeenCalledWith('js.team_planner.cannot_drag_here', {});
+        expect(view.result.current.fieldErrors).toEqual([]);
+      },
+    );
 
     it('fails a saved document that kept its previous dates, and reports it the same way', async () => {
       const client = createQueryClient();
@@ -719,7 +768,7 @@ describe('useWorkPackageDateChange', () => {
       // Nothing reported the change as saved, and the event went back to its previous dates.
       expect(onSuccess).not.toHaveBeenCalled();
       expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
-      expect(view.result.current.errorMessage).toBe(translationOf(NOT_APPLIED_KEY));
+      expect(view.result.current.errorMessage).toBe(notAppliedMessage('startDate'));
       expect(tMock).toHaveBeenCalledWith(NOT_APPLIED_KEY, {});
       // A change the server did not apply carries no field message of its own.
       expect(view.result.current.fieldErrors).toEqual([]);
@@ -750,7 +799,7 @@ describe('useWorkPackageDateChange', () => {
       expect((rejection as WorkPackageChangeNotAppliedError).attributes).toEqual(['dueDate']);
       expect(onSuccess).not.toHaveBeenCalled();
       expect(client.getQueryData(queryKeys.workPackage(WORK_PACKAGE_ID))).toEqual(seeded);
-      expect(view.result.current.errorMessage).toBe(translationOf(NOT_APPLIED_KEY));
+      expect(view.result.current.errorMessage).toBe(notAppliedMessage('dueDate'));
       expect(view.result.current.fieldErrors).toEqual([]);
     });
   });

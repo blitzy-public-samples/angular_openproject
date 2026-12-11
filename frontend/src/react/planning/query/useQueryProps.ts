@@ -364,6 +364,39 @@ function encodePropsFilters(filters:QueryPropsFilter[]):string {
 }
 
 /**
+ * The filters that are a query's own bookkeeping rather than a condition on the work packages it selects,
+ * in both spellings they reach this module in: `query_props` names a filter by the API's filter-instance id
+ * (`manualSort`), while a filter document's key is the model's (`manual_sort`).
+ */
+const BOOKKEEPING_FILTER_NAMES:ReadonlySet<string> = new Set(['manualSort', 'manual_sort']);
+
+/**
+ * The props a work-package collection request carries: every filter of the query except its own bookkeeping.
+ *
+ * `manualSort` is the query's record of the order its rows were dragged into, not a condition on which work
+ * packages it selects. The API evaluates it against the ordered work packages of that one query
+ * (`app/models/queries/work_packages/filter/manual_sort_filter.rb:39-56`), and a plain
+ * `/api/v3/work_packages` collection request carries no such context: the filter matches nothing, the
+ * collection comes back `total: 0`, and a calendar over a query that lists work packages everywhere else
+ * draws an empty grid. Its filter-instance schema states the same thing by publishing no operator for it
+ * (`GET /api/v3/queries/filter_instance_schemas/manualSort` → `operators: []`).
+ *
+ * Only the request is built without it. The props are handed back with the filter still in `f` — a copy, so
+ * the caller's own object is untouched — which keeps `parseQueryProps`/`serializeQueryProps` round-tripping
+ * the payload byte-identically and a query saved from this view in possession of it. Every other filter
+ * travels unchanged, in its order.
+ */
+export function collectionQueryProps(props:QueryProps):QueryProps {
+  const filters = props.f;
+
+  if (!filters?.some((filter) => BOOKKEEPING_FILTER_NAMES.has(filter.n))) {
+    return props;
+  }
+
+  return { ...props, f: filters.filter((filter) => !BOOKKEEPING_FILTER_NAMES.has(filter.n)) };
+}
+
+/**
  * The request parameters this props object describes, in the order the API
  * parameters are declared in.
  *

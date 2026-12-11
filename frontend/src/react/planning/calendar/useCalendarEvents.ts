@@ -37,6 +37,7 @@ import {
 import { extractCollection } from '../api/hal';
 import { useI18n } from '../i18n/useI18n';
 import {
+  collectionQueryProps,
   defaultQueryProps,
   queryParamsFromProps,
   queryPropsChecksum,
@@ -54,8 +55,8 @@ import {
 import type { NonWorkingDayLike, WeekdayLike } from './calendarOptions';
 
 /*
- * The calendar's event sources: the work packages of the visible window, the
- * meetings that fall into it, and the shading of the days that are not worked.
+ * The calendar's event sources: the work packages of the visible window, the meetings that fall into it
+ * for a host that asks to see them, and the shading of the days that are not worked.
  *
  * This ports the two callbacks `wp-calendar.component.ts` hands FullCalendar
  * (`calendarEventsFunction`, `calendarMeetingsFunction`), the mapping it applies
@@ -161,6 +162,22 @@ const EMPTY_COLLECTION:WorkPackageCollection = { workPackages: NO_WORK_PACKAGES,
  */
 const WORK_PACKAGES_FAMILY = queryKeys.workPackages().slice(0, 2);
 const MEETINGS_FAMILY = queryKeys.meetings({ from: '', to: '' }).slice(0, 2);
+
+/**
+ * How long a window this mount has already read stays fresh: for as long as the mount lives.
+ *
+ * The default every query of the planning views runs on is the 30 s of `state/QueryProvider`, which suits a
+ * resource a navigation elsewhere may have changed. A window of the calendar is not one of those: switching
+ * from the month to the week and back re-reads the very month the user left, and that month is the largest
+ * request these views make. Held for the life of the mount, the way back is a cache hit.
+ *
+ * Nothing is kept beyond the mount, and nothing is kept fresh against a change: `invalidateQueries` — the
+ * hook's own `refetch`, the split-view refresh, and the write path's `onSettled` after a drag — marks a
+ * window invalidated, and an invalidated query is stale whatever this value says, so it is re-read at once
+ * while it is active and on its next use while it is not. The query client itself is cleared when the view
+ * unmounts (`teardownQueryClient`), so a later visit reads the windows again.
+ */
+const FRESH_FOR_THE_MOUNT = Number.POSITIVE_INFINITY;
 
 /**
  * Whether a work package is a milestone, whose single `date` is both ends of its
@@ -337,6 +354,9 @@ export function useNonWorkingDays(startDate?:Date, endDate?:Date):NonWorkingDays
   const query = useQuery({
     queryKey: nonWorkingDaysKey(range),
     enabled: range !== null,
+    // The years of the window, kept for the life of the mount: paging from one month into the next asks for
+    // the year it already holds, and the Angular day service asked for the whole year for that same reason.
+    staleTime: FRESH_FOR_THE_MOUNT,
     queryFn: async ({ signal }):Promise<NonWorkingDayLike[]> => {
       // `enabled` keeps this unreachable without a range; the guard keeps the
       // function total rather than asserting a value its type does not carry.
@@ -388,6 +408,32 @@ export interface CalendarEventsOptions {
    * URL carries no settings keeps the default window below.
    */
   loadFailed?:boolean;
+  /**
+   * Whether the calendar draws the meetings that fall into its window.
+   *
+   * The replaced component's `showMeetings` switch, and off by default exactly as that switch was
+   * (`wp-calendar.component.ts:130`): the calendar page it hosted under `/calendars/:id` never set the input,
+   * so on that page a meeting request was not made and no meeting was drawn — the empty list at
+   * `:187-189` is the whole of what it drew. Only the grids calendar widget turned the switch on, and that
+   * widget keeps the Angular calendar.
+   *
+   * A caller that sets it keeps the rest of the meeting behaviour — the mapping, the source id and the
+   * project-prefixed title — exactly as this module and `./FullCalendarView` implement it, which is what
+   * AAP 0.9.2 test 12 and the endpoint row 13 of 0.14.2 keep in the component's contract.
+   */
+  showMeetings?:boolean;
+  /**
+   * Whether the settings that decide which work packages belong in the window are still being read.
+   *
+   * A page that names a saved query has no settings to hand over until that query's document arrives, and a
+   * window drawn before them is the default one: a request for a collection the query never selected, which
+   * the settings then supersede over the whole window. Nothing is requested for the window while this is
+   * true, so the first window request such a page makes is the one carrying the query's own settings. The
+   * grid and its shading are drawn meanwhile, under the loading state the page already shows
+   * (AAP 0.12.1), and a page that names no query is never in this state: it has no settings to wait for and
+   * draws the default window at once, which is what `calendarPropsFor` builds for it.
+   */
+  queryPropsPending?:boolean;
 }
 
 /** Everything the calendar needs to draw its events, its shading and its notices. */
@@ -418,11 +464,13 @@ export interface CalendarEventsResult {
 /**
  * The calendar's events for the window FullCalendar reports.
  *
- * Both collections are fetched for the visible window, which is why nothing is
- * requested before the calendar has reported one. The work package request keeps
- * every filter the user set and replaces only `datesInterval`, so the calendar
- * shows the same work packages the list view of that query shows, limited to the
- * days on screen and capped at the one page the calendar draws.
+ * The work packages are fetched for the visible window, which is why nothing is
+ * requested before the calendar has reported one; the meetings are fetched for that same
+ * window only when the caller asks to see them, and nothing is requested for them otherwise.
+ * The work package request keeps every filter the user set, leaves out the query's own
+ * bookkeeping filter and replaces only `datesInterval`, so the calendar shows the same work
+ * packages the list view of that query shows, limited to the days on screen and capped at the
+ * one page the calendar draws.
  *
  * A failed request surfaces as `error` and leaves the other sources usable; the
  * caller reports it and renders an empty frame. Nothing is retried automatically —
@@ -430,7 +478,10 @@ export interface CalendarEventsResult {
  * both keeps them predictable.
  */
 export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsResult {
-  const { projectId, queryProps, startDate, endDate, loadFailed = false } = options;
+  const {
+    projectId, queryProps, startDate, endDate, loadFailed = false, showMeetings = false,
+    queryPropsPending = false,
+  } = options;
   const { t } = useI18n();
   const queryClient = useQueryClient();
 
@@ -445,14 +496,23 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
 
   const workPackagesQuery = useQuery({
     queryKey: workPackagesKey(projectKey, props),
-    enabled: !loadFailed && props !== null,
+    // Nothing is asked for while the settings that decide the collection are still being read: the window
+    // drawn without them is the default one, which the settings would supersede as soon as they arrive.
+    enabled: !loadFailed && !queryPropsPending && props !== null,
+    // A window this mount has read stays fresh until something invalidates it, so switching to another
+    // window and back costs no request; `refetch()` and the write path invalidate rather than wait for
+    // staleness, and they still do (see `FRESH_FOR_THE_MOUNT`).
+    staleTime: FRESH_FOR_THE_MOUNT,
     queryFn: async ({ signal }):Promise<WorkPackageCollection> => {
       if (props === null) {
         return EMPTY_COLLECTION;
       }
 
       const payload = await apiGet<unknown>(
-        workPackagesPath(queryParamsFromProps(props), projectId ?? null),
+        // The query's own bookkeeping filter is left out of the collection request: the API evaluates
+        // `manualSort` against the query's ordered work packages, which a plain collection request has no
+        // context for, so the whole window would answer `total: 0` (see `collectionQueryProps`).
+        workPackagesPath(queryParamsFromProps(collectionQueryProps(props)), projectId ?? null),
         { signal },
       );
       const workPackages = extractCollection<WorkPackageLike>(payload);
@@ -462,14 +522,19 @@ export function useCalendarEvents(options:CalendarEventsOptions):CalendarEventsR
   });
 
   /*
-   * Meetings belong to the calendar's event set: one that falls in the visible window is
-   * drawn on it. The Angular page's `showMeetings` switch was a default of the page that
-   * hosted the calendar rather than a rule of the calendar itself — the grids widget that
-   * shares the same component turned that switch on.
+   * Meetings are drawn only for a host that asks for them, which is the replaced component's own
+   * `showMeetings` switch rather than a rule of the calendar: `calendarMeetingsFunction` answered an empty
+   * list without contacting the API while the switch was off, and the page that hosted it under
+   * `/calendars/:id` never turned it on (`wp-calendar.component.ts:130,187-189`). So the switch is off
+   * unless the caller sets it, and the calendar page sets nothing: on that page no meeting request is made
+   * and no meeting event is drawn, which is what the replaced page did (AAP 0.4.1, 0.10.1#1).
    */
   const meetingsQuery = useQuery({
     queryKey: meetingsKey(meetingWindow),
-    enabled: !loadFailed && meetingWindow !== null,
+    enabled: showMeetings && !loadFailed && meetingWindow !== null,
+    // Kept for the life of the mount with the window it belongs to, so the switch between two windows of the
+    // same query re-reads neither of them.
+    staleTime: FRESH_FOR_THE_MOUNT,
     queryFn: async ({ signal }):Promise<MeetingLike[]> => {
       if (meetingWindow === null) {
         return NO_MEETINGS;
@@ -720,7 +785,9 @@ function calendarWindow(startDate?:Date, endDate?:Date):DateWindow | null {
  *
  * The window is the one setting the calendar decides for itself, so an existing
  * `datesInterval` is replaced and every other filter the user set survives, with
- * pagination pinned to the first page of the largest collection the calendar draws.
+ * pagination pinned to the first page of the largest collection the calendar draws. The one
+ * filter the request itself leaves out is the query's bookkeeping, which the collection cannot
+ * evaluate; `collectionQueryProps` removes it on the way into the address.
  * When the URL carried no props at all, the default set is the one the Angular
  * service built for that same case rather than an empty one: a request without the
  * default status filter would list a different set of work packages. An ordinary

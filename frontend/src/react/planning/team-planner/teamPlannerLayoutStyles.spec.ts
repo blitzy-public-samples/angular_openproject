@@ -130,7 +130,7 @@ describe('team planner layout stylesheet', () => {
   });
 
   it('scopes every rule to the React team planner element', () => {
-    expect(rules.length).toBe(63);
+    expect(rules.length).toBe(70);
     expect(unscopedSelectorsOf(rules)).toEqual([]);
   });
 
@@ -168,11 +168,91 @@ describe('team planner layout stylesheet', () => {
     expect(declarationsFor(`${HOST_TAG} .fc-timeline-lane-frame`)).toMatch(/min-height:\s*88px/);
   });
 
+  it('gives the assignee cell beside a lane the same floor, so the row cannot settle below the lane', () => {
+    // FullCalendar sizes a row from the tallest `.fc-scrollgrid-sync-inner` it measures across the two
+    // columns: the assignee cell on the left, the lane's events area on the right. The lane's floor is
+    // declared on a node it does not measure, so the floor has to be declared on the measured node of
+    // the assignee column as well, with the same value, or the row keeps the label's height while the
+    // lane keeps its own.
+    const laneFloor = /min-height:\s*(\d+px)/.exec(declarationsFor(`${HOST_TAG} .fc-timeline-lane-frame`))?.[1];
+    const cellFloor = /min-height:\s*(\d+px)/
+      .exec(declarationsFor(`${HOST_TAG} .fc-datagrid-body .fc-datagrid-cell-cushion`))?.[1];
+
+    expect(laneFloor).toBe('88px');
+    expect(cellFloor).toBe(laneFloor);
+  });
+
+  it('holds the height the settled header takes while a lane has no principal to draw', () => {
+    // The placeholder a lane shows before its assignees are read: the settled `.tp-assignee` is 36px
+    // tall at every breakpoint, so the box that stands in for it takes the same height.
+    const placeholder = declarationsFor(`${HOST_TAG} .op-team-planner--assignee-loading-skeleton`);
+
+    expect(placeholder).toMatch(/height:\s*36px/);
+    expect(placeholder).toMatch(/overflow:\s*hidden/);
+  });
+
   it('carries the work package card block the planner draws its cards with', () => {
     const card = declarationsFor(`${HOST_TAG} .op-wp-single-card`);
 
     expect(card).toMatch(/display:\s*flex/);
     expect(card).toMatch(/background:\s*var\(--op-wp-single-card-bg-color\)/);
+  });
+
+  it('places the card status pill in the status area of the card grid', () => {
+    // The inline card's grid names a `status` area in its first column, which the pill fills; without
+    // the area declared the pill would be the fourth child of a five-column row and push the id and
+    // the project's name off the card.
+    const baseline = declarationsFor(`${HOST_TAG} .op-wp-single-card--content-status-baseline`);
+
+    expect(baseline).toMatch(/grid-area:\s*status/);
+    expect(baseline).toMatch(/margin-right:\s*5px/);
+    expect(baseline).toMatch(/max-width:\s*6\.5rem/);
+    expect(baseline).toMatch(/display:\s*flex/);
+  });
+
+  it('clips the pill to the width its baseline allows', () => {
+    const status = declarationsFor(`${HOST_TAG} .op-wp-single-card--content-status`);
+
+    expect(status).toMatch(/overflow:\s*hidden/);
+  });
+
+  it('paints the status button from the design tokens the work package button sheet used', () => {
+    const button = declarationsFor(`${HOST_TAG} .op-wp-status-button--button`);
+
+    // The colour pair is a custom property in the sheet it was copied from, and stays one here: no
+    // literal colour enters this file. `@include text-shortener(false)` is the four declarations below
+    // without `white-space`, which the label inside the button carries instead.
+    expect(button).toMatch(/background-color:\s*var\(--label-orange-bgColor-active\)/);
+    expect(button).toMatch(/border:\s*1px solid var\(--label-orange-fgColor-rest\)/);
+    expect(button).toMatch(/color:\s*var\(--body-font-color\)/);
+    expect(button).toMatch(/overflow:\s*hidden/);
+    expect(button).toMatch(/text-overflow:\s*ellipsis/);
+    expect(button).toMatch(/padding:\s*5px/);
+    expect(button).toMatch(/margin-bottom:\s*0/);
+    expect(button).toMatch(/max-width:\s*100%/);
+    expect(button).toMatch(/display:\s*flex/);
+    expect(button).not.toMatch(/white-space/);
+  });
+
+  it('shortens the status name inside the pill rather than letting it widen the card', () => {
+    const label = declarationsFor(`${HOST_TAG} .op-wp-status-button--text`);
+
+    // `@include text-shortener`, with its default `$oneline: true`, so a long status name ellipsises.
+    expect(label).toMatch(/overflow:\s*hidden/);
+    expect(label).toMatch(/text-overflow:\s*ellipsis/);
+    expect(label).toMatch(/white-space:\s*nowrap/);
+  });
+
+  it('draws the pill at the small size the card asks for, so it fits the card first row', () => {
+    const small = declarationsFor(`${HOST_TAG} .op-wp-status-button_small .op-wp-status-button--button`);
+
+    // 16px is the height of the row the id and the project's name share, so the pill fills that row
+    // instead of growing the card it sits in.
+    expect(small).toMatch(/height:\s*16px/);
+    expect(small).toMatch(/line-height:\s*16px/);
+    expect(small).toMatch(/font-size:\s*12px/);
+    expect(small).toMatch(/padding:\s*0 5px/);
+    expect(small).toMatch(/margin-right:\s*0/);
   });
 
   it('carries the add-existing pane states its component sheet declared', () => {
@@ -207,13 +287,21 @@ describe('team planner layout stylesheet', () => {
     const mountNode = document.createElement('div');
     const planner = document.createElement('div');
     const lane = document.createElement('div');
+    const datagridBody = document.createElement('div');
+    const assigneeCell = document.createElement('div');
+    const placeholder = document.createElement('div');
 
     style.id = TEAM_PLANNER_LAYOUT_STYLE_ID;
     style.textContent = TEAM_PLANNER_LAYOUT_CSS;
     planner.className = 'op-team-planner';
     lane.className = 'fc-timeline-lane-frame';
+    datagridBody.className = 'fc-datagrid-body';
+    placeholder.className = 'op-team-planner--assignee-loading-skeleton';
+    assigneeCell.className = 'fc-datagrid-cell-cushion';
+    assigneeCell.append(placeholder);
+    datagridBody.append(assigneeCell);
     mountNode.append(planner);
-    planner.append(lane);
+    planner.append(lane, datagridBody);
     host.append(mountNode);
 
     document.head.append(style);
@@ -231,6 +319,14 @@ describe('team planner layout stylesheet', () => {
 
       // The state the missing rules produced: a card lane collapsed onto its own content.
       expect(getComputedStyle(lane).minHeight).toBe('88px');
+
+      // The two columns a row's height is measured from: the lane's floor and the assignee cell's, the
+      // same value, so a row cannot settle at the label's height while its lane keeps the floor.
+      expect(getComputedStyle(assigneeCell).minHeight).toBe('88px');
+      expect(assigneeCell.offsetHeight).toBe(88);
+
+      // The box that stands in for the header before its principal is read takes the header's height.
+      expect(getComputedStyle(placeholder).height).toBe('36px');
     } finally {
       host.remove();
       style.remove();

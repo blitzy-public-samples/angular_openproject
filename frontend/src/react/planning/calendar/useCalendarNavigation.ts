@@ -33,9 +33,10 @@ import { CalendarViewName, calendarViewOrUndefined } from './calendarOptions';
  * The calendar's window as the URL carries it.
  *
  * `date` is the `cdate` parameter verbatim — a `YYYY-MM-DD` day, never a datetime — and is
- * `undefined` when the URL carries none, which leaves FullCalendar on today. `view` is `cview`
- * narrowed to a view this calendar registers, and is `undefined` when the URL names one it does
- * not, which leaves FullCalendar on its own default (`dayGridMonth`, the calendar's first button).
+ * `undefined` when the URL carries none or carries something that is not a day, which leaves
+ * FullCalendar on today. `view` is `cview` narrowed to a view this calendar registers, and is
+ * `undefined` when the URL names one it does not, which leaves FullCalendar on its own default
+ * (`dayGridMonth`, the calendar's first button).
  */
 export interface CalendarNavigationState {
   date?:string;
@@ -61,7 +62,7 @@ export interface CalendarDateSetLike {
 
 /** What the calendar reads at mount, the window a history navigation restored, and the writer it reports later navigation through. */
 export interface CalendarNavigation {
-  /** `cdate`, handed to FullCalendar untouched as `initialDate`. */
+  /** `cdate` as a `YYYY-MM-DD` day, handed to FullCalendar untouched as `initialDate`, or absent when the URL carries none or carries another shape. */
   initialDate?:string;
   /** `cview` as a registered view, or absent when the URL names another one. */
   initialView?:CalendarViewName;
@@ -94,11 +95,33 @@ export function formatCalendarDate(date:Date):string {
   return `${year}-${month}-${day}`;
 }
 
+/** The one shape `cdate` carries: a four-digit year, two-digit month and two-digit day, zero-padded. */
+const CALENDAR_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * A URL-supplied day this calendar may hand FullCalendar, or `undefined` when the value is not one.
+ *
+ * Only the shape is checked. `2024-02-31` is passed on unchanged because that is what a well-formed
+ * `cdate` has always done with it — FullCalendar rolls the impossible day over into the next month —
+ * and only a value the calendar cannot parse at all is turned into "no day".
+ */
+export function calendarDateOrUndefined(value?:string|null):string|undefined {
+  return value !== null && value !== undefined && CALENDAR_DATE_PATTERN.test(value)
+    ? value
+    : undefined;
+}
+
 /**
  * The calendar's window as the current URL — or the one passed in — carries it.
  *
- * `cdate` is returned verbatim, because FullCalendar accepts `YYYY-MM-DD` as an `initialDate` and
- * re-parsing it here could only move the day it lands on.
+ * `cdate` is returned verbatim once it is a `YYYY-MM-DD` day, because FullCalendar accepts that form
+ * as an `initialDate` and re-parsing it here could only move the day it lands on. A value of any
+ * other shape is dropped rather than passed on: FullCalendar parses `initialDate` while it is being
+ * constructed, and a value it cannot parse throws out of that constructor — before a single event
+ * renders, so the error boundary shows the raw message in place of the whole grid. The parameter is
+ * a URL a truncated link or a hand-edited address can carry anything in, and a calendar that opens on
+ * its default window is the failure state the view promises for malformed URL state; the same guard
+ * therefore runs on the mount read and on the `popstate` re-read.
  *
  * `cview` is shared with the Team Planner, which writes its own view names into it
  * (`resourceTimelineWorkWeek`, `resourceTimelineWeek`, `resourceTimelineTwoWeeks`). A view this
@@ -112,7 +135,7 @@ export function readCalendarNavigation(
   const state = readUrlState(pathname, search);
 
   return {
-    date: state.cdate,
+    date: calendarDateOrUndefined(state.cdate),
     view: calendarViewOrUndefined(state.cview),
   };
 }

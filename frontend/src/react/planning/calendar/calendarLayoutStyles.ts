@@ -41,6 +41,13 @@
  * The sheet lives here rather than under `frontend/src/global_styles/` because the plan enumerates
  * `frontend/src/react/planning/**` and the element hosts for this work, and rules only a React mount
  * needs belong with that mount rather than in the page-wide stylesheet bundle.
+ *
+ * One rule is this mount's own rather than a carried-over declaration: the event focus ring. FullCalendar
+ * makes every event a Tab stop, and the application's shared `:focus-visible` rule draws its ring inside
+ * the box it belongs to, where it sits on the event's own type colour — a blue Task event is the darkest
+ * fill the calendar paints — and is all but invisible against it. Moving the ring just outside the event
+ * puts it on the day cell behind, which every type colour contrasts with. The ring's colour and width stay
+ * the shared rule's; only the offset is stated here.
  */
 
 /**
@@ -103,6 +110,16 @@ op-react-calendar-view .work-packages-partitioned-page--content-left {
     max-width: 100vw;
     max-height: 100%;
   }
+}
+/* The loading skeleton overlays the content column instead of displacing it. The view renders it above
+   the calendar area and takes it out of the DOM when the load ends, so in normal flow its two 150px rows
+   held the grid that far down and the grid jumped up by 332px when the data arrived. The column is
+   already a containing block (position: relative, above), so the skeleton covers exactly it, and the
+   z-index keeps it painted above the calendar's own positioned .fc-view-harness rather than under it. */
+op-react-calendar-view .op-planning-loading-skeleton {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
 }
 @media only screen and (max-width: 767px) {
   op-react-calendar-view .toolbar {
@@ -174,4 +191,7 @@ op-react-calendar-view .op-wp-calendar--meeting-resource {
 }
 op-react-calendar-view .op-wp-calendar--meeting-resource .fc-daygrid-event-dot {
   display: none;
+}
+op-react-calendar-view .fc-event:focus-visible {
+  outline-offset: 2px;
 }`;

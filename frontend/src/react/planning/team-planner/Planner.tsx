@@ -59,13 +59,14 @@ import { LoadingSkeleton } from '../components/LoadingSkeleton';
 import { useToast } from '../components/Toast';
 import { PageContextProvider, usePageContext } from '../context/pageContext';
 import type { PageContext } from '../context/pageContext';
-import { formatCalendarDate } from '../calendar/useCalendarNavigation';
+import { calendarDateOrUndefined, formatCalendarDate } from '../calendar/useCalendarNavigation';
 import { FULL_CALENDAR_LOCALES } from '../i18n/fullCalendarLocales';
 import { useI18n } from '../i18n/useI18n';
 import { WorkPackageContextMenu } from './WorkPackageContextMenu';
 import type { ContextMenuAnchor } from './WorkPackageContextMenu';
 import {
-  MAX_DISPLAYED, defaultQueryProps, queryParamsFromProps, queryPropsChecksum, replaceDatesInterval,
+  MAX_DISPLAYED, collectionQueryProps, defaultQueryProps, queryParamsFromProps, queryPropsChecksum,
+  replaceDatesInterval,
 } from '../query/useQueryProps';
 import type { QueryProps } from '../query/useQueryProps';
 import { readUrlState, setViewState, visitSplitCreate } from '../query/useUrlState';
@@ -305,6 +306,15 @@ const EMPTY_STATE_IMAGE = 'team-planner/empty-state.svg';
 const LANE_CLASSES = 'tp-assignee';
 const LANE_PRINCIPAL_CLASSES = 'tp-assignee--principal op-principal_wrapped';
 
+/**
+ * The class of the box a lane header shows while it has no principal to draw.
+ *
+ * Named after the placeholder the lane draws its work packages with, and sized by the layout sheet to
+ * the height the settled header occupies, so a lane's cell holds its height from the first frame it
+ * is in the document. The replaced template drew `op-principal-loading-skeleton` for the same reason.
+ */
+const LANE_PLACEHOLDER_CLASSES = 'op-team-planner--assignee-loading-skeleton';
+
 /** The card's classes. The id suffix is what the page object finds one card by. */
 const CARD_CLASSES = 'op-wp-single-card';
 const CARD_CONTENT_CLASSES = 'op-wp-single-card--content';
@@ -327,12 +337,38 @@ const CARD_ACTIONS_CLASSES = 'op-wp-single-card--card-actions';
 const CARD_INLINE_BUTTONS_CLASSES = 'op-wp-single-card--inline-buttons hidden-for-mobile';
 const CARD_DETAILS_CLASSES = 'spot-link op-wp-single-card--details-button op-wp-single-card--card-action';
 const CARD_DETAILS_ICON_CLASSES = 'icon3 icon-info2';
+/**
+ * The card's status pill: the wrapper that holds it in the `status` area of the card's grid.
+ *
+ * The planner's own `wp-single-card` leaves `showStatusButton` at its default of `true`, so every card
+ * this view drew showed the work package's status as a button. Without it a card states its status
+ * only in its title attribute, which no user reads on screen, so a lane's New, In progress and
+ * Scheduled cards look alike.
+ */
+const CARD_STATUS_BASELINE_CLASSES = 'op-wp-single-card--content-status-baseline';
+/**
+ * The pill's block, carrying the classes the replaced `wp-status-button` was given and drew itself.
+ *
+ * `op-wp-single-card--content-status` is what the card put on the `wp-status-button` element and
+ * `op-wp-status-button_small` is the modifier its `[small]="true"` input added; the port builds nodes
+ * rather than components, so both sit on the one element here.
+ */
+const CARD_STATUS_CLASSES = 'op-wp-single-card--content-status op-wp-status-button op-wp-status-button_small';
+/** The pill's button: the two classes its sheet styles, plus the status colour the card adds below. */
+const CARD_STATUS_BUTTON_CLASSES = 'op-wp-status-button--button button';
+/** The pill's label, which the sheet shortens so a long status name cannot widen the pill. */
+const CARD_STATUS_TEXT_CLASSES = 'op-wp-status-button--text button--text';
+/** The pill's pulldown, drawn as the card's details icon is: a classed span no reader is told about. */
+const CARD_STATUS_ICON_CLASSES = 'button--icon icon-small icon-pulldown';
 
 /** The test selector the page object clicks to open a work package from its card. */
 const CARD_DETAILS_SELECTOR = 'op-wp-single-card--details-button';
 
 /** The test selector of the card's subject, which the split-view spec clicks. */
 const CARD_SUBJECT_SELECTOR = 'op-wp-single-card--content-subject';
+
+/** The test selector the replaced status button published, which the card keeps on the same node. */
+const CARD_STATUS_SELECTOR = 'op-wp-status-button';
 
 /**
  * The work package whose split view the page's address holds open, or `undefined`.
@@ -473,6 +509,13 @@ const CANNOT_DRAG_HERE_KEY = 'js.team_planner.cannot_drag_here';
 const NON_WORKING_DAY_KEY = 'js.team_planner.cannot_drag_to_non_working_day';
 const SUCCESS_KEY = 'js.notice_successful_update';
 const DETAILS_KEY = 'js.button_open_details';
+/**
+ * What the card's status pill tells a reader it does.
+ *
+ * The replaced `wp-status-button` carried this key on the button and left its visible text hidden
+ * from the reader, because the status name alone states neither the action nor the field it changes.
+ */
+const EDIT_STATUS_KEY = 'js.label_edit_status';
 const INTERNAL_ERROR_KEY = 'js.error.internal';
 /** What a failed read of the status list reports when the failure carries no message of its own. */
 const STATUSES_FAILURE_KEY = 'js.hal.error.general';
@@ -1120,7 +1163,11 @@ export function useWorkPackagesForWindow(options:PlannerWorkPackagesOptions):Pla
       }
 
       const payload = await apiGet<unknown>(
-        workPackagesPath(queryParamsFromProps(props), projectId ?? null),
+        // The query's own bookkeeping filter is left out of the collection request, exactly as the calendar
+        // leaves it out: the API evaluates `manualSort` against that query's ordered work packages, which a
+        // plain collection request carries no context for, so the whole window would answer `total: 0` and
+        // the planner would draw no card for a query that lists work packages everywhere else.
+        workPackagesPath(queryParamsFromProps(collectionQueryProps(props)), projectId ?? null),
         { signal },
       );
       const workPackages = readWorkPackages(payload);
@@ -1316,6 +1363,13 @@ function PrincipalLaneHeader({ principal, hideName, onRemove }:PrincipalLaneHead
 interface CardActions {
   /** The localised name of the action that opens the work package. */
   detailsLabel:string;
+  /**
+   * The localised name of the action that edits the work package's status.
+   *
+   * Read here rather than in the card so the card's builder stays a builder: every message it writes
+   * comes from the mounted planner, exactly as `detailsLabel` does.
+   */
+  editStatusLabel:string;
   open(workPackageId:string, mode:'split' | 'full'):void;
   /**
    * Opens the work package's context menu where the pointer asked for it.
@@ -1353,11 +1407,76 @@ function createTypeHighlightNode(workPackage:PlannerCalendarWorkPackage):HTMLEle
 }
 
 /**
+ * The card's status pill, in the wrapper the replaced card always drew.
+ *
+ * The replaced card drew the baseline wrapper on every card and put the `wp-status-button` inside it
+ * only while the work package had a status, so the wrapper is drawn either way and the pill alone is
+ * conditional. The button carries the pair `__hl_background __hl_status_<id>`, which
+ * `app/views/highlighting/styles.css.erb` and `global_styles/layout/_colors.sass` turn into the status
+ * colour — the same pair the band carries for the type, and what lets a lane's New, In progress and
+ * Scheduled cards be told apart without reading a tooltip. A document that names no status id leaves
+ * the pill the sheet's own colour rather than ending its class in an underscore.
+ *
+ * A press on the pill opens the work package's split view. The replaced pill opened the status editor
+ * where it stands, which belongs to the work package's own editing surface; this view keeps no inline
+ * editor, so the pill asks for the split view that carries the status field, the same request its
+ * details button makes (AAP 0.13 B8). Stopping the press here keeps one press from opening it twice.
+ */
+function createStatusPillNode(workPackage:PlannerCalendarWorkPackage, actions:CardActions):HTMLElement {
+  const baseline = document.createElement('div');
+
+  baseline.className = CARD_STATUS_BASELINE_CLASSES;
+
+  const statusName = textOf(workPackage.status?.name);
+
+  if (statusName === undefined) {
+    return baseline;
+  }
+
+  const block = document.createElement('div');
+
+  block.className = CARD_STATUS_CLASSES;
+  block.dataset.testSelector = CARD_STATUS_SELECTOR;
+
+  const statusId = lastPathSegment(workPackage.status?.href);
+  const button = document.createElement('button');
+
+  button.type = 'button';
+  button.className = statusId === undefined
+    ? CARD_STATUS_BUTTON_CLASSES
+    : `${CARD_STATUS_BUTTON_CLASSES} __hl_background __hl_status_${statusId}`;
+  button.title = statusName;
+  // The button says what it does; the name inside it is decoration on top of that statement.
+  button.setAttribute('aria-label', actions.editStatusLabel);
+  button.addEventListener('click', (event) => {
+    event.stopPropagation();
+    actions.open(workPackage.id, 'split');
+  });
+
+  const label = document.createElement('span');
+
+  label.className = CARD_STATUS_TEXT_CLASSES;
+  label.setAttribute('aria-hidden', 'true');
+  label.textContent = statusName;
+
+  const icon = document.createElement('span');
+
+  icon.className = CARD_STATUS_ICON_CLASSES;
+  icon.setAttribute('aria-hidden', 'true');
+
+  button.append(label, icon);
+  block.append(button);
+  baseline.append(block);
+
+  return baseline;
+}
+
+/**
  * The nodes of one event's card — the port of the `wp-single-card` the replaced template rendered.
  *
  * FullCalendar's content generators take DOM nodes rather than React elements, so the card is built
- * node by node. Every value the API supplied — the subject, the id, the project's name — is assigned
- * as text, so nothing a user typed is ever parsed as markup.
+ * node by node. Every value the API supplied — the subject, the id, the project's name, the status's
+ * name — is assigned as text, so nothing a user typed is ever parsed as markup.
  *
  * A click on the card opens the work package only while a split view is already open; the info button
  * always opens it, which is the pair of gestures the replaced planner distinguished. A double click
@@ -1486,7 +1605,9 @@ function createEventCardNodes(workPackage:PlannerCalendarWorkPackage, actions:Ca
   subject.textContent = workPackage.subject;
 
   subjectLine.append(subject);
-  content.append(projectName, idLink, subjectLine);
+  // The pill holds the grid's first area, which is empty without it: the id and the project's name
+  // follow it on the same row, as they did on the replaced card.
+  content.append(createStatusPillNode(workPackage, actions), projectName, idLink, subjectLine);
   // The band is the card's first child, which is where the replaced card kept it.
   card.append(createTypeHighlightNode(workPackage), actionsRow, content);
 
@@ -1696,6 +1817,8 @@ interface PlannerRuntime {
   /** The work packages whose status closes them, which a card reads when it is built. */
   closedWorkPackageIds:ReadonlySet<string>;
   detailsLabel:string;
+  /** The localised name of the action the card's status pill performs. */
+  editStatusLabel:string;
   isNonWorkingDay:(date:Date|string) => boolean;
   onAddAssignee:(principal:PlannerPrincipal) => void;
   onRemoveAssignee:(href:string) => void;
@@ -1755,8 +1878,11 @@ export function Planner(props:PlannerProps):ReactElement {
    */
   const queryProjectId = lastPathSegment(findLink(query, 'project')?.href ?? undefined);
 
-  // The date the URL asked for, read once: it is the view's starting point, not a value to follow.
-  const [initialDate] = useState(() => readUrlState().cdate);
+  // The date the URL asked for, read once: it is the view's starting point, not a value to follow. A
+  // value that is not a `YYYY-MM-DD` day is dropped exactly as an unregistered `cview` is, because
+  // FullCalendar parses `initialDate` while it is being constructed and a value it cannot parse throws
+  // out of that constructor, leaving the boundary's raw message where the planner should be.
+  const [initialDate] = useState(() => calendarDateOrUndefined(readUrlState().cdate));
   const [visibleWindow, setVisibleWindow] = useState<PlannerVisibleWindow>(NO_VISIBLE_WINDOW);
   const [dragging, setDragging] = useState<DraggingWorkPackage|null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState|null>(null);
@@ -1844,6 +1970,8 @@ export function Planner(props:PlannerProps):ReactElement {
   const { assignablesFor } = useAssignablePrincipals({ principals, queryProps, projectId });
 
   const detailsLabel = t(DETAILS_KEY);
+
+  const editStatusLabel = t(EDIT_STATUS_KEY);
 
   /*
    * A failed request is reported once and the planner stays: the grid, its navigation and its empty
@@ -1958,6 +2086,7 @@ export function Planner(props:PlannerProps):ReactElement {
     nonWorkingDays,
     closedWorkPackageIds,
     detailsLabel,
+    editStatusLabel,
     isNonWorkingDay,
     onAddAssignee,
     onRemoveAssignee,
@@ -1979,6 +2108,7 @@ export function Planner(props:PlannerProps):ReactElement {
       nonWorkingDays,
       closedWorkPackageIds,
       detailsLabel,
+      editStatusLabel,
       isNonWorkingDay,
       onAddAssignee,
       onRemoveAssignee,
@@ -1989,7 +2119,16 @@ export function Planner(props:PlannerProps):ReactElement {
     };
   });
 
-  /** The React tree of one lane header, from the lane's id. */
+  /**
+   * The React tree of one lane header, from the lane's id.
+   *
+   * A lane's id names its principal, so a lane that is not the add row, not one of the principals the
+   * query names and not one of the placeholder rows is one the principals have not arrived for yet.
+   * That lane used to render nothing at all, which left its cell empty for as long as the read took —
+   * and a cell with no content is a cell FullCalendar measures as empty, so the row the header sits in
+   * collapsed onto it and cut the label off when it did arrive. It draws the placeholder box instead,
+   * at the height the settled header takes, so the row keeps its height through the wait.
+   */
   const laneHeaderElement = useCallback((laneId:string):ReactElement|null => {
     const current = runtime.current;
 
@@ -2040,7 +2179,16 @@ export function Planner(props:PlannerProps):ReactElement {
       );
     }
 
-    return null;
+    // The lane the principals have not arrived for: the placeholder the replaced template drew, so the
+    // cell holds the settled header's height instead of collapsing.
+    return (
+      <LoadingSkeleton
+        loading
+        rows={1}
+        variant="line"
+        className={LANE_PLACEHOLDER_CLASSES}
+      />
+    );
   }, []);
 
   /**
@@ -2050,10 +2198,11 @@ export function Planner(props:PlannerProps):ReactElement {
    * the header's nodes again — appends the node it already has instead of replacing it. Replacing it
    * would tear down whatever the user was doing inside the lane, a search term included.
    *
-   * The render is flushed rather than scheduled: FullCalendar measures the row the header sits in as
-   * soon as it has the node, and a header that arrives a tick later would grow that row under the
-   * pointer — taking the lanes with it, which is what made a coordinate-driven drag land on the
-   * column headers instead of the card it had just reached.
+   * The render is scheduled, not flushed: React commits it on its own task, and it cannot be made
+   * synchronous from here — every render of this tree starts inside the planner's own effects, and a
+   * `flushSync` called there does not flush, it only reports that React is already rendering. The node
+   * `laneHeaderHost` hands over therefore carries a placeholder box of the settled header's height
+   * until that commit replaces it, which is what keeps FullCalendar's measurement of the row honest.
    */
   const renderLaneHeader = useCallback((laneId:string):void => {
     const entry = laneHeaders.current.get(laneId);
@@ -2096,6 +2245,17 @@ export function Planner(props:PlannerProps):ReactElement {
     }
 
     const host = document.createElement('div');
+    // The box the lane shows until the root's first commit draws the header over it. FullCalendar
+    // measures the row as soon as it holds this node, and React's commit is a task away, so without
+    // something in the node the cell would be measured empty and the row would settle at that empty
+    // height while the lane kept its own — the disagreement the layout sheet's two height floors exist
+    // to rule out. The first commit clears the node, so the box leaves with it and nothing has to time
+    // its removal.
+    const reservation = document.createElement('div');
+    reservation.className = LANE_PLACEHOLDER_CLASSES;
+    reservation.setAttribute('aria-hidden', 'true');
+    host.append(reservation);
+
     const root = createRoot(host);
 
     laneHeaders.current.set(laneId, { host, root });
@@ -2340,6 +2500,7 @@ export function Planner(props:PlannerProps):ReactElement {
     return {
       domNodes:createEventCardNodes(workPackage, {
         detailsLabel:runtime.current.detailsLabel,
+        editStatusLabel:runtime.current.editStatusLabel,
         open:(workPackageId, mode) => runtime.current.onOpenWorkPackage(workPackageId, mode),
         openContextMenu:(target, anchor) => runtime.current.onOpenContextMenu(target, anchor),
         closedWorkPackageIds:runtime.current.closedWorkPackageIds,

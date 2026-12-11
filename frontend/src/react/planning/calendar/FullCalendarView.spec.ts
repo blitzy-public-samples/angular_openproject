@@ -559,23 +559,28 @@ function visibleWindow(container:HTMLElement):{ from:string; to:string } {
 }
 
 /**
- * The addresses the four builders produce for one window.
+ * The addresses the builders produce for one window.
  *
  * This is the closure the case compares the requests against, so an address the view invents fails it.
  * The rows are the ones `useCalendarEvents` composes: the working week, the non-working days of the
- * window's years, the work packages of the query restricted to the window, and the meetings in it.
+ * window's years, and the work packages of the query restricted to the window — plus the meetings in it
+ * for a host that asks to see them, which the calendar page does not.
  */
-function expectedAddresses(window:{ from:string; to:string }):string[] {
+function expectedAddresses(window:{ from:string; to:string }, options?:{ meetings?:boolean }):string[] {
   const props = replaceDatesInterval(FIXTURE_QUERY_PROPS, window.from, window.to);
   const firstYear = window.from.slice(0, 4);
   const lastYear = window.to.slice(0, 4);
-
-  return [
+  const addresses = [
     weekDaysPath(),
     nonWorkingDaysPath({ from: `${firstYear}-01-01`, to: `${lastYear}-12-31` }),
     workPackagesPath(queryParamsFromProps(props), PROJECT_ID),
-    meetingsPath({ datesInterval: [window.from, window.to], projectId: PROJECT_ID, pageSize: -1 }),
   ];
+
+  if (options?.meetings === true) {
+    addresses.push(meetingsPath({ datesInterval: [window.from, window.to], projectId: PROJECT_ID, pageSize: -1 }));
+  }
+
+  return addresses;
 }
 
 /**
@@ -679,9 +684,24 @@ describe('FullCalendarView', () => {
       expect(container.querySelector('.fc-next-button')).not.toBeNull();
       expect(container.querySelector('.fc-prev-button')).not.toBeNull();
 
-      // Reach is closed: the four addresses of the rendered window, and nothing else (AAP 0.10.2).
-      await waitUntil(() => new Set(api.urls()).size >= 4, 'all four endpoint addresses');
+      // Reach is closed: the three addresses of the rendered window, and nothing else (AAP 0.10.2).
+      await waitUntil(() => new Set(api.urls()).size >= 3, 'all three endpoint addresses');
       expect([...new Set(api.urls())].sort()).toEqual(expectedAddresses(visibleWindow(container)).sort());
+    });
+
+    it('reads no meeting and draws none, as the calendar page the view replaces', async () => {
+      const api = stubApi();
+      const { container } = mountView();
+
+      await workPackageEvent(container);
+      await waitUntil(() => shadedDays(container, 'fc-day-sat').length > 0, 'the shaded Saturdays');
+
+      // The replaced page mounted the calendar without its `showMeetings` input, which defaulted to false, so
+      // it neither asked the API for a meeting nor drew one (`wp-calendar.component.ts:130,187-189`). The
+      // page passes nothing to this view either, which is what this mounting is.
+      expect(api.urls().filter((url) => pathnameOf(url) === MEETINGS_REQUEST_PATH)).toEqual([]);
+      expect(container.querySelectorAll('.op-wp-calendar--meeting-resource')).toHaveLength(0);
+      expect(container.querySelectorAll('.fc-event').length).toBeGreaterThan(0);
     });
 
     it('shades the configured weekends and keeps them shaded on the next month', async () => {
@@ -806,7 +826,7 @@ describe('FullCalendarView', () => {
 
     it('draws a meeting as its own event, titled with the project it belongs to', async () => {
       stubApi();
-      const { container } = mountView();
+      const { container } = mountView({ showMeetings: true });
 
       const event = await meetingEvent(container);
 
@@ -824,7 +844,7 @@ describe('FullCalendarView', () => {
         workPackages: collection([workPackageFixture({ subject: HOSTILE_TEXT })]),
         meetings: collection([meetingFixture({ title: HOSTILE_TEXT, projectName: HOSTILE_TEXT })]),
       });
-      const { container } = mountView();
+      const { container } = mountView({ showMeetings: true });
 
       const workPackage = await workPackageEvent(container);
       expect(workPackage.textContent).toContain(HOSTILE_TEXT);
@@ -846,28 +866,23 @@ describe('FullCalendarView', () => {
 
       const event = await workPackageEvent(container);
 
-      await waitUntil(() => new Set(api.urls()).size >= 4, 'all four endpoint addresses');
+      await waitUntil(() => new Set(api.urls()).size >= 3, 'all three endpoint addresses');
 
       expect(event.textContent?.trim()).toBe(WORK_PACKAGE_SUBJECT);
-      expect(container.querySelectorAll('.fc-event').length).toBeGreaterThan(1);
+      expect(container.querySelectorAll('.fc-event').length).toBeGreaterThan(0);
 
       const drawn = visibleWindow(container);
       const defaultProps = defaultQueryProps(drawn.from, drawn.to);
       const requests = api.urls();
 
-      // Both collections are read for the window the grid drew, carrying the default filters a request
-      // without settings starts from: without those filters the calendar would list a different set of work
-      // packages, and with no request at all it would draw the empty frame only a failed load may show.
+      // The collection is read for the window the grid drew, carrying the default filters a request without
+      // settings starts from: without those filters the calendar would list a different set of work packages,
+      // and with no request at all it would draw the empty frame only a failed load may show.
       expect([...new Set(requests.filter((url) => pathnameOf(url) === WORK_PACKAGES_REQUEST_PATH))])
         .toEqual([workPackagesPath(queryParamsFromProps(defaultProps), PROJECT_ID)]);
-      expect([...new Set(requests.filter((url) => pathnameOf(url) === MEETINGS_REQUEST_PATH))])
-        .toEqual([
-          meetingsPath({
-            datesInterval: [drawn.from, drawn.to],
-            projectId: PROJECT_ID,
-            pageSize: -1,
-          }),
-        ]);
+      // No meeting is asked for: the page passes no `showMeetings`, and the page the calendar replaces drew
+      // none either.
+      expect(requests.filter((url) => pathnameOf(url) === MEETINGS_REQUEST_PATH)).toEqual([]);
     });
   });
 
@@ -967,7 +982,7 @@ describe('FullCalendarView', () => {
       const { container } = mountView();
 
       await waitUntil(() => container.querySelectorAll('.fc-day').length > 0, 'the day cells');
-      await waitUntil(() => new Set(api.urls()).size >= 4, 'all four endpoint addresses');
+      await waitUntil(() => new Set(api.urls()).size >= 3, 'all three endpoint addresses');
 
       await waitUntil(() => shadedDays(container, 'fc-day-sat').length > 0, 'the shaded Saturdays');
       expect(container.querySelectorAll('.fc-event')).toHaveLength(0);
@@ -1118,7 +1133,7 @@ describe('FullCalendarView', () => {
     it('opens a meeting as a whole-document navigation, without a Turbo visit', async () => {
       stubApi({ meetings: collection([{ ...meetingFixture(), id: MEETING_ID }]) });
       const { port, assigned } = recordingPort();
-      const { container } = mountView({ documentNavigation: port });
+      const { container } = mountView({ documentNavigation: port, showMeetings: true });
 
       fireEvent.click(await meetingEvent(container));
 
@@ -1406,8 +1421,8 @@ describe('FullCalendarView', () => {
     /**
      * The form answer the write path reads: the document it projected and, for a change the API will not
      * accept, the field messages it reported. The projection carries the values the request asked for, as
-     * the API's own projection does — the write path patches only a projection that applied the change, so
-     * a projection that left it out is a refusal and stops before the patch.
+     * the API's own projection does; the patch follows an accepted projection either way, and the document
+     * the patch answers with is what says whether the change was applied.
      */
     function formAnswer(
       payload:Record<string, unknown>,

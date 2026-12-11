@@ -97,12 +97,25 @@ const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 const CSRF_TOKEN = 'test-csrf-token';
 
 /**
- * The document title Rails renders: the parts the layout joins, and the application name it reads from
- * `meta[name="app_title"]`. The chrome replaces the first part and keeps the rest.
+ * The document title Rails renders, and the parts the layout joins it from: the view's own name first, then the
+ * project, then the application. The layout writes that whole title into `meta[name="app_title"]`, and the chrome
+ * names the view with every part of it behind the first — the tail it keeps — rather than with the application's
+ * name alone.
  */
 const APP_TITLE = 'OpenProject';
 const TITLE_PARTS_SEPARATOR = ' | ';
 const APP_TITLE_META_SELECTOR = 'meta[name="app_title"]';
+
+/**
+ * The Turbo frame Rails renders the split view into, and the event Turbo dispatches on a frame element once a
+ * navigation's response has rendered there. Both are the page's own hooks, so this spec names them as it names
+ * the classes it asserts on rather than reaching into the chrome's module for them.
+ */
+const SPLIT_VIEW_FRAME_ID = 'content-bodyRight';
+const SPLIT_VIEW_FRAME_LOAD_EVENT = 'turbo:frame-load';
+
+/** The work package subject a split pane puts in the first part of the title while it is open. */
+const WORK_PACKAGE_TITLE = 'Milestone: Start of project (#1)';
 
 const QUERY_FORM_URL = '/api/v3/queries/form';
 const QUERY_CREATE_URL = '/api/v3/queries';
@@ -507,6 +520,31 @@ function renameView(container:HTMLElement, name:string):void {
   fireEvent.keyDown(field, { key: 'Enter' });
 }
 
+/** The frames a case appended to the page, so each of them can be taken out of the document again. */
+const addedFrames:HTMLElement[] = [];
+
+/**
+ * A `turbo-frame` in the document, under the id the case gives it, holding the children the case passes.
+ *
+ * It is appended to the document because that is where the frame's load has to travel for the chrome's listener
+ * to hear it, and because Rails renders the pane beside the mounted view rather than inside it.
+ */
+function frameInDocument(id:string, children:HTMLElement[] = []):HTMLElement {
+  const frame = document.createElement('turbo-frame');
+
+  frame.id = id;
+  children.forEach((child) => { frame.append(child); });
+  document.body.appendChild(frame);
+  addedFrames.push(frame);
+
+  return frame;
+}
+
+/** The frame load Turbo dispatches on a frame element once its navigation has rendered, bubbling and composed. */
+function loadFrame(target:EventTarget):void {
+  target.dispatchEvent(new CustomEvent(SPLIT_VIEW_FRAME_LOAD_EVENT, { bubbles: true, composed: true }));
+}
+
 describe('PageChrome', () => {
   const originalUrl = window.location.href;
   // The chrome writes the document title, so the title the page came with is put back after every case.
@@ -537,6 +575,8 @@ describe('PageChrome', () => {
     // The side menu two cases append to the page is swept here rather than in their own bodies, so a case
     // that fails before it reaches its removal cannot leak the node into the cases that follow.
     document.getElementById('team_planner_sidemenu')?.remove();
+    // The split panes the title cases render beside the chrome are swept here for the same reason.
+    addedFrames.splice(0).forEach((frame) => { frame.remove(); });
     document.querySelectorAll(CSRF_META_SELECTOR).forEach((meta) => meta.remove());
     // Both belong to the shared page: the chrome writes the title, and a tag a case wrote would answer for
     // every case after it and for the next spec file.
@@ -901,74 +941,199 @@ describe('PageChrome', () => {
 
   describe('the document title', () => {
     /**
-     * Write the head tag the Rails layout renders, so the chrome has an application name to keep.
+     * Write the head tag the Rails layout renders. Its content is the whole title the layout rendered for the
+     * page — the view's name, the project and the application — and not the application's name alone.
      */
-    function writeAppTitle(name:string):HTMLMetaElement {
+    function writeAppTitle(content:string):HTMLMetaElement {
       const meta = document.createElement('meta');
 
       meta.name = 'app_title';
-      meta.content = name;
+      meta.content = content;
       document.head.append(meta);
 
       return meta;
     }
 
+    /** The title the layout rendered for a calendar page: the view's name, the project and the application. */
+    function serverTitle(viewName:string):string {
+      return [viewName, 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+    }
+
     it('replaces the first part of the title the layout wrote and keeps the parts behind it', () => {
-      writeAppTitle(APP_TITLE);
-      // The title Rails rendered for a calendar page: the query's name, the project, the application.
-      document.title = ['Previous calendar', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+      writeAppTitle(serverTitle('Previous calendar'));
+      // The title Rails rendered for a calendar page, which the head tag above carries in full.
+      document.title = serverTitle('Previous calendar');
 
       mountChrome({ query: SAVED_QUERY });
 
-      // The replaced page's `setFirstPart`: the view's own name takes the first part, and the project and
-      // application parts the server wrote are left exactly as they stood.
-      expect(document.title).toBe(['My calendar', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+      // The view's own name takes the first part, and the project and application parts the layout wrote are
+      // kept exactly as they stood.
+      expect(document.title).toBe(serverTitle('My calendar'));
     });
 
-    it('writes the view and the application name when the title carries neither', () => {
-      writeAppTitle(APP_TITLE);
+    it('writes the same title whatever the page carried before it', () => {
+      writeAppTitle(serverTitle('Previous calendar'));
+      // A title the layout did not write: the head tag, not the document, is what the write reads.
       document.title = 'Something the layout did not write';
 
       mountChrome({ query: SAVED_QUERY });
 
-      expect(document.title).toBe(['My calendar', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+      expect(document.title).toBe(serverTitle('My calendar'));
     });
 
-    it('writes the view\'s title alone on a page that carries no application name', () => {
-      // A page without the layout's head tag has no name to append, and a separator with nothing behind it
-      // would name an application that is not there.
-      document.title = ['Previous calendar', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+    it.each([
+      { label: 'no head tag at all', content: null },
+      { label: 'a head tag with no content', content: '' },
+      { label: 'a head tag whose content carries no separator', content: APP_TITLE },
+    ])('writes the view\'s title alone for $label', ({ content }) => {
+      if (content !== null) {
+        writeAppTitle(content);
+      }
+      document.title = serverTitle('Previous calendar');
 
       mountChrome({ query: SAVED_QUERY });
 
+      // None of these has a part behind the tag's own first, so there is no project-or-application tail to
+      // keep, and a separator with nothing behind it would name a page that is not there.
       expect(document.title).toBe('My calendar');
     });
 
     it('leaves the server\'s title alone until a query document has arrived', () => {
-      writeAppTitle(APP_TITLE);
-      document.title = ['Server rendered', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+      writeAppTitle(serverTitle('Server rendered'));
+      document.title = serverTitle('Server rendered');
 
       const container = mountChrome({ query: undefined });
 
       // A loading page has no name to put there, and the replaced page left the title the server wrote until
       // its query answered. The toolbar still shows the caller's string, so nothing is withheld from the page.
-      expect(document.title).toBe(['Server rendered', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+      expect(document.title).toBe(serverTitle('Server rendered'));
       expect(container.querySelector('.editable-toolbar-title--fixed')?.textContent).toBe('Unnamed calendar');
 
       cleanup();
       mountChrome({ query: SAVED_QUERY });
 
       // ... and once the document is there, the first part is the query's name.
-      expect(document.title).toBe(['My calendar', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+      expect(document.title).toBe(serverTitle('My calendar'));
     });
 
     it('follows the unsaved title of a query the server has not stored', () => {
-      writeAppTitle(APP_TITLE);
-      document.title = ['Server rendered', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+      writeAppTitle(serverTitle('Server rendered'));
+      document.title = serverTitle('Server rendered');
 
       mountChrome({ query: UNSAVED_QUERY });
 
-      expect(document.title).toBe(['Unnamed calendar', 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR));
+      expect(document.title).toBe(serverTitle('Unnamed calendar'));
+    });
+
+    /**
+     * The title Rails rewrites when a work package opens in the split pane beside the page: the work package's
+     * own subject takes the first part, and the view's name the server had put there stays behind it.
+     */
+    function titleWithWorkPackageOpen(titleText:string):string {
+      return [WORK_PACKAGE_TITLE, titleText, 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+    }
+
+    it('restores the view\'s own title when the split pane beside the page is closed', () => {
+      // The head tag the layout wrote for this page carries the view's own name first, with the project and the
+      // application behind it, and it is the title the page loaded with.
+      writeAppTitle(serverTitle('My calendar'));
+      document.title = serverTitle('My calendar');
+
+      mountChrome({ query: SAVED_QUERY });
+      // Opening a work package in the pane Rails renders beside the view names the tab after it without touching
+      // the query or the view's title, which are the only things the mount effect watches.
+      document.title = titleWithWorkPackageOpen('My calendar');
+
+      loadFrame(frameInDocument(SPLIT_VIEW_FRAME_ID));
+
+      // The pane is empty and the tab names the view again: the work package's subject is replaced by the view's
+      // name, and the parts behind it are the layout's own project and application.
+      expect(document.title).toBe(serverTitle('My calendar'));
+    });
+
+    it('restores the view\'s own title on a second open and close of the split pane', () => {
+      writeAppTitle(serverTitle('My calendar'));
+      document.title = serverTitle('My calendar');
+
+      mountChrome({ query: SAVED_QUERY });
+
+      // The first open and the close that restores the title.
+      document.title = titleWithWorkPackageOpen('My calendar');
+      loadFrame(frameInDocument(SPLIT_VIEW_FRAME_ID));
+
+      expect(document.title).toBe(serverTitle('My calendar'));
+
+      // A second open of the same pane writes the work package's subject with no view name anywhere in the
+      // title — the shape the first open does not have. The write reads its tail from the layout's head tag
+      // rather than from what the pane left behind, so the view is named once and the tail is not repeated.
+      document.title = [WORK_PACKAGE_TITLE, 'Demo project', APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+      loadFrame(frameInDocument(SPLIT_VIEW_FRAME_ID));
+
+      expect(document.title).toBe('My calendar | Demo project | OpenProject');
+    });
+
+    it('leaves the work package naming the tab while the split pane still shows it', () => {
+      writeAppTitle(serverTitle('My calendar'));
+      document.title = serverTitle('My calendar');
+
+      mountChrome({ query: SAVED_QUERY });
+
+      const openTitle = titleWithWorkPackageOpen('My calendar');
+
+      document.title = openTitle;
+      // A pane that rendered a work package holds its elements; the reference page lets it name the tab until
+      // the user closes it.
+      loadFrame(frameInDocument(SPLIT_VIEW_FRAME_ID, [document.createElement('div')]));
+
+      expect(document.title).toBe(openTitle);
+    });
+
+    it('ignores a frame load that names another frame, or no frame at all', () => {
+      writeAppTitle(serverTitle('My calendar'));
+      document.title = serverTitle('My calendar');
+
+      mountChrome({ query: SAVED_QUERY });
+
+      const openTitle = titleWithWorkPackageOpen('My calendar');
+
+      document.title = openTitle;
+      loadFrame(frameInDocument('another-frame'));
+
+      // The module side menu and the calendar's own frames load on the same page, and none of them is the pane.
+      expect(document.title).toBe(openTitle);
+
+      // A frame disconnected before its response rendered loses the event's target, and Turbo dispatches on the
+      // document element instead; nothing there names the pane that loaded.
+      loadFrame(document.documentElement);
+
+      expect(document.title).toBe(openTitle);
+    });
+
+    it('removes the frame listener it added, with the very function it added', () => {
+      const addSpy = vi.spyOn(document, 'addEventListener');
+      const removeSpy = vi.spyOn(document, 'removeEventListener');
+
+      writeAppTitle(serverTitle('My calendar'));
+      document.title = serverTitle('My calendar');
+
+      mountChrome({ query: SAVED_QUERY });
+
+      const pane = frameInDocument(SPLIT_VIEW_FRAME_ID);
+      const openTitle = titleWithWorkPackageOpen('My calendar');
+
+      document.title = openTitle;
+      cleanup();
+
+      const added = addSpy.mock.calls.find(([type]) => type === SPLIT_VIEW_FRAME_LOAD_EVENT);
+      const removed = removeSpy.mock.calls.find(([type]) => type === SPLIT_VIEW_FRAME_LOAD_EVENT);
+
+      expect(added).toBeDefined();
+      expect(removed?.[1]).toBe(added?.[1]);
+
+      // The listener goes with the component: a pane that closes after the view unmounted writes nothing.
+      loadFrame(pane);
+
+      expect(document.title).toBe(openTitle);
     });
   });
 

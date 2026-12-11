@@ -185,14 +185,25 @@ const CREATED_VIEW_TYPES:[string, string][] = [
 const SELF_REL = 'self';
 
 /**
- * The separator the Rails layout joins the document title's parts with, and the head tag carrying the
- * application's own name (`app/views/layouts/_common_head.html.erb` writes both).
+ * The separator the Rails layout joins the document title's parts with, and the head tag that carries the
+ * whole title it rendered for the page (`app/views/layouts/_common_head.html.erb` writes both).
  *
  * The replaced page read them through `OpTitleService`, which replaced the first part of the title Rails
  * rendered and left the project and application parts where the server put them.
  */
 const TITLE_PARTS_SEPARATOR = ' | ';
 const APP_TITLE_META_SELECTOR = 'meta[name="app_title"]';
+
+/**
+ * The Turbo frame Rails renders the split view and the split create form into, and the event it dispatches
+ * on that frame once a navigation has rendered there.
+ *
+ * Both are named here rather than taken from the calendar's own split-pane refresh, because the chrome is the
+ * shell both planning views mount and may not depend on either view's folder. The frame is the one the page
+ * already hands Turbo when it opens a work package beside the view.
+ */
+const SPLIT_VIEW_FRAME_ID = 'content-bodyRight';
+const SPLIT_VIEW_FRAME_LOAD_EVENT = 'turbo:frame-load';
 
 /** The key the save path reports a failure the user has to read a message for with. */
 const SAVE_FAILURE_KEY = 'js.hal.error.general';
@@ -352,6 +363,35 @@ function filterNameOf(document:unknown):string {
  */
 export function queryTitle(query:HalResourceShape|undefined, fallbackTitle:string):string {
   return isPersistedQuery(query) ? (textField(query, 'name') ?? fallbackTitle) : fallbackTitle;
+}
+
+/**
+ * Make the document title name the view, keeping the project and application parts of the layout's own title.
+ *
+ * The replaced page's `OpTitleService#setFirstPart` (`frontend/src/app/core/html/op-title.service.ts`) replaced
+ * the first part of whatever title the document carried, and it kept the parts behind it. It could, because
+ * the server was the only writer: the title Rails rendered has the view's name first, then the project and the
+ * application, and only that first part changed as the user saved.
+ *
+ * Here the split pane beside the page writes the title as well, putting the work package's subject in the
+ * first part and not always keeping the view's name behind it, so the title a write meets says nothing
+ * reliable about which parts are the view's and which are the tail. The head tag does: the layout
+ * (`app/views/layouts/_common_head.html.erb`) writes the whole title it rendered for the page into
+ * `meta[name="app_title"]` — `page_title(*html_title_parts)` joins the view's name, the project and the
+ * application — and a frame load never rewrites a head tag. So the tail is every part of that content behind
+ * its own first, and the view's title goes in front of it. Reading the tail from the tag rather than from the
+ * current title is what makes the write the same in every state: a guard on what the document happens to
+ * carry lands on the tag's whole content as the tail once a pane has taken the view's name out of the title,
+ * which names the view twice on the next write.
+ *
+ * A page that carries no tag, an empty one, and one whose content holds no separator all have no tail to keep:
+ * the view's title stands alone rather than before a separator with nothing behind it.
+ */
+function writeDocumentTitle(titleText:string):void {
+  const appTitle = document.querySelector<HTMLMetaElement>(APP_TITLE_META_SELECTOR)?.content ?? '';
+  const tail = appTitle.split(TITLE_PARTS_SEPARATOR).slice(1);
+
+  document.title = [titleText, ...tail].join(TITLE_PARTS_SEPARATOR);
 }
 
 /**
@@ -549,44 +589,58 @@ export function PageChrome({
   // page's own title as the replaced shell did. It is derived here rather than passed in, so a view
   // renders it without telling the chrome anything the chrome cannot read for itself.
   const sectionKey = sectionKeyOf(readUrlState(), query);
+  // The name the document title is to carry, or nothing while the page has no query document to name it by.
+  const assertedTitle = query === undefined ? null : titleText;
 
   /**
    * Make the document title name the view, in the one place the layout wrote it.
    *
-   * This is the replaced page's `OpTitleService#setFirstPart`: the title Rails rendered has the view's name
-   * first, then the project and the application, and only that first part changes as the user saves. A
-   * title carrying neither the application's name nor the separator was not written by that layout, so the
-   * two parts are written instead of somebody else's title being edited. A page with no application-name tag
-   * has no name to append and gets the view's title alone rather than a separator with nothing behind it.
-   *
+   * This is the job of the replaced page's `OpTitleService#setFirstPart`, which `writeDocumentTitle` performs.
    * Nothing happens before the query has answered: a loading page has no name to show, and the replaced page
-   * left the server's title in place until its query arrived. The effect is what keeps the title in step with
-   * a save, which the server-rendered title alone never did (QAF-10).
+   * left the server's title in place until its query arrived. The effect is what keeps the title in step with a
+   * save, which the server-rendered title alone never did (QAF-10).
+   *
+   * The split pane beside the page is why the title is asserted a second time, on the frame's own load. Rails
+   * renders that pane into the `content-bodyRight` frame, and the work package it shows names itself in the
+   * first part of the title, so opening one renames the browser tab without touching either the query or the
+   * view's title — the two things the effect above watches. Closing the pane empties the frame and writes
+   * nothing back, so without the handler the tab keeps naming a work package the page no longer shows, which
+   * the replaced page avoided by re-asserting its own name when its query reloaded. A pane that still holds a
+   * work package is left alone: the tab names it until the user closes it, exactly as the reference page does.
    */
   useEffect(() => {
-    if (query === undefined) {
+    if (assertedTitle === null) {
       return;
     }
 
-    const appTitle = document.querySelector<HTMLMetaElement>(APP_TITLE_META_SELECTOR)?.content ?? '';
+    writeDocumentTitle(assertedTitle);
+  }, [assertedTitle]);
 
-    if (appTitle === '') {
-      document.title = titleText;
+  useEffect(() => {
+    const handleFrameLoad = (event:Event):void => {
+      const frame = event.target;
 
-      return;
-    }
+      // Turbo dispatches on the document element when a frame was disconnected before its response rendered,
+      // which names no pane at all, and every other frame on the page is Rails' business rather than the title's.
+      if (!(frame instanceof HTMLElement) || frame.id !== SPLIT_VIEW_FRAME_ID) {
+        return;
+      }
 
-    if (document.title.includes(appTitle) && document.title.includes(TITLE_PARTS_SEPARATOR)) {
-      const parts = document.title.split(TITLE_PARTS_SEPARATOR);
+      // A frame that carries elements is a pane showing a work package, and an unanswered query has no name to
+      // assert yet: only the empty render that closes the pane restores the view's own title.
+      if (frame.childElementCount !== 0 || assertedTitle === null) {
+        return;
+      }
 
-      parts[0] = titleText;
-      document.title = parts.join(TITLE_PARTS_SEPARATOR);
+      writeDocumentTitle(assertedTitle);
+    };
 
-      return;
-    }
+    document.addEventListener(SPLIT_VIEW_FRAME_LOAD_EVENT, handleFrameLoad);
 
-    document.title = [titleText, appTitle].join(TITLE_PARTS_SEPARATOR);
-  }, [query, titleText]);
+    return () => {
+      document.removeEventListener(SPLIT_VIEW_FRAME_LOAD_EVENT, handleFrameLoad);
+    };
+  }, [assertedTitle]);
 
   const reportHeldFilters = useCallback((names:string[]|null):void => {
     setHeldFilters(names);

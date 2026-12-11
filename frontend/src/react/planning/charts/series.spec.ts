@@ -44,6 +44,7 @@ import {
   NON_WORKING_KEY,
   NonWorkingKey,
   SERIES_DEFAULTS,
+  SINGLE_POINT_RADIUS,
   SWATCH_WIDTH,
   SeriesChartData,
   SeriesStyle,
@@ -275,6 +276,26 @@ describe('chartedRange', () => {
 
     expect(chartedRange(data)).toEqual({ min: Date.parse(RANGE.from), max: Date.parse(RANGE.to) });
   });
+
+  // A window collapsed onto a single instant -- the window a payload of one sample is charted over --
+  // leaves the axis one tick to place, which chart.js draws on the plot's right edge with no label
+  // above a point nothing can reach. Half a step to either side brings both inside the plot, and the
+  // step is the payload's own, so the widening is an hour wide for an hourly payload and a day wide
+  // for a daily one.
+  it.each<[string, 'day'|'hour', number]>([
+    ['an hourly payload', 'hour', 30 * 60 * 1000],
+    ['a daily payload', 'day', 12 * 60 * 60 * 1000],
+  ])('widens a window that collapses onto one instant by half a step each side for %s', (_name, step, halfStep) => {
+    const instant = '2026-10-14T09:00:00.000Z';
+    const data = parseSeriesChartData<SeriesKey>(JSON.stringify({
+      step,
+      range: { from: instant, to: instant },
+      series: [{ id: 'created', label: 'Created', data: [point(instant, 7)] }],
+      nonWorkingIntervals: [],
+    }));
+
+    expect(chartedRange(data)).toEqual({ min: Date.parse(instant) - halfStep, max: Date.parse(instant) + halfStep });
+  });
 });
 
 describe('yAxisMaximum', () => {
@@ -310,8 +331,23 @@ describe('buildDatasets', () => {
     style:Record<SeriesKey|NonWorkingKey, SeriesStyle<SeriesKey>> = SERIES_STYLE,
   ) => buildDatasets(seriesFor(parsed<SeriesKey>(series, nonWorkingIntervals)), style);
 
+  // Two points a series, which is where a line has something to draw between: the line is the
+  // drawing, so the points themselves stay unpainted. A series of one point is the case below.
+  const severalPoints = () => [
+    {
+      id: 'created',
+      label: 'Created',
+      data: [point('2026-10-12T09:00:00.000Z', 2), point('2026-10-13T09:00:00.000Z', 3)],
+    },
+    {
+      id: 'resolved',
+      label: 'Resolved',
+      data: [point('2026-10-12T09:00:00.000Z', 1), point('2026-10-13T09:00:00.000Z', 2)],
+    },
+  ];
+
   it('draws no points, keeps them findable, and leaves a line unfilled unless its style says so', () => {
-    const [created, resolved] = datasetsOf(bothSeries());
+    const [created, resolved] = datasetsOf(severalPoints());
 
     [created, resolved].forEach((dataset) => {
       expect(dataset.pointRadius).toBe(SERIES_DEFAULTS.pointRadius);
@@ -319,6 +355,15 @@ describe('buildDatasets', () => {
     });
     expect(resolved.fill).toBe(SERIES_DEFAULTS.fill);
     expect(SERIES_DEFAULTS).toEqual({ pointRadius: 0, pointHitRadius: 8, fill: false });
+  });
+
+  // A lone sample is the whole of a series, and a radius of zero would leave the plot empty: the
+  // single point is drawn instead, which is what makes the one value a payload holds visible.
+  it('draws the point of a series holding a single sample', () => {
+    const [created] = datasetsOf([{ id: 'created', label: 'Created', data: [point('2026-10-12T09:00:00.000Z', 7)] }]);
+
+    expect(SINGLE_POINT_RADIUS).toBe(3);
+    expect(created.pointRadius).toBe(SINGLE_POINT_RADIUS);
   });
 
   // The payload drops a series that has no points, so styling by dataset position would colour the
@@ -670,6 +715,12 @@ describe('tooltipLabel', () => {
   it('names no series when the dataset carries no label', () => {
     expect(tooltipLabel(item(8))).toBe(': 8');
   });
+
+  // A payload may serve a zero as -0, which is the zero an arithmetic step left behind rather than a
+  // value below it: a reader is told "0" and not "-0", in the sentence of a tooltip as in the summary.
+  it('reads a negative zero as the zero it is equal to', () => {
+    expect(tooltipLabel(item(-0, 'Guideline'))).toBe('Guideline: 0');
+  });
 });
 
 describe('defaultTooltipTitle', () => {
@@ -844,6 +895,11 @@ describe('formatValue', () => {
 
   it('reads the number the way the given locale does', () => {
     expect(formatValue(5.256, 'de')).toBe('5,26');
+  });
+
+  // The value a payload serves as -0 is the zero it compares equal to, so the spoken summary says "0".
+  it('reads a negative zero as zero', () => {
+    expect(formatValue(-0, 'en')).toBe('0');
   });
 });
 

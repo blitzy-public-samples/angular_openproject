@@ -249,6 +249,17 @@ function groupOf(container:HTMLElement):HTMLElement {
   return group;
 }
 
+/** The region the controls announce a press through, which is the only one they render. */
+function regionOf(container:HTMLElement):HTMLElement {
+  const region = container.querySelector<HTMLElement>('[role="status"]');
+
+  if (region === null) {
+    throw new Error('the controls rendered no live region');
+  }
+
+  return region;
+}
+
 function buttonNamed(container:HTMLElement, name:string):HTMLElement {
   return within(container).getByRole('button', { name });
 }
@@ -417,6 +428,55 @@ describe('a chart\'s legend as buttons', () => {
     pressButtonWith(button, ' ');
     expect(toggle).toHaveBeenCalledTimes(2);
   });
+
+  // A press changes the drawing, and a drawing that changed in silence is a change a reader who
+  // cannot see the canvas never learns of. The region names the series still drawn, so leaving one
+  // out of the words is what reports the press; the words themselves are the payload's own labels,
+  // which is what keeps this addition free of a translation key of its own.
+  it('names the series still drawn in a live region, so a press on a control is announced', () => {
+    const shown = (label:string) => ({ label, shown: true, toggle: vi.fn() });
+    const { container, rerender } = renderControls(toggles());
+    const region = regionOf(container);
+
+    expect(region).toHaveAttribute('role', 'status');
+    expect(region).toHaveAttribute('aria-live', 'polite');
+    expect(region).toHaveClass('sr-only');
+    // Only the series the drawing shows: the guideline is switched off in this legend.
+    expect(region.textContent).toBe(REMAINING);
+
+    // The region is the group's own child and while the group rests it is the group's whole text, so
+    // it is reached and read whether or not a control of the group holds the focus -- a region
+    // inserted at the moment its words change would not be announced at all.
+    const restingRegion = regionOf(groupOf(container));
+
+    expect(restingRegion).toBe(region);
+
+    focusOn(buttonNamed(container, REMAINING));
+    expect(regionOf(container)).toBe(region);
+
+    rerender(createElement(ControlsProbe, {
+      label: CHART_LABEL,
+      toggles: [shown(REMAINING), shown(GUIDELINE)],
+    }));
+    expect(regionOf(container).textContent).toBe(`${REMAINING} / ${GUIDELINE}`);
+
+    rerender(createElement(ControlsProbe, {
+      label: CHART_LABEL,
+      toggles: [shown(REMAINING), { label: GUIDELINE, shown: false, toggle: vi.fn() }],
+    }));
+    expect(regionOf(container).textContent).toBe(REMAINING);
+
+    // Nothing drawn is nothing to report, rather than a region left naming a series that went.
+    rerender(createElement(ControlsProbe, {
+      label: CHART_LABEL,
+      toggles: [
+        { label: REMAINING, shown: false, toggle: vi.fn() },
+        { label: GUIDELINE, shown: false, toggle: vi.fn() },
+      ],
+    }));
+    expect(regionOf(container).textContent).toBe('');
+  });
+
 });
 
 describe('the points the keys walk', () => {
@@ -514,6 +574,30 @@ describe('the points the keys walk', () => {
     // is drawn inside.
     expect(press(canvas, 'Escape')).toBe(false);
   });
+
+  // Tabbing out of the drawing is the other way a tooltip is left behind: the point the reader walked
+  // to belongs to a canvas that no longer holds the focus, so the drawing goes back to what it shows
+  // when nothing is being read rather than keeping a value over the plot.
+  it('puts the tooltip away when the focus leaves the canvas', () => {
+    const { chart, canvas } = mountBurndown();
+
+    press(canvas, 'ArrowRight');
+    expect(activePointsOf(chart)).toEqual([{ datasetIndex: 0, index: 0 }, { datasetIndex: 1, index: 0 }]);
+
+    fireEvent.blur(canvas);
+
+    expect(activePointsOf(chart)).toEqual([]);
+  });
+
+  it('takes the blur of a canvas no chart was ever attached to', () => {
+    const { container } = render(createElement(UnattachedProbe));
+    const canvas = canvasOf(container);
+
+    // The canvas stands on the page before its chart is drawn and again once the chart is released,
+    // and a focus leaving it then has nothing to put away.
+    expect(() => fireEvent.blur(canvas)).not.toThrow();
+  });
+
 
   it('takes no key when no chart is attached to the canvas', () => {
     const { container } = render(createElement(UnattachedProbe));

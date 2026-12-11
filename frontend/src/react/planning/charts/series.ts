@@ -285,13 +285,32 @@ export function seriesHasData<Key extends string>(series:ChartSeries<Key|NonWork
   return series.some((entry) => entry.data.length > 0);
 }
 
+// Half of one tick of the axis, in the step the payload is sampled at: the room a collapsed window is
+// widened by, so that the one sample it holds sits mid-plot rather than on its right edge.
+const HALF_STEP_MS:Record<ChartStep, number> = {
+  hour: 30 * 60 * 1000,
+  day: 12 * 60 * 60 * 1000,
+};
+
 // The window the server charted, which the series need not fill: the burndown's guideline reaches
 // the planned finish while counts stop at the present moment. Taken from the data instead, two
 // charts of the same sprint would span different intervals.
 export function chartedRange<Key extends string>(data:SeriesChartData<Key>):{ min:number, max:number } {
   const { from, to } = data.range;
+  const min = Date.parse(from);
+  const max = Date.parse(to);
 
-  return { min: Date.parse(from), max: Date.parse(to) };
+  if (max > min) {
+    return { min, max };
+  }
+
+  // A window the server charted from an instant to the same instant -- a payload carrying a single
+  // sample -- gives the axis one tick to place, which chart.js draws on the plot's edge with no label
+  // and above no visible point. Half a step to either side puts that one sample, and the tick naming
+  // it, inside the plot; a window of any width at all is left exactly as the server charted it.
+  const halfStep = HALF_STEP_MS[data.step];
+
+  return { min: min - halfStep, max: max + halfStep };
 }
 
 export function yAxisMaximum<Key extends string>(series:ChartSeries<Key|NonWorkingKey>[]):number|undefined {
@@ -303,6 +322,11 @@ export function yAxisMaximum<Key extends string>(series:ChartSeries<Key|NonWorki
 
   return values.length === 0 ? undefined : Math.max(...values) * Y_AXIS_HEADROOM;
 }
+
+// A lone sample is the whole of what a series has to show: there is no segment to draw through it,
+// so a radius of zero would paint nothing at all and leave the plot empty. Such a point is drawn,
+// while a series of two points or more keeps the radius its style gives it and is read from its line.
+export const SINGLE_POINT_RADIUS = 3;
 
 // Everything the style holds but the swatch, which belongs to the legend, is already a dataset
 // property under its own name. The colors are the style's own thunk, called here rather than at
@@ -317,7 +341,7 @@ export function buildDatasets<Key extends string>(
     } = style[entry.id];
     const datasetColor = color?.();
 
-    return {
+    const built:ChartDataset<'line', SeriesPoint[]> = {
       label: entry.label,
       data: entry.data,
       ...SERIES_DEFAULTS,
@@ -326,6 +350,10 @@ export function buildDatasets<Key extends string>(
       borderColor: datasetColor?.border,
       backgroundColor: datasetColor?.background,
     };
+
+    return entry.data.length === 1 && built.pointRadius === 0
+      ? { ...built, pointRadius: SINGLE_POINT_RADIUS }
+      : built;
   });
 }
 
@@ -495,12 +523,37 @@ export function datasetRank<Key extends string>(
   return rank === -1 ? readingOrder.length : rank;
 }
 
+// The same series in that reading order, for a caller that needs the list rather than one rank: the
+// controls standing beside a canvas are the legend's entries as buttons, so their sequence has to be
+// the legend's sequence -- a reader tabbing through them would otherwise toggle the series in an order
+// the drawing does not show. It is stated through `datasetRank` rather than as a second sort order, so
+// the legend, the tooltip and the controls cannot drift apart. The sort is stable: the order the
+// series are passed in is kept between two of equal rank, and a series no style declares sinks to the
+// end rather than to the front.
+export function seriesInReadingOrder<Key extends string>(
+  series:ChartSeries<Key|NonWorkingKey>[],
+  style:Record<Key|NonWorkingKey, SeriesStyle<Key>>,
+):ChartSeries<Key|NonWorkingKey>[] {
+  return series
+    .map((entry, index) => ({ entry, rank: datasetRank(series, style, index), index }))
+    .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+    .map(({ entry }) => entry);
+}
+
 export function tooltipLabel(item:TooltipItem<'line'>):string {
   // Values divided across working days carry a fraction; counts and story points do not, and are
   // left as they are.
-  const value = (item.parsed.y ?? 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+  const value = magnitudeOf(item.parsed.y ?? 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
 
   return `${item.dataset.label ?? ''}: ${value}`;
+}
+
+// A payload can serve a value as -0, which is the zero a subtraction left behind rather than a
+// number below it: `-0 === 0`, and only the formatter can tell them apart. Every reading of a value
+// -- the numbers a tooltip and the spoken summary spell -- goes through here, so a zero reads as
+// "0" wherever it is reported and no magnitude is changed on the way.
+function magnitudeOf(value:number):number {
+  return value === 0 ? 0 : value;
 }
 
 export function defaultTooltipTitle(
@@ -583,7 +636,7 @@ export function spokenSummary(
 }
 
 export function formatValue(value:number, locale:string):string {
-  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value);
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(magnitudeOf(value));
 }
 
 // The one definition of it stays in the leaf module the axes are drawn from; it is re-exported here

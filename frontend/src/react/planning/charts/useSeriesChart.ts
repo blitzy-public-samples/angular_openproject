@@ -46,11 +46,12 @@ import moment from 'moment-timezone';
 import 'chartjs-adapter-luxon';
 import { useEffect, useMemo, useRef } from 'react';
 import { NonWorkingDaysPlugin } from './plugins/nonWorkingDays';
+import { LegendTouchTargetsPlugin } from './plugins/legendTouchTargets';
 import { ChartStep, instantFormatter } from './options.timeChart';
 import {
   ChartSeries, NonWorkingKey, SeriesChartData, SeriesPoint, SeriesStyle, Translator,
   buildDatasets, buildLineChartOptions, defaultTooltipTitle, parseSeriesChartData, seriesHasData,
-  seriesWithNonWorkingDays,
+  seriesInReadingOrder, seriesWithNonWorkingDays,
 } from './series';
 import { usePageContext } from '../context/pageContext';
 import { useI18n } from '../i18n/useI18n';
@@ -60,9 +61,10 @@ import { useI18n } from '../i18n/useI18n';
 // importing this hook cannot take the axes without it.
 //
 // The controllers, the elements and the scales are registered here too, alongside the plugin that
-// paints the non-working days behind the lines: restating an id chart.js already holds is a no-op,
-// but no other module of these charts registers them, so this is the one place that does.
-Chart.register(...registerables, NonWorkingDaysPlugin);
+// paints the non-working days behind the lines and the one that widens the legend's hit boxes to a
+// size a pointer can be aimed at: restating an id chart.js already holds is a no-op, but no other
+// module of these charts registers them, so this is the one place that does.
+Chart.register(...registerables, NonWorkingDaysPlugin, LegendTouchTargetsPlugin);
 
 // The one string this hook reads: the non-working days join the series as a stand-in whose only
 // property is its label in the legend, and the legend is the reader's language, not the payload's.
@@ -249,13 +251,17 @@ export interface UseSeriesChartResult<Key extends string = string> {
   step:ChartStep|null;
   /**
    * The entries the chart's legend draws, in the order it reads them: the id and the label of every
-   * dataset the chart builds, the stand-in for the non-working days among them where the payload
+   * series the chart draws, the stand-in for the non-working days among them where the payload
    * carries intervals.
    *
    * It is what a chart names itself by -- a chart drawing created against resolved is named for
    * those two entries, read off the payload rather than chosen here -- and what a control standing
    * beside the canvas toggles, each entry being one line a reader may switch off. Empty for a
    * payload that cannot be parsed, which has no series to be named after.
+   *
+   * This is the legend's order, which follows the series styles and not the payload: the datasets a
+   * chart hands chart.js stay in the payload's order, because a dataset's index among them is what a
+   * legend click resolves.
    */
   legendEntries:{ id:Key|NonWorkingKey; label:string }[];
   description:string;
@@ -341,11 +347,14 @@ export function useSeriesChart<Key extends string>({
 
   // The entries the legend draws, read off the drawn series rather than off the parse: the stand-in
   // for the non-working days is one of them here, because a chart names itself and offers its controls
-  // from what the reader sees in the legend. The series are built in the order the datasets are, so the
-  // entries and the datasets stay in step.
+  // from what the reader sees in the legend. They are in the legend's own reading order, not the
+  // payload's, because a control standing beside the canvas is a legend entry as a button: a control's
+  // sequence has to be the legend's sequence, or a reader tabbing through the controls toggles the
+  // series in an order the drawing never shows. The datasets themselves keep the payload's order,
+  // because a dataset's index among them is what a legend click resolves.
   const legendEntries = useMemo<{ id:Key|NonWorkingKey; label:string }[]>(
-    () => series.map((entry) => ({ id: entry.id, label: entry.label })),
-    [series],
+    () => seriesInReadingOrder(series, seriesStyle).map((entry) => ({ id: entry.id, label: entry.label })),
+    [series, seriesStyle],
   );
 
   // The datasets are the ones the style builds, with the visibility a reader set stated on every one of
@@ -397,12 +406,28 @@ export function useSeriesChart<Key extends string>({
     });
   }, [parsed, series, seriesStyle, yAxisTitle, interaction, zone, formatter, titleFrom, onToggleSeries]);
 
+  // The series the drawing shows, which is what the spoken description speaks for. A series a reader
+  // switched off is still in the payload and so still in `series`, so the description is derived from
+  // these instead: the description is the chart's accessibility contract, and it must name what is
+  // drawn rather than what the payload carries, or the canvas goes on announcing a line the reader
+  // has just hidden.
+  const drawnSeries = useMemo(
+    () => series.filter((entry) => hiddenSeries?.has(entry.id) !== true),
+    [series, hiddenSeries],
+  );
+
   // The zone the axis placed the points in is the one the summary is keyed to, handed on rather
   // than left to the chart to re-derive: a chart that guessed another zone would announce days the
   // axis does not draw them under.
+  //
+  // Nothing drawn is nothing to say: a chart whose drawn series hold no point describes itself with
+  // no words at all rather than with a summary of nothing, which would read as a day the chart does
+  // not draw.
   const description = useMemo(
-    () => (parsed === null || describe === undefined ? '' : describe(series, t, formatLocale, zone)),
-    [parsed, describe, series, t, formatLocale, zone],
+    () => (parsed === null || describe === undefined || !seriesHasData(drawnSeries)
+      ? ''
+      : describe(drawnSeries, t, formatLocale, zone)),
+    [parsed, describe, drawnSeries, t, formatLocale, zone],
   );
 
   // Settled once per mount rather than derived through a memo: React documents a memo's cache as

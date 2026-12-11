@@ -264,6 +264,10 @@ export function BurndownChart({ chartData, dateFormat, timeFormat }:BurndownChar
           // the canvas falls back to and what `aria-describedby` names. It is not drawn: a canvas
           // with content is what replaces it.
           fallbackContent={<span id={descriptionId}>{description}</span>}
+          // The canvas fills the box `op-sprint-chart--canvas` has already sized, so the first painted
+          // frame draws in the widget's own box instead of in the 300 by 150 canvas the browser gives
+          // one that carries no size. `maintainAspectRatio: false` leaves the drawing itself as it was.
+          style={{ width: '100%', height: '100%', display: 'block' }}
         />
       </div>
       {/* Beside the sizer rather than inside it, so that the controls are the chart's neighbours and

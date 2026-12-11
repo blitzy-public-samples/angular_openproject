@@ -76,8 +76,9 @@ const CSRF_TOKEN = 'test-csrf-token';
 const CSRF_META_SELECTOR = 'meta[name="csrf-token"]';
 
 /**
- * The document title as the Rails layout renders it: the parts it joins, and the application name it reads
- * from `meta[name="app_title"]`. The page replaces the first part and leaves the rest as the server wrote it.
+ * The document title as the Rails layout renders it: the parts it joins, and the whole title it writes into
+ * `meta[name="app_title"]` (`page_title` joins the view's name, the project and the application). The page
+ * replaces the first part and keeps every part behind it.
  */
 const APP_TITLE = 'OpenProject';
 const TITLE_PARTS_SEPARATOR = ' | ';
@@ -636,12 +637,18 @@ function stubApi(options?:{
  * page reaching the area and about the frame a failed load leaves, not about what the area draws, which
  * its own spec covers.
  */
-function stubCalendarApi(options?:{ queryStatus?:number; queryDocument?:unknown }):void {
+function stubCalendarApi(options?:{
+  queryStatus?:number;
+  queryDocument?:unknown;
+  /** Answers the query load itself, so a case can hold the document back and watch what the page does. */
+  queryResponder?:() => Promise<Response>;
+}):void {
   requests = [];
   queryLoads = 0;
 
   const status = options?.queryStatus ?? 200;
   const document = options?.queryDocument ?? QUERY_DOCUMENT;
+  const queryResponder = options?.queryResponder;
 
   const fetchMock = vi.fn((input:unknown):Promise<Response> => {
     const url = urlOf(input);
@@ -658,7 +665,9 @@ function stubCalendarApi(options?:{ queryStatus?:number; queryDocument?:unknown 
       case WORK_PACKAGES_PATH:
         return Promise.resolve(jsonResponse(200, collection([])));
       case QUERY_REQUEST_PREFIX:
-        return Promise.resolve(jsonResponse(status, document));
+        return queryResponder === undefined
+          ? Promise.resolve(jsonResponse(status, document))
+          : queryResponder();
       // The form the filter panel reads the filters it may add from. The chrome mounts on every case, so
       // this one is reached even where the panel is not opened.
       case QUERY_FORM_PATH:
@@ -812,20 +821,20 @@ describe('CalendarView', () => {
     csrfMeta.content = CSRF_TOKEN;
     document.head.append(csrfMeta);
 
-    // The layout's application-name tag, without which the page has no title parts to keep, and the title
-    // the case starts from, which the page rewrites.
+    // The layout's title tag, which carries the whole title it rendered, and the title the case starts from,
+    // which the page rewrites.
     document.querySelectorAll(APP_TITLE_META_SELECTOR).forEach((meta) => meta.remove());
 
     appTitleMeta = document.createElement('meta');
     appTitleMeta.name = 'app_title';
-    appTitleMeta.content = APP_TITLE;
+    appTitleMeta.content = [SERVER_RENDERED_TITLE, PROJECT_NAME, APP_TITLE].join(TITLE_PARTS_SEPARATOR);
     document.head.append(appTitleMeta);
 
     documentTitleBefore = document.title;
 
     // The title the Rails layout renders for a planning page: the view's name, the project, the application.
     // It names a view the page is not showing, so a case that reads the title proves the page wrote it.
-    document.title = [SERVER_RENDERED_TITLE, PROJECT_NAME, APP_TITLE].join(TITLE_PARTS_SEPARATOR);
+    document.title = appTitleMeta.content;
 
     tMock.mockReset();
     tMock.mockImplementation(translationOf);
@@ -1183,6 +1192,87 @@ describe('CalendarView', () => {
       );
 
       expect(container.querySelector(STUB_AREA_SELECTOR)).toBeNull();
+    });
+
+    it('reads no meeting for the calendar page, as the page it replaces did', async () => {
+      goTo(calendarUrlWithProps());
+      stubCalendarApi();
+
+      const container = renderCalendar();
+
+      await waitUntil(
+        () => requests.some((url) => pathnameOf(url) === WORK_PACKAGES_PATH),
+        'the window read',
+      );
+
+      // The page mounted the replaced calendar without its `showMeetings` input, which defaulted to false, so
+      // it asked the API for no meeting and drew none (`wp-calendar.component.ts:130,187-189`). This page
+      // passes the area nothing that would turn the switch on, so neither request nor event appears.
+      expect(requests.filter((url) => pathnameOf(url) === MEETINGS_PATH)).toEqual([]);
+      expect(container.querySelectorAll('.op-wp-calendar--meeting-resource')).toHaveLength(0);
+    });
+
+    it('reads the window once, with the settings of the query the page names', async () => {
+      const query = deferred();
+      goTo(CALENDAR_PATH);
+      stubCalendarApi({ queryResponder: () => query.promise });
+
+      const container = renderCalendar();
+
+      await waitUntil(() => container.querySelector(CALENDAR_FRAME_SELECTOR) !== null, 'the calendar frame');
+
+      // The grid is up before the query has answered, and no window is asked for in that time: a request made
+      // now would carry the default settings, and the query's own would supersede it over the whole
+      // collection. That superseded pair is the `ERR_ABORTED` request this case is about.
+      expect(requests.filter((url) => pathnameOf(url) === WORK_PACKAGES_PATH)).toEqual([]);
+
+      query.release(jsonResponse(200, QUERY_WITH_SETTINGS));
+
+      await waitUntil(
+        () => requests.some((url) => pathnameOf(url) === WORK_PACKAGES_PATH),
+        'the window read',
+      );
+
+      const windowReads = requests.filter((url) => pathnameOf(url) === WORK_PACKAGES_PATH);
+
+      expect(windowReads).toHaveLength(1);
+
+      // The stored query's own settings, not the default window a request without them starts from: two
+      // columns, the stored timestamp option, and the stored status filter beside the window on screen.
+      const parameters = new URL(windowReads[0], window.location.origin).searchParams;
+      const filters = JSON.parse(parameters.get('filters') ?? '[]') as Record<string, unknown>[];
+
+      expect(parameters.getAll('columns[]')).toEqual(['id', 'subject']);
+      expect(parameters.get('timestamps')).toBe('P1D');
+      expect(filters.map((filter) => Object.keys(filter)[0])).toEqual(['status', 'datesInterval']);
+    });
+
+    it('tells the area to wait for the settings of a query the page is still reading', async () => {
+      const query = deferred();
+      goTo(CALENDAR_PATH);
+      stubApi({ queryResponder: () => query.promise });
+
+      renderCalendar({ calendar: StubCalendarArea });
+
+      await waitUntil(() => areaProps?.queryPropsPending === true, 'the area told to wait for the settings');
+
+      query.release(jsonResponse(200, QUERY_WITH_SETTINGS));
+
+      await waitUntil(() => areaProps?.queryPropsPending === false, 'the settings the area waited for');
+      expect(areaProps?.queryProps).toEqual(STORED_QUERY_SETTINGS);
+    });
+
+    it('holds no window for a page that names no query', async () => {
+      // Nothing to wait for: such a page has no stored settings, and the default window is what it draws.
+      goTo(CALENDAR_PATH_WITHOUT_QUERY);
+      stubApi();
+
+      renderCalendar({ calendar: StubCalendarArea });
+
+      await waitUntil(() => areaProps !== undefined, 'the calendar area');
+
+      expect(areaProps?.queryProps).toBeUndefined();
+      expect(areaProps?.queryPropsPending).toBe(false);
     });
 
     it('nests the calendar frame in the layout the calendar page stylesheet sizes', async () => {
@@ -1868,6 +1958,46 @@ describe('CalendarView', () => {
         'the placeholder to leave',
       );
       expect(container.querySelectorAll(SKELETON_BOX_SELECTOR)).toHaveLength(0);
+    });
+
+    it('draws the placeholder over the calendar so the grid keeps its place', async () => {
+      const query = deferred();
+
+      stubApi({ queryResponder: () => query.promise });
+
+      const container = renderCalendar({ calendar: StubCalendarArea });
+      const area = requireElement(container.querySelector<HTMLElement>(STUB_AREA_SELECTOR), 'calendar area');
+      const placeholder = requireElement(
+        container.querySelector<HTMLElement>(SKELETON_SELECTOR),
+        'loading placeholder',
+      );
+      const body = area.parentElement;
+
+      // The calendar and its placeholder share one positioned box, and the placeholder is drawn out of
+      // the flow inside it: nothing above the grid gives space back when the placeholder leaves, which is
+      // the shift the page made on its first load (QA7-F6).
+      expect(body).not.toBeNull();
+      expect(body?.style.position).toBe('relative');
+      expect(body?.contains(placeholder)).toBe(true);
+      expect(body?.lastElementChild).toBe(placeholder.parentElement);
+      expect(placeholder.parentElement?.style.position).toBe('absolute');
+      // The overlay leaves the grid beneath it usable: a filter edit reloading the query must not take
+      // the calendar's own pointer surface away (AAP 0.12.2).
+      expect(placeholder.parentElement?.style.pointerEvents).toBe('none');
+
+      query.release(jsonResponse(200, QUERY_DOCUMENT));
+
+      await waitUntil(
+        () => container.querySelector(SKELETON_SELECTOR) === null,
+        'the placeholder to leave',
+      );
+
+      // The placeholder leaving moves nothing: the box the calendar sits in is the same node, with the
+      // same placement, holding the area it held before (AAP 0.12.1).
+      expect(container.querySelector(STUB_AREA_SELECTOR)).toBe(area);
+      expect(area.parentElement).toBe(body);
+      expect(body?.style.position).toBe('relative');
+      expect(body?.style.height).toBe('100%');
     });
   });
 

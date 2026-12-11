@@ -46,9 +46,13 @@ import type { WorkPackageChangeValues } from './useWorkPackageForm';
  * A change is written in an order that is the guarantee. The work package form
  * endpoint projects it first, because that projection is the only place the API
  * states whether the change is acceptable; a refused projection ends the call with
- * nothing written, and an accepted one is patched with the payload the form itself
- * projected, which is what keeps a relation a relation and a date an attribute. A
- * PATCH is therefore never issued for a change the API has already rejected.
+ * nothing written, and an accepted one is patched with the payload the change itself
+ * describes, the projection being the document that decides whether a value travels
+ * as a relation — which is what keeps a relation a relation and a date an attribute.
+ * A PATCH is therefore never issued for a change the API has already rejected. A
+ * projection that states a date other than the one asked for is the schedule the API
+ * accepted the change under, not a refusal of it: whether the change happened is read
+ * off the answer to the patch, which is the work package the server now holds.
  *
  * The cache entry this path owns is written before the server answers and the document it replaced is
  * held until the answer arrives: a failure puts exactly that document back and reports the values the
@@ -79,13 +83,18 @@ const SCHEDULE_ATTRIBUTES:readonly ChangeAttribute[] = ['startDate', 'dueDate', 
 type ChangeAttribute = typeof CHANGE_ATTRIBUTES[number];
 
 /**
- * The sentence a change the API did not apply is reported with.
+ * The header a change the API answered without applying is reported under.
  *
- * The planner already reads this key for a move it will not make, and it is present in the global
- * bundle, so no key is added by this module: a change the server answered without applying is exactly
- * a move the view could not make.
+ * The save path already has a header for "this work package did not save, and here is what": the
+ * values the answer did not carry follow it, so the report names what the server kept instead of what
+ * the user asked for, and says nothing about permissions — a schedule the server derives is a
+ * constraint of its own, never a restriction on the user. The other key this could read,
+ * `js.error.cannot_save_changes_with_message`, wraps a sentence the API sent in that very answer, and a
+ * save the server recorded around a date it derives carries no message of its own; filling its
+ * placeholder would put text of this module's own into a sentence a locale supplies. Both keys are in
+ * the global bundle, so no key is added by this module.
  */
-const NOT_APPLIED_KEY = 'js.team_planner.cannot_drag_here';
+const NOT_APPLIED_KEY = 'js.label_validation_error';
 
 /**
  * A change the work package form refused.
@@ -331,18 +340,12 @@ export function useWorkPackageDateChange(
       throw new WorkPackageValidationError(validationErrors);
     }
 
-    // Patch what the form projected rather than what the cache held, the way the
-    // Angular changeset patches the form's own payload: the projection is the
-    // document the API has just accepted, so the body carries the values it
-    // validated and nothing else.
+    // Patch the values the change asked for, in the body the Angular changeset sent: the form's
+    // projection is the reference that decides whether a value travels as a relation, so the body
+    // carries the change the user made and nothing else. The projection is not the thing that says
+    // whether the change happened — it may state a schedule the server derived, or none of its own for
+    // a work package whose children hold its dates — and the answer to this patch is.
     const projection = extractEmbedded<HalResourceShape>(form, 'payload');
-
-    // A projection that does not carry the change is a refusal too: the form answers
-    // `200` and can still leave a value where it was, and patching after that would
-    // write a change the API has already not applied. The values the caller passed as
-    // `previous` are the baseline: a value the change altered has to be projected as it
-    // was asked for, while one it did not alter may already have been re-derived.
-    throwUnlessApplied(projection, input.changes, input.previous);
 
     const patchBody = buildWorkPackagePayload({ lockVersion, reference: projection, values: input.changes });
     const saved = await apiPatch<HalResourceShape>(workPackagePath(input.workPackageId), patchBody, { signal });
@@ -600,7 +603,7 @@ function fieldErrorsOf(error:DateChangeFailure):HalApiFieldError[] {
  *
  * Neither is written here: a failure the API worded carries its own message, and these stand in for
  * the ones it did not word — the generic internal-error key the Angular notification service uses, and
- * the sentence a change the API answered without applying is reported with.
+ * the header a change the API answered without applying is reported under.
  */
 interface FailureMessages {
   generic:string;
@@ -611,15 +614,15 @@ interface FailureMessages {
  * The message to show for a failure.
  *
  * An API failure carries the API's own text. A refusal carries no single message, so the field
- * messages the form reported stand in for one. A change the API answered without applying keeps the
- * one sentence a refused move is shown with, because the field messages of a save that silently kept
- * the old dates are empty. Anything else falls back to the same internal-error key the Angular
- * notification service uses, so no English text is written into this module and no translation key is
- * added.
+ * messages the form reported stand in for one. A change the API answered without applying is reported
+ * under the save-path header with the values the answer did not carry, because the field messages of a
+ * save that kept the old dates are empty and a permissions restriction is not what happened.
+ * Anything else falls back to the same internal-error key the Angular notification service uses, so no
+ * English text is written into this module and no translation key is added.
  */
 function failureMessage(error:DateChangeFailure, messages:FailureMessages):string {
   if (error instanceof WorkPackageChangeNotAppliedError) {
-    return messages.notApplied;
+    return notAppliedMessageOf(error, messages.notApplied);
   }
 
   if (error instanceof WorkPackageValidationError) {
@@ -631,6 +634,17 @@ function failureMessage(error:DateChangeFailure, messages:FailureMessages):strin
   }
 
   return messageFor(error, messages.generic);
+}
+
+/**
+ * The header a change the API answered without applying is shown under, and what was not applied.
+ *
+ * The values are the ones the answer did not carry, in the order a payload names them: the user is told
+ * which of the fields they changed the server kept as they were. A change no value of which was left
+ * out is reported under the header alone, so the message is never a colon with nothing after it.
+ */
+function notAppliedMessageOf(error:WorkPackageChangeNotAppliedError, header:string):string {
+  return error.attributes.length > 0 ? `${header}\n${error.attributes.join(', ')}` : header;
 }
 
 /** The diagnostic a refusal carries: the messages the form reported. */
@@ -677,8 +691,10 @@ export function unappliedAttributesOf(
 }
 
 /**
- * Fail the change when a document the API answered with does not carry the values it altered.
+ * Fail the change when the work package the API saved does not carry the values it altered.
  *
+ * It is read off the answer to the patch and nowhere earlier: a form projection is the change accepted
+ * under the schedule the server derives, so it states no more than the payload encoding the patch needs.
  * `previous` is the baseline the rule compares against: the values the caller rendered before the
  * gesture, so a value the gesture left where it was may come back re-derived.
  */

@@ -26,7 +26,7 @@
 //++
 
 import {
-  createContext, useCallback, useContext, useMemo, useRef, useState,
+  createContext, useCallback, useContext, useEffect, useMemo, useRef, useState,
 } from 'react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { useI18n } from '../i18n/useI18n';
@@ -90,6 +90,28 @@ const CLOSE_ICON_STYLE:CSSProperties = {
   height: '16px',
 };
 
+/**
+ * How long a success toast stands before it takes itself off the page, the delay the Angular
+ * toaster's `add` passes to its own timer.
+ *
+ * That toaster dismisses a success only when the `autoHidePopups` user preference is on, and its
+ * default is on. The preference is served by `GET /api/v3/configuration`, an endpoint the planning
+ * views' endpoint inventory does not include, so this constant stands in for the preference's
+ * default: auto-hide on, five seconds. A user who turned the preference off therefore still sees a
+ * success dismiss itself here, which is the one difference the port accepts.
+ */
+const AUTO_DISMISS_MS = 5000;
+
+/**
+ * The toast types a new toast takes off the page: the Angular toaster's `removeOnAdd` list.
+ *
+ * Its list also holds `loading`, which the toaster raises while a request runs. This port reports a
+ * request through its outcome alone and never raises one, so the two types here are the ones that
+ * can actually stand. An `info` notice stacks instead of replacing: it reports a standing condition
+ * rather than the outcome of one action, so it has nothing to supersede.
+ */
+const REPLACED_ON_ADD:readonly ToastType[] = ['success', 'error'];
+
 const ToastContext = createContext<ToastApi | null>(null);
 
 /**
@@ -97,16 +119,43 @@ const ToastContext = createContext<ToastApi | null>(null);
  * server-rendered pages already carry, so a feature spec finds a message where it always has.
  *
  * The provider keeps the messages in component state only: nothing is persisted, nothing is
- * logged, and a message cannot outlive the view that reported it.
+ * logged, and a message cannot outlive the view that reported it. A success dismisses itself after
+ * {@link AUTO_DISMISS_MS}, while an error and a notice stay until the user closes them — which is
+ * what the Angular toaster does.
  */
 export function ToastProvider({ children }:ToastProviderProps):ReactElement {
   const { t } = useI18n();
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const nextId = useRef(0);
+  // The pending auto-dismiss of each success toast, held by the id of the toast it removes, so that
+  // whichever of the three paths ends that toast — the timer, the close control or a later push —
+  // clears the same timer.
+  const dismissTimers = useRef(new Map<number, number>());
+
+  // A mount releases every timer it scheduled, so a view that goes away leaves nothing that could
+  // fire into a tree that is no longer mounted.
+  useEffect(() => {
+    const timers = dismissTimers.current;
+
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
+
+  const cancelAutoDismiss = useCallback((id:number):void => {
+    const timer = dismissTimers.current.get(id);
+
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      dismissTimers.current.delete(id);
+    }
+  }, []);
 
   const dismiss = useCallback((id:number):void => {
+    cancelAutoDismiss(id);
     setToasts((current) => current.filter((toast) => toast.id !== id));
-  }, []);
+  }, [cancelAutoDismiss]);
 
   const push = useCallback((message:string, type:ToastType, fieldErrors?:string[]):void => {
     nextId.current += 1;
@@ -116,10 +165,22 @@ export function ToastProvider({ children }:ToastProviderProps):ReactElement {
         id: nextId.current, type, message, fieldErrors,
       };
 
-    // A new toast replaces the standing ones of its own category, as the Angular toaster does,
-    // so a single action can never leave two success banners or two error banners on the page.
-    setToasts((current) => [toast, ...current.filter((existing) => existing.type !== type)]);
-  }, []);
+    // A new toast replaces the standing ones of the categories the Angular toaster clears, rather
+    // than only those of its own type, so a success reports the action that resolved a failure
+    // instead of leaving the failure beneath it. Only a success is ever scheduled, and a new toast
+    // takes every standing success off the page, so every pending timer belongs to a toast this
+    // push removes: they are all cancelled before the next list is set.
+    dismissTimers.current.forEach((timer) => window.clearTimeout(timer));
+    dismissTimers.current.clear();
+
+    setToasts((current) => [toast, ...current.filter((existing) => !REPLACED_ON_ADD.includes(existing.type))]);
+
+    if (type === 'success') {
+      dismissTimers.current.set(toast.id, window.setTimeout(() => {
+        dismiss(toast.id);
+      }, AUTO_DISMISS_MS));
+    }
+  }, [dismiss]);
 
   const show = useCallback((message:string, type:ToastType):void => {
     push(message, type);

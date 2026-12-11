@@ -346,6 +346,21 @@ describe('a payload the chart can draw', () => {
     expect(Chart.getChart(canvasOf(container))).toBeDefined();
   });
 
+  // The size the canvas is given before anything is drawn on it is the box `op-sprint-chart--canvas`
+  // has already sized, which is what the browser paints the first frame in: chart.js writes the pixels
+  // it measures over it, and gives it back when it releases the canvas. Read off the inline style
+  // rather than the computed one, which is the box either way.
+  it('fills the box the widget sized before the chart measures the canvas', () => {
+    const { container } = renderWith(bothSeries());
+    const canvas = canvasOf(container);
+
+    Chart.getChart(canvas)?.destroy();
+
+    expect(canvas.style.width).toBe('100%');
+    expect(canvas.style.height).toBe('100%');
+    expect(canvas.style.display).toBe('block');
+  });
+
   // The payload drops a series that has no points, so styling by dataset position would colour the
   // wrong line as soon as one of them is absent.
   it('styles a series by its id rather than its position', () => {

@@ -405,20 +405,37 @@ describe('the step its payload was sampled at', () => {
 });
 
 // A chart names itself by the entries its legend draws: the payload's own words for its series, in the
-// order it declared them, each paired with the id a control standing beside the canvas toggles.
+// order the legend reads them, which is the order its styles are declared in rather than the order the
+// payload lists them -- each paired with the id a control standing beside the canvas toggles.
 describe('the entries its legend draws', () => {
-  it('pairs each drawn dataset with its id, in the order the legend reads them', () => {
-    const chart = mountChart();
+  it('pairs each drawn series with its id, in the order the legend reads them', () => {
+    // The payload lists its two series the other way round from the styles the legend reads them in,
+    // which is what tells a legend order from a payload order.
+    const chart = mountChart({ chartData: payload([SERIES[1], SERIES[0]], WEEKEND) });
 
-    // The payload's two series first, then the stand-in for the non-working days the payload carries
-    // intervals for -- the same order, and the same labels, as the datasets themselves.
     expect(chart.result().legendEntries).toEqual([
       { id: 'created', label: 'Created' },
       { id: 'resolved', label: 'Resolved' },
       { id: NON_WORKING_KEY, label: NON_WORKING_LABEL },
     ]);
-    expect(chart.result().legendEntries.map((entry) => entry.label))
-      .toEqual(chart.result().data?.datasets.map((dataset) => dataset.label));
+    // The datasets keep the payload's order, because a dataset's index among them is what the legend
+    // click resolves: only the sequence a reader moves through follows the legend.
+    expect(chart.result().data?.datasets.map((dataset) => dataset.label))
+      .toEqual(['Resolved', 'Created', NON_WORKING_LABEL]);
+  });
+
+  it('reads the stand-in for the non-working days where its style puts it rather than last', () => {
+    // The sprint charts declare the stand-in between two of their series, which is where the legend
+    // paints it and therefore where a reader's controls have to reach it.
+    const standInBetween:Record<SeriesKey|NonWorkingKey, SeriesStyle<SeriesKey>> = {
+      resolved: SERIES_STYLE.resolved,
+      [NON_WORKING_KEY]: SERIES_STYLE[NON_WORKING_KEY],
+      created: SERIES_STYLE.created,
+    };
+    const chart = mountChart({ seriesStyle: standInBetween });
+
+    expect(chart.result().legendEntries.map((entry) => entry.id))
+      .toEqual(['resolved', NON_WORKING_KEY, 'created']);
   });
 
   it('leaves the stand-in out when the payload carries no interval to paint', () => {
@@ -765,5 +782,61 @@ describe('the spoken summary', () => {
     // Only a chart that has a summary in mind passes one. Without it the canvas is described by
     // nothing, rather than by a sentence the hook made up on its behalf.
     expect(mountChart().result().description).toBe('');
+  });
+
+  // The description is the chart's accessibility contract, so it names what the drawing shows: a
+  // series the reader switched off is still in the payload and still in the summary it would speak
+  // for, which is what left the canvas announcing a line that had just been hidden.
+  it.each<[string, (SeriesKey|NonWorkingKey)[], (SeriesKey|NonWorkingKey)[], string]>([
+    [
+      'every series of the payload while none is switched off',
+      [],
+      ['created', 'resolved', NON_WORKING_KEY],
+      SPOKEN_SUMMARY,
+    ],
+    [
+      'the series still drawn when one of them is switched off',
+      ['created'],
+      ['resolved', NON_WORKING_KEY],
+      SPOKEN_SUMMARY,
+    ],
+    [
+      'nothing at all when none of the series holding a point is left drawn',
+      ['created', 'resolved'],
+      [],
+      '',
+    ],
+  ])('speaks for %s', (_name, hidden, spoken, expected) => {
+    const described = vi.fn((
+      _series:ChartSeries<SeriesKey|NonWorkingKey>[],
+      _t:Translator,
+      _locale:string,
+      _zone:string,
+    ) => SPOKEN_SUMMARY);
+    const chart = mountChart({ describe: described, hiddenSeries: new Set(hidden) });
+
+    expect(chart.result().description).toBe(expected);
+    expect(described.mock.calls.map(([series]) => series.map((entry) => entry.id)))
+      .toEqual(spoken.length === 0 ? [] : [spoken]);
+  });
+
+  it('speaks again for a series a reader switches off after the summary was first spoken', () => {
+    const described = vi.fn((
+      _series:ChartSeries<SeriesKey|NonWorkingKey>[],
+      _t:Translator,
+      _locale:string,
+      _zone:string,
+    ) => SPOKEN_SUMMARY);
+    const chart = mountChart({ describe: described });
+
+    expect(described.mock.calls.at(-1)?.[0].map((entry) => entry.id))
+      .toEqual(['created', 'resolved', NON_WORKING_KEY]);
+
+    chart.rerender({ describe: described, hiddenSeries: new Set(['created']) });
+
+    // The set is one of the summary's inputs, so the words follow the drawing rather than the
+    // payload the drawing was first built from.
+    expect(described.mock.calls.at(-1)?.[0].map((entry) => entry.id))
+      .toEqual(['resolved', NON_WORKING_KEY]);
   });
 });

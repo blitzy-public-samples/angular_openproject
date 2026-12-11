@@ -113,9 +113,16 @@ const TYPE_ID = '7';
 const OPEN_STATUS_HREF = '/api/v3/statuses/1';
 const CLOSED_STATUS_HREF = '/api/v3/statuses/5';
 
+// The id the card's status pill paints from, read off the status relation's address as the card reads it.
+const OPEN_STATUS_ID = '1';
+
 // The statuses the two classes the cards carry are spelled with.
 const CARD_CLOSED_CLASS = 'op-wp-single-card_closed';
 const CARD_GHOSTED_CLASS = 'op-wp-single-card_ghosted';
+
+// The class of the box a lane header shows while it has no principal to draw. The layout sheet sizes
+// it to the height the settled `.tp-assignee` takes, so the row keeps that height through the read.
+const LANE_PLACEHOLDER_CLASS = 'op-team-planner--assignee-loading-skeleton';
 
 // The two lanes. A principal's own address is what a lane, an event and the filter all identify it by.
 const ADA = '/api/v3/users/7';
@@ -325,14 +332,17 @@ function workPackageDocument(options:{
   update?:boolean;
   /** The type the document names. `null` leaves the relation out, as a document without one has it. */
   typeHref?:string|null;
-  /** The status the document is in. */
-  statusHref?:string;
+  /** The status the document is in. `null` leaves the relation out, as a document without one has it. */
+  statusHref?:string|null;
 } = {}):Record<string, unknown> {
   const links:Record<string, unknown> = {
     self: { href: `/api/v3/work_packages/${options.id ?? WORK_PACKAGE_ID}` },
     project: { href: `/api/v3/projects/${PROJECT_ID}`, title: PROJECT_NAME },
-    status: { href: options.statusHref ?? OPEN_STATUS_HREF, title: 'New' },
   };
+
+  if (options.statusHref !== null) {
+    links.status = { href: options.statusHref ?? OPEN_STATUS_HREF, title: 'New' };
+  }
 
   if (options.typeHref !== null) {
     links.type = { href: options.typeHref ?? DEFAULT_TYPE_HREF, title: 'Task' };
@@ -1265,6 +1275,52 @@ describe('Planner', () => {
       expect(handlers.onRemoveAssignee).toHaveBeenCalledWith(ADA);
     });
 
+    it('keeps the header box in the node FullCalendar measures, and stands a placeholder in for a principal that has not arrived', async () => {
+      stubApi();
+      const { container } = mountView();
+
+      await waitForLoaded(container);
+
+      const labelContent = optionOf<(arg:{ resource:{ id:string } }) => { domNodes:Node[] }>(
+        currentCalendar(),
+        'resourceLabelContent',
+      );
+
+      if (labelContent === undefined) {
+        throw new Error('The calendar registered no resourceLabelContent callback.');
+      }
+
+      // A lane the principals have not answered for yet: the query names the address, and no name has
+      // arrived to draw in it.
+      const unread = '/api/v3/users/99';
+      let headerNode:HTMLElement|null = null;
+      let childrenAtReturn = -1;
+      let placeholderAtReturn = false;
+
+      act(() => {
+        const [node] = labelContent({ resource: { id: unread } }).domNodes as HTMLElement[];
+
+        // Read at the moment the node is handed over, because that is when FullCalendar appends it and
+        // measures the row it sits in: a node that is empty here is a row measured empty, which is the
+        // height the row then keeps while the lane beside it keeps its own.
+        headerNode = node;
+        childrenAtReturn = node.childNodes.length;
+        placeholderAtReturn = node.querySelector(`.${LANE_PLACEHOLDER_CLASS}`) !== null;
+      });
+
+      expect(childrenAtReturn).toBe(1);
+      expect(placeholderAtReturn).toBe(true);
+
+      // What the cell holds once React has drawn the lane's tree: the busy placeholder the replaced
+      // template showed for a lane without a principal, in the box that was reserved for it.
+      const placeholder = requireElement(
+        requireElement(headerNode, 'the lane header node').querySelector<HTMLElement>(`.${LANE_PLACEHOLDER_CLASS}`),
+        'the placeholder a lane without a principal shows',
+      );
+
+      await waitUntil(() => placeholder.getAttribute('aria-busy') === 'true', 'the placeholder the lane draws');
+    });
+
     it('leaves the principal name out of the lane header on a narrow screen, and names a group as one', async () => {
       stubApi();
       const narrow = mountView({ props: { isMobile: true } });
@@ -1517,6 +1573,80 @@ describe('Planner', () => {
 
       // A document that names no type still draws the band; it is simply not painted.
       expect(untyped.firstElementChild?.className).toBe('op-wp-single-card--highlighting');
+    });
+
+    it('draws the status pill in the card grid, and draws only its wrapper when no status is named', async () => {
+      stubApi({
+        workPackages: collection([
+          workPackageDocument({ id: WORK_PACKAGE_ID, subject: WORK_PACKAGE_SUBJECT, assignee: ADA }),
+          workPackageDocument({
+            id: READ_ONLY_WORK_PACKAGE_ID, subject: READ_ONLY_SUBJECT, assignee: GRACE, statusHref: null,
+          }),
+        ]),
+      });
+      const { container } = mountView();
+
+      const card = await cardOf(container, WORK_PACKAGE_SUBJECT);
+      const content = requireElement(
+        card.querySelector<HTMLElement>('.op-wp-single-card--content'),
+        "the card's content",
+      );
+      const baseline = requireElement(
+        content.firstElementChild as HTMLElement|null,
+        "the card's status baseline",
+      );
+
+      // The wrapper holds the grid's first area, before the id and the project's name, where the
+      // replaced card kept it.
+      expect(baseline.className).toBe('op-wp-single-card--content-status-baseline');
+
+      const pill = requireElement(
+        baseline.querySelector<HTMLElement>('[data-test-selector="op-wp-status-button"]'),
+        "the card's status pill",
+      );
+      const button = requireElement(pill.querySelector<HTMLElement>('button'), "the pill's button");
+
+      // The pair the stylesheets turn into the status colour, plus the two classes the button sheet
+      // styles: this is what makes a lane's New, In progress and Scheduled cards tell each other apart
+      // on screen instead of only in the card's title.
+      expect(button.className).toBe(
+        `op-wp-status-button--button button __hl_background __hl_status_${OPEN_STATUS_ID}`,
+      );
+      expect(button.getAttribute('title')).toBe('New');
+      // The key, not a shipped sentence: the translator echoes the key it was asked for.
+      expect(button.getAttribute('aria-label')).toBe('js.label_edit_status');
+      expect(requireElement(
+        button.querySelector<HTMLElement>('.op-wp-status-button--text'),
+        "the pill's label",
+      ).textContent).toBe('New');
+      expect(button.querySelector('.icon-pulldown')).not.toBeNull();
+
+      // A press on the pill asks for the split view the details button asks for — the surface that
+      // carries the status field — and stops there, so the card's own handler does not also run.
+      let pressesSeenByCard = 0;
+      const countPress = ():void => { pressesSeenByCard += 1; };
+
+      card.addEventListener('click', countPress);
+      button.dispatchEvent(new MouseEvent('click', { bubbles:true, cancelable:true }));
+      card.removeEventListener('click', countPress);
+
+      expect(handlers.onOpenWorkPackage).toHaveBeenCalledWith(String(WORK_PACKAGE_ID), 'split');
+      expect(pressesSeenByCard).toBe(0);
+
+      const unstated = await cardOf(container, READ_ONLY_SUBJECT);
+      const unstatedContent = requireElement(
+        unstated.querySelector<HTMLElement>('.op-wp-single-card--content'),
+        'the content of the card without a status',
+      );
+      const unstatedBaseline = requireElement(
+        unstatedContent.firstElementChild as HTMLElement|null,
+        'the status baseline of the card without a status',
+      );
+
+      // The wrapper is drawn either way, as the replaced card always drew it; only the pill is missing.
+      expect(unstatedBaseline.className).toBe('op-wp-single-card--content-status-baseline');
+      expect(unstatedBaseline.querySelector('[data-test-selector="op-wp-status-button"]')).toBeNull();
+      expect(unstatedBaseline.querySelector('button')).toBeNull();
     });
 
     it('marks the card of a work package a closed status closes, and leaves an open one alone', async () => {

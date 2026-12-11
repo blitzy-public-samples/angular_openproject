@@ -38,6 +38,10 @@
 // for it, but it earns a legend entry and a visibility that the default legend toggles, and this
 // plugin follows it through +datasetIndex+. The painting is hand rolled because there is no data
 // for chart.js to draw.
+//
+// The bands are painted behind the datasets, as a background. A chart whose values all sit below zero
+// is the exception: its area fill covers the whole plot, so the bands are painted over that fill
+// instead, once the filling dataset has been drawn.
 
 import {
   Animations, Chart, ChartType, Plugin, Scale,
@@ -129,6 +133,67 @@ function fade(chart:Chart, state:BandsState, opacity:number):void {
   }).update(state, { opacity });
 }
 
+// A chart whose every plotted value is negative puts the zero line at the top of the plot area or
+// above it. The area fill of the series then covers the whole plot, and the bands, painted under the
+// datasets as they are for any other chart, are painted under that fill and cannot be seen. Such a
+// chart paints its bands once the filling dataset has been drawn instead, which puts them above the
+// fill and below the strokes of the datasets drawn after it.
+function fillsThePlot(chart:Chart):boolean {
+  const zero = chart.scales.y?.getPixelForValue(0);
+
+  return zero !== undefined && zero <= chart.chartArea.top;
+}
+
+// The first dataset painting an area of its own, which is what can cover the bands. A chart whose
+// datasets all leave theirs unfilled has nothing for the bands to be hidden under. `fill` is a line
+// dataset's property, and the charts that band are line charts; a dataset of any other type fills
+// nothing, which is what the cast reads it as.
+function fillingDatasetIndex(chart:Chart):number {
+  return (chart.data?.datasets ?? []).findIndex((dataset) => Boolean((dataset as { fill?:unknown }).fill));
+}
+
+// The filling dataset the chart actually draws: a series a reader has switched off from the legend is
+// not painted, so it can neither cover the bands nor be painted over, and the bands wait for the last
+// dataset instead of disappearing with it.
+function drawnFillingDatasetIndex(chart:Chart):number {
+  const index = fillingDatasetIndex(chart);
+
+  return index === -1 || !chart.isDatasetVisible(index) ? -1 : index;
+}
+
+function paintBands(chart:Chart, options:NonWorkingDaysPluginOptions):void {
+  const intervals = options?.intervals ?? [];
+  const scale = chart.scales.x;
+
+  if (intervals.length === 0 || !scale) {
+    return;
+  }
+
+  const opacity = states.get(chart)?.opacity ?? 0;
+
+  if (opacity <= 0) {
+    return;
+  }
+
+  const { ctx, chartArea } = chart;
+
+  ctx.save();
+  ctx.fillStyle = nonWorkingDaysColor();
+  ctx.globalAlpha = opacity;
+
+  const zone = options.zone ?? moment.tz.guess();
+
+  intervals.forEach((interval) => {
+    const band = bandFor(interval, scale, zone);
+
+    if (band) {
+      ctx.fillRect(band.left, chartArea.top, band.width, chartArea.bottom - chartArea.top);
+    }
+  });
+
+  ctx.restore();
+}
+
 export const NonWorkingDaysPlugin:Plugin = {
   id: 'non-working-days',
 
@@ -144,37 +209,29 @@ export const NonWorkingDaysPlugin:Plugin = {
     }
   },
 
+  // The ordinary chart: the bands are the background the datasets are drawn over.
   beforeDatasetsDraw(chart:Chart, _args, options:NonWorkingDaysPluginOptions) {
-    const intervals = options?.intervals ?? [];
-    const scale = chart.scales.x;
-
-    if (intervals.length === 0 || !scale) {
+    if (fillsThePlot(chart)) {
       return;
     }
 
-    const opacity = states.get(chart)?.opacity ?? 0;
+    paintBands(chart, options);
+  },
 
-    if (opacity <= 0) {
-      return;
+  // The negative chart: the bands go over the area fill that would otherwise hide them, and the
+  // datasets drawn after the filling one keep their strokes above them.
+  afterDatasetDraw(chart:Chart, args, options:NonWorkingDaysPluginOptions) {
+    if (fillsThePlot(chart) && args.index === drawnFillingDatasetIndex(chart)) {
+      paintBands(chart, options);
     }
+  },
 
-    const { ctx, chartArea } = chart;
-
-    ctx.save();
-    ctx.fillStyle = nonWorkingDaysColor();
-    ctx.globalAlpha = opacity;
-
-    const zone = options.zone ?? moment.tz.guess();
-
-    intervals.forEach((interval) => {
-      const band = bandFor(interval, scale, zone);
-
-      if (band) {
-        ctx.fillRect(band.left, chartArea.top, band.width, chartArea.bottom - chartArea.top);
-      }
-    });
-
-    ctx.restore();
+  // The same case for a chart that fills nothing, or whose filling series is switched off: there is no
+  // fill to be covered, so the bands are painted once every dataset has been.
+  afterDatasetsDraw(chart:Chart, _args, options:NonWorkingDaysPluginOptions) {
+    if (fillsThePlot(chart) && drawnFillingDatasetIndex(chart) === -1) {
+      paintBands(chart, options);
+    }
   },
 };
 

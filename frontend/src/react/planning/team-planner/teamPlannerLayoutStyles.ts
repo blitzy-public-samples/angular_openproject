@@ -28,12 +28,13 @@
 /**
  * The declarations the replaced Angular sheets made for the Team Planner page, for the host to install.
  *
- * The page layout came from `team-planner.component.sass`, and the work package card it draws from the
- * `wp-single-card` component sheet that one carries. Both are a component's scoped `styleUrls`, so
+ * The page layout came from `team-planner.component.sass`, the work package card it draws from the
+ * `wp-single-card` component sheet that one carries, and the status pill on that card from the
+ * `wp-status-button` sheet the card renders. All three are a component's scoped `styleUrls`, so
  * Angular injects them when it creates that component, and a React mount never creates it: without
  * these rules `.op-team-planner` is a plain block, the timeline is as tall as its content, and the
  * footer that carries the assignee control -- with the drop zone beside it -- falls below the fold.
- * The host supplies them instead, as the exact compiled declarations of those two sheets.
+ * The host supplies them instead, as the exact compiled declarations of those sheets.
  *
  * Every rule is scoped to the `op-react-team-planner-view` element, so the Angular
  * `opce-team-planner-view` component -- still registered, so the page can be moved back by one tag
@@ -57,6 +58,21 @@ export const TEAM_PLANNER_LAYOUT_STYLE_ID = 'op-react-team-planner-view-layout';
  * well, so the box a search in flight shows, the source card of a drag and the results list's styled
  * scroll bar are carried here too. `@include styled-scroll-bar` is expanded into the declarations it
  * compiles to, with its own `$scrollbar-size` (10px) and `$scrollbar-color` (#DDDDDD).
+ *
+ * The card's status pill is the fourth of those sheets (`wp-status-button.component.sass`): its two
+ * `@include text-shortener` expansions are written out as they compile, the one without
+ * `white-space: nowrap` that the button carries and the one with it that the label carries, and its
+ * colour pair stays the design tokens it was written with rather than resolving to literal values.
+ *
+ * Three rules are the port's own rather than the Angular sheets': the lane's height floor, the same
+ * floor on the assignee cell beside it, and the height of the box a lane shows before its principal is
+ * known. FullCalendar sizes each row from the tallest cell it measures, and it measures the two
+ * `.fc-scrollgrid-sync-inner` nodes — the label cushion on the left and the lane's events area on the
+ * right — so a floor declared on the lane's frame alone never reaches the row: the lane grows to it
+ * while the row stays at the label's height, and the label is left in a cell shorter than the lane it
+ * names. The two floors are therefore one number, and the placeholder is as tall as the settled header
+ * (36px, which is what `.tp-assignee` takes at every breakpoint) so a lane's cell holds that height
+ * before the assignees are read.
  */
 export const TEAM_PLANNER_LAYOUT_CSS = `op-react-team-planner-view {
   display: block;
@@ -162,6 +178,13 @@ op-react-team-planner-view .op-team-planner--calendar {
 }
 op-react-team-planner-view .fc-timeline-lane-frame {
   min-height: 88px;
+}
+op-react-team-planner-view .fc-datagrid-body .fc-datagrid-cell-cushion {
+  min-height: 88px;
+}
+op-react-team-planner-view .op-team-planner--assignee-loading-skeleton {
+  height: 36px;
+  overflow: hidden;
 }
 op-react-team-planner-view .op-team-planner--footer {
   display: flex;
@@ -308,6 +331,42 @@ op-react-team-planner-view .op-wp-single-card--content-id {
   grid-area: id;
   color: var(--fgColor-muted);
   font-size: 12px;
+}
+op-react-team-planner-view .op-wp-single-card--content-status-baseline {
+  grid-area: status;
+  margin-right: 5px;
+  max-width: 6.5rem;
+  display: flex;
+}
+op-react-team-planner-view .op-wp-single-card--content-status {
+  overflow: hidden;
+}
+op-react-team-planner-view .op-wp-status-button--button {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  -o-text-overflow: ellipsis;
+  -ms-text-overflow: ellipsis;
+  padding: 5px;
+  margin-bottom: 0;
+  background-color: var(--label-orange-bgColor-active);
+  border: 1px solid var(--label-orange-fgColor-rest);
+  color: var(--body-font-color);
+  max-width: 100%;
+  display: flex;
+}
+op-react-team-planner-view .op-wp-status-button--text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  -o-text-overflow: ellipsis;
+  -ms-text-overflow: ellipsis;
+  white-space: nowrap;
+}
+op-react-team-planner-view .op-wp-status-button_small .op-wp-status-button--button {
+  line-height: 16px;
+  font-size: 12px;
+  height: 16px;
+  padding: 0 5px;
+  margin-right: 0;
 }
 op-react-team-planner-view .op-wp-single-card--content-dates {
   grid-area: dates;

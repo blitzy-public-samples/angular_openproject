@@ -78,6 +78,22 @@ describe('seriesAtX', () => {
     expect(seriesAtX(chart, { x: 25 }).map((item) => item.datasetIndex)).toEqual([1]);
   });
 
+  // A payload carrying one sample per series is a whole chart of one value: the axis has a single
+  // instant to place it at, so there is no interval the cursor can be inside of and the span test
+  // would leave the point a window no wider than itself.
+  it('reports a series holding one point wherever the cursor stands', () => {
+    const chart = {
+      getSortedVisibleDatasetMetas: () => [
+        { index: 0, data: [element(500)] },
+        { index: 1, data: [element(500)] },
+      ],
+    } as unknown as Chart;
+
+    expect(seriesAtX(chart, { x: 0 }).map((item) => item.index)).toEqual([0, 0]);
+    expect(seriesAtX(chart, { x: 500 }).map((item) => item.datasetIndex)).toEqual([0, 1]);
+    expect(seriesAtX(chart, { x: 1000 }).map((item) => item.datasetIndex)).toEqual([0, 1]);
+  });
+
   it('reads a sorted series a few points deep rather than end to end', () => {
     const counted = (x:number) => {
       let reads = 0;

@@ -38,7 +38,7 @@ import { meetingsPath, nonWorkingDaysPath, weekDaysPath, workPackagesPath } from
 import { HalApiError } from '../api/errors';
 import { queryParamsFromProps } from '../query/useQueryProps';
 import type { QueryProps } from '../query/useQueryProps';
-import { QueryProvider, createQueryClient } from '../state/QueryProvider';
+import { QueryProvider, createQueryClient, QUERY_STALE_TIME_MS } from '../state/QueryProvider';
 import type { QueryClient } from '../state/QueryProvider';
 import { BACKGROUND_EVENT_SOURCE, isNonWorkingDayDate } from './calendarOptions';
 import {
@@ -97,6 +97,14 @@ const WORK_PACKAGES_BASE = workPackagesPath(undefined, PROJECT_ID);
 /** Whether an address is a work package collection of the project the page shows. */
 function isWorkPackagesUrl(url:string):boolean {
   return url === WORK_PACKAGES_BASE || url.startsWith(`${WORK_PACKAGES_BASE}?`);
+}
+
+/** The address every meetings request shares, whichever interval it asks about. */
+const MEETINGS_BASE_PATH = meetingsPath({ datesInterval: ['2000-01-01', '2000-01-02'] }).split('?')[0];
+
+/** How many of the requests went to the meetings collection, whatever window they named. */
+function meetingsRequests(urls:string[]):number {
+  return urls.filter((url) => url === MEETINGS_BASE_PATH || url.startsWith(`${MEETINGS_BASE_PATH}?`)).length;
 }
 
 /**
@@ -244,7 +252,7 @@ function stubApi(options?:{
       return Promise.resolve(jsonResponse(200, nonWorkingDaysBody));
     }
 
-    if (url === MEETINGS_URL) {
+    if (url === MEETINGS_URL || url.startsWith(`${MEETINGS_BASE_PATH}?`)) {
       return Promise.resolve(jsonResponse(200, meetingsBody));
     }
 
@@ -604,6 +612,20 @@ describe('calendar event hooks', () => {
   };
 
   /**
+   * The props of the saved calendar whose only filter is the query's own bookkeeping.
+   *
+   * The API answers a plain collection request that carries `manualSort` with `total: 0`: the filter is
+   * evaluated against the ordered work packages of the query it was saved in, which a collection request has
+   * no context for. Such a calendar must still draw the query's window.
+   */
+  const MANUAL_SORT_PROPS:QueryProps = {
+    c: ['id'],
+    f: [{ n: 'manualSort', o: 'ow', v: [] }],
+    pp: 500,
+    pa: 1,
+  };
+
+  /**
    * A work package as the API serves it: no `isLeaf` member at all, and a `children`
    * relation only on the work packages that have children. The replaced
    * `WorkPackageResource#isLeaf` was derived on the client from that same relation, so
@@ -630,6 +652,7 @@ describe('calendar event hooks', () => {
       queryProps: CALLER_PROPS,
       startDate: WINDOW_START,
       endDate: WINDOW_END,
+      showMeetings: true,
     }), { wrapper: Wrapper });
 
     await waitFor(() => expect(result.current.events).toHaveLength(2));
@@ -686,6 +709,7 @@ describe('calendar event hooks', () => {
       projectId: PROJECT_ID,
       startDate: WINDOW_START,
       endDate: WINDOW_END,
+      showMeetings: true,
     }), { wrapper: Wrapper });
 
     await waitFor(() => expect(result.current.events).toHaveLength(3));
@@ -695,6 +719,27 @@ describe('calendar event hooks', () => {
     expect(result.current.events[0].className).toBe('fc-event-clickable __hl_background __hl_type_3');
     expect(result.current.events[1].className).toBe(MEETING_EVENT_CLASS);
     expect(result.current.workPackages).toHaveLength(1);
+  });
+
+  it('asks for no meeting and draws none unless the host shows them, as the calendar page does', async () => {
+    const api = stubApi();
+
+    const { result } = renderHook(() => useCalendarEvents({
+      projectId: PROJECT_ID,
+      queryProps: CALLER_PROPS,
+      startDate: WINDOW_START,
+      endDate: WINDOW_END,
+    }), { wrapper: Wrapper });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await waitFor(() => expect(result.current.events).toHaveLength(1));
+
+    // The replaced page read no meeting at all: `showMeetings` defaulted to false and its meeting
+    // callback answered an empty list without contacting the API (`wp-calendar.component.ts:130,187-189`).
+    expect(api.countOf(MEETINGS_URL)).toBe(0);
+    expect(api.urls()).not.toContain(MEETINGS_URL);
+    expect(result.current.events.map((event) => event.extendedProps.meeting)).toEqual([undefined]);
+    expect(result.current.events[0].className).toBe('fc-event-clickable __hl_background __hl_type_3');
   });
 
   it('maps a work package without children to a draggable, resizable event', async () => {
@@ -741,6 +786,110 @@ describe('calendar event hooks', () => {
     expect(result.current.events[0].durationEditable).toBe(false);
   });
 
+  it('leaves the query bookkeeping filter out of the window request and keeps the rest', async () => {
+    const api = stubApi();
+
+    const { result } = renderHook(() => useCalendarEvents({
+      projectId: PROJECT_ID,
+      queryProps: MANUAL_SORT_PROPS,
+      startDate: WINDOW_START,
+      endDate: WINDOW_END,
+    }), { wrapper: Wrapper });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    const workPackageUrls = api.urls().filter(isWorkPackagesUrl);
+
+    expect(workPackageUrls).toHaveLength(1);
+    // The window is the filter the collection is decided by, and it is there; the bookkeeping filter, which
+    // the API answers with `total: 0` on a plain collection request, is not.
+    expect(filtersOf(workPackageUrls[0])).toEqual([
+      { datesInterval: { operator: '<>d', values: [WINDOW_START_KEY, WINDOW_END_KEY] } },
+    ]);
+    expect(workPackageUrls[0]).not.toContain('manualSort');
+    // The props themselves keep it, so a query saved from this view does not lose its order.
+    expect(MANUAL_SORT_PROPS.f).toEqual([{ n: 'manualSort', o: 'ow', v: [] }]);
+    // The window it was asked for is still drawn.
+    expect(result.current.workPackages).toHaveLength(1);
+  });
+
+  it('reuses a window it has already read when the user comes back to it', async () => {
+    const api = stubApi();
+    // A second window of the same year, so the non-working-day list it shares is not re-read either.
+    const otherWindow = { start: new Date(2024, 6, 1), end: new Date(2024, 7, 1) };
+
+    const { rerender } = renderHook(
+      (window:{ start:Date; end:Date }) => useCalendarEvents({
+        projectId: PROJECT_ID,
+        startDate: window.start,
+        endDate: window.end,
+        showMeetings: true,
+      }),
+      { wrapper: Wrapper, initialProps: { start: WINDOW_START, end: WINDOW_END } },
+    );
+
+    await waitFor(() => expect(api.workPackageRequests()).toBe(1));
+    await waitFor(() => expect(meetingsRequests(api.urls())).toBe(1));
+    await waitFor(() => expect(api.countOf(NON_WORKING_DAYS_URL)).toBe(1));
+
+    /*
+     * The clock is moved past the 30 s every other query of the planning views treats a resource as fresh
+     * for. A calendar window is not one of those: it is the collection the grid draws, and the round trip a
+     * user makes between two view modes must not download it again.
+     */
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + (QUERY_STALE_TIME_MS + 1_000));
+
+    try {
+      rerender(otherWindow);
+      await waitFor(() => expect(api.workPackageRequests()).toBe(2));
+      await waitFor(() => expect(meetingsRequests(api.urls())).toBe(2));
+
+      rerender({ start: WINDOW_START, end: WINDOW_END });
+      // One tick of real time, in which a re-read the calendar decided to make would have reached the
+      // transport: the decision and the call it makes are synchronous with the re-observation.
+      await act(async () => {
+        await new Promise((resolve) => { setTimeout(resolve, 50); });
+      });
+
+      expect(api.workPackageRequests()).toBe(2);
+      expect(meetingsRequests(api.urls())).toBe(2);
+      // The year's non-working days are held with the window, so the second window asked for no day list.
+      expect(api.countOf(NON_WORKING_DAYS_URL)).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('keeps the year of non-working days it has read for the life of the mount', async () => {
+    const api = stubApi();
+
+    const first = renderHook(() => useNonWorkingDays(WINDOW_START, WINDOW_END), { wrapper: Wrapper });
+
+    await waitFor(() => expect(first.result.current.nonWorkingDays).toHaveLength(1));
+
+    // The same year, read again by a second mount of the hook once the default staleness has passed: the
+    // whole year is what the calendar shades by, and paging inside it must not ask for it twice.
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + (QUERY_STALE_TIME_MS + 1_000));
+
+    try {
+      first.unmount();
+
+      const second = renderHook(
+        () => useNonWorkingDays(new Date(2024, 6, 1), new Date(2024, 7, 1)),
+        { wrapper: Wrapper },
+      );
+
+      await act(async () => {
+        await new Promise((resolve) => { setTimeout(resolve, 50); });
+      });
+
+      expect(second.result.current.nonWorkingDays).toHaveLength(1);
+      expect(api.countOf(NON_WORKING_DAYS_URL)).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('requests no event source before the calendar reports a window', async () => {
     const api = stubApi();
 
@@ -755,6 +904,36 @@ describe('calendar event hooks', () => {
     expect(result.current.workPackages).toEqual([]);
     expect(result.current.nonWorkingDays).toEqual([]);
     expect(result.current.tooManyResultsText).toBeUndefined();
+  });
+
+  it('asks for no window while the page is still reading the settings it draws with', async () => {
+    const api = stubApi();
+
+    const { result, rerender } = renderHook(
+      (options:{ pending:boolean; props?:QueryProps }) => useCalendarEvents({
+        projectId: PROJECT_ID,
+        queryProps: options.props,
+        startDate: WINDOW_START,
+        endDate: WINDOW_END,
+        queryPropsPending: options.pending,
+      }),
+      { wrapper: Wrapper, initialProps: { pending: true } },
+    );
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    // The window the page would draw without the query's settings is not asked for: it is the default one, and
+    // the settings supersede it over the whole collection as soon as they arrive.
+    expect(api.workPackageRequests()).toBe(0);
+    expect(result.current.workPackages).toEqual([]);
+
+    rerender({ pending: false, props: CALLER_PROPS });
+
+    await waitFor(() => expect(api.workPackageRequests()).toBe(1));
+
+    // The one request the hook made carries the settings it was given, not a default window.
+    expect(api.urls().filter(isWorkPackagesUrl)).toEqual([expectedWorkPackagesUrl(WINDOW_PROPS)]);
+    await waitFor(() => expect(result.current.workPackages).toHaveLength(1));
   });
 
   it('treats an invalid window date as no window', async () => {
@@ -842,7 +1021,7 @@ describe('calendar event hooks', () => {
 
     // The total is what the notice announces, not the elements that arrived.
     expect(tMock).toHaveBeenCalledWith(TOO_MANY_KEY, { count: 12, max: 500 });
-    expect(result.current.events).toHaveLength(2);
+    expect(result.current.events).toHaveLength(1);
   });
 
   it('reports nothing when the query returned every match', async () => {
@@ -867,6 +1046,7 @@ describe('calendar event hooks', () => {
       projectId: PROJECT_ID,
       startDate: WINDOW_START,
       endDate: WINDOW_END,
+      showMeetings: true,
     }), { wrapper: Wrapper });
 
     await waitFor(() => expect(result.current.events).toHaveLength(2));
@@ -898,6 +1078,7 @@ describe('calendar event hooks', () => {
       projectId: PROJECT_ID,
       startDate: WINDOW_START,
       endDate: WINDOW_END,
+      showMeetings: true,
     }), { wrapper: Wrapper });
 
     await waitFor(() => expect(result.current.error).toBeDefined());
@@ -926,7 +1107,7 @@ describe('calendar event hooks', () => {
       endDate: WINDOW_END,
     }), { wrapper: Wrapper });
 
-    await waitFor(() => expect(result.current.events).toHaveLength(2));
+    await waitFor(() => expect(result.current.events).toHaveLength(1));
 
     expect(setItemSpy).not.toHaveBeenCalled();
     expect(cookieReadSpy).not.toHaveBeenCalled();

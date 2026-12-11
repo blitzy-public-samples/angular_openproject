@@ -40,9 +40,9 @@ import type { HalLink } from './hal';
  * action and the view of the page's module), the query filter instances and their
  * operators, the work package
  * collection, form, resource and schema, the working week and non-working days,
- * the capabilities the planner shades unassignable lanes from, the principal and
- * user autocompletes, the status list, the application configuration, the project
- * collection the "Include projects" control lists, the meetings, and the four Rails
+ * the capabilities the planner shades unassignable lanes from, the principal
+ * autocomplete, the status list, the project
+ * collection the "Include projects" control lists, the meetings, and the five Rails
  * page routes the work package menu and the conflict banner reach (the log time
  * dialog, the delete dialog, the move and copy pages, and the banner itself).
  *
@@ -91,10 +91,10 @@ type PathCase = [label:string, actual:string, expected:string];
 type RailsPathCase = [label:string, build:() => string, expected:string];
 
 /**
- * Everything the module exports at runtime, and nothing else: the sixteen API
+ * Everything the module exports at runtime, and nothing else: the seventeen API
  * builders and the base they are rooted at, the request builder for a query's
- * published iCal action, the four Rails page-route builders, the filter and
- * query-string encoders, and the two functions that hand a HAL href back or expand it.
+ * published iCal action, the five Rails page-route builders, the filter and
+ * query-string encoders, and the function that hands a HAL href back.
  */
 const EXPORTED_NAMES:string[] = [
   'API_V3_BASE',

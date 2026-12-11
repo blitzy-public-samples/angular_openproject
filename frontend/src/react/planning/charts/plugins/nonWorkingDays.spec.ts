@@ -44,6 +44,12 @@ function scaleStub(attrs:Partial<Scale> = {}):Scale {
   } as Scale;
 }
 
+// The y axis as far as the plugin reads it: where the zero line of the plot falls. A chart of nothing
+// but negative values puts it at the top of the plot area or above it.
+function yScaleStub(zeroAt:number):Scale {
+  return { getPixelForValue: (value:number) => (value === 0 ? zeroAt : zeroAt - value) } as Scale;
+}
+
 // The zone is never left to the machine's, which would make every expectation here local to
 // whoever runs it.
 function bandIn(zone:string, interval:NonWorkingInterval, scale:Scale = scaleStub()):Band {
@@ -88,9 +94,20 @@ interface ChartStub {
 // Every example builds its own chart: the plugin keeps its per-chart state in a module-level
 // WeakMap, so a stub shared between examples would carry the previous one's opacity into the
 // next. The canvas starts at values the plugin never writes, so that the writes it makes show.
-function chartStub({ withXScale = true, isDatasetVisible = vi.fn(() => true) }:{
+//
+// The y axis places zero inside the plot area unless a case says otherwise, which is the positive
+// chart the bands are the background of. `fills` states which datasets fill their area: the filled
+// one is what can cover the bands.
+function chartStub({
+  withXScale = true,
+  isDatasetVisible = vi.fn(() => true),
+  zeroAt = CHART_AREA.bottom,
+  fills = [false],
+}:{
   withXScale?:boolean;
   isDatasetVisible?:ReturnType<typeof vi.fn>;
+  zeroAt?:number;
+  fills?:boolean[];
 } = {}):ChartStub {
   const ctx:CanvasStub = {
     save: vi.fn(),
@@ -103,7 +120,8 @@ function chartStub({ withXScale = true, isDatasetVisible = vi.fn(() => true) }:{
   const chart = {
     ctx,
     chartArea: { ...CHART_AREA },
-    scales: withXScale ? { x: scaleStub() } : {},
+    scales: withXScale ? { x: scaleStub(), y: yScaleStub(zeroAt) } : {},
+    data: { datasets: fills.map((fill) => ({ fill })) },
     options: { animation: false },
     isDatasetVisible,
   } as unknown as Chart;
@@ -120,6 +138,18 @@ function updateBands(chart:Chart, options:NonWorkingDaysPluginOptions):void {
 
 function drawBands(chart:Chart, options:NonWorkingDaysPluginOptions):void {
   NonWorkingDaysPlugin.beforeDatasetsDraw!(chart, { cancelable: true }, options);
+}
+
+type DatasetDrawArgs = Parameters<NonNullable<typeof NonWorkingDaysPlugin.afterDatasetDraw>>[1];
+
+// One dataset drawn, as chart.js reports it: the index is its place among the datasets rather than
+// among the ones drawn, which is how the plugin names the filling dataset.
+function drawBandsAfterDataset(chart:Chart, index:number, options:NonWorkingDaysPluginOptions):void {
+  NonWorkingDaysPlugin.afterDatasetDraw!(chart, { cancelable: true, index } as unknown as DatasetDrawArgs, options);
+}
+
+function drawBandsAfterAll(chart:Chart, options:NonWorkingDaysPluginOptions):void {
+  NonWorkingDaysPlugin.afterDatasetsDraw!(chart, {}, options, false);
 }
 
 beforeEach(() => {
@@ -273,5 +303,86 @@ describe('NonWorkingDaysPlugin', () => {
 
     expect(isDatasetVisible).toHaveBeenCalledTimes(datasetIndex === undefined ? 0 : 1);
     expect(ctx.fillRect).toHaveBeenCalledTimes(expectedBands);
+  });
+
+  // Every plotted value of such a chart is negative, so its zero line sits at the top of the plot area
+  // and the opaque area fill of the series covers all of it: painted behind the datasets, the bands
+  // would be under that fill and invisible. They are painted over the fill instead, at the moment the
+  // dataset that fills is drawn, and not before it.
+  it('paints over the area fill once the filling dataset is drawn when the zero line is above the plot', () => {
+    const { chart, ctx } = chartStub({ zeroAt: CHART_AREA.top, fills: [false, true, false] });
+    const options:NonWorkingDaysPluginOptions = { intervals: [weekend], zone: ZONE };
+
+    updateBands(chart, options);
+    drawBands(chart, options);
+
+    expect(ctx.save).not.toHaveBeenCalled();
+    expect(ctx.fillRect).not.toHaveBeenCalled();
+
+    drawBandsAfterDataset(chart, 0, options);
+
+    expect(ctx.fillRect).not.toHaveBeenCalled();
+
+    drawBandsAfterDataset(chart, 1, options);
+
+    expect(ctx.save).toHaveBeenCalledTimes(1);
+    expect(ctx.fillRect).toHaveBeenCalledTimes(1);
+    expect(ctx.fillRect).toHaveBeenCalledWith(50, CHART_AREA.top, 20, CHART_AREA.bottom - CHART_AREA.top);
+  });
+
+  // A chart with a value at or above zero puts the line inside the plot area, where the fill leaves
+  // the bands room above it: they stay the background painted before the datasets, as they have been.
+  it('keeps painting behind the datasets while the zero line is inside the plot area', () => {
+    const { chart, ctx } = chartStub({ zeroAt: CHART_AREA.bottom - 10, fills: [false, true, false] });
+    const options:NonWorkingDaysPluginOptions = { intervals: [weekend], zone: ZONE };
+
+    updateBands(chart, options);
+    drawBands(chart, options);
+
+    expect(ctx.fillRect).toHaveBeenCalledTimes(1);
+
+    drawBandsAfterDataset(chart, 1, options);
+
+    expect(ctx.fillRect).toHaveBeenCalledTimes(1);
+  });
+
+  // Nothing fills an area, so nothing can be drawn over the bands: they wait for the last dataset
+  // rather than being painted at a dataset that is not there.
+  it('paints after the last dataset when the negative chart fills nothing', () => {
+    const { chart, ctx } = chartStub({ zeroAt: CHART_AREA.top, fills: [false, false] });
+    const options:NonWorkingDaysPluginOptions = { intervals: [weekend], zone: ZONE };
+
+    updateBands(chart, options);
+    drawBands(chart, options);
+    drawBandsAfterDataset(chart, 0, options);
+
+    expect(ctx.fillRect).not.toHaveBeenCalled();
+
+    drawBandsAfterAll(chart, options);
+
+    expect(ctx.fillRect).toHaveBeenCalledTimes(1);
+    expect(ctx.fillRect).toHaveBeenCalledWith(50, CHART_AREA.top, 20, CHART_AREA.bottom - CHART_AREA.top);
+  });
+
+  // A reader who switches the filling series off leaves nothing for the bands to be hidden under, and
+  // chart.js draws no dataset it is not showing: the bands wait for the last dataset rather than
+  // disappearing together with the fill.
+  it('paints after the last dataset when the filling series is switched off', () => {
+    const { chart, ctx } = chartStub({
+      zeroAt: CHART_AREA.top,
+      fills: [true, false],
+      isDatasetVisible: vi.fn(() => false),
+    });
+    const options:NonWorkingDaysPluginOptions = { intervals: [weekend], zone: ZONE };
+
+    updateBands(chart, options);
+    drawBands(chart, options);
+    drawBandsAfterDataset(chart, 1, options);
+
+    expect(ctx.fillRect).not.toHaveBeenCalled();
+
+    drawBandsAfterAll(chart, options);
+
+    expect(ctx.fillRect).toHaveBeenCalledTimes(1);
   });
 });

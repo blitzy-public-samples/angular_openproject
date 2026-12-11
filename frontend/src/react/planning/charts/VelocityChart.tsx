@@ -28,12 +28,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Bar } from 'react-chartjs-2';
 import {
-  Chart, ChartData, ChartOptions, LegendItem, Plugin, registerables,
+  CartesianScaleOptions, Chart, ChartData, ChartOptions, FontSpec, LegendItem, Plugin, registerables, Scale,
 } from 'chart.js';
+import { toFont } from 'chart.js/helpers';
 import ChartDataLabels from 'chartjs-plugin-datalabels';
 import AverageLinePlugin, {
   AVERAGE_LINE_DASH, isAverageLineVisible, toggleAverageLine,
 } from './plugins/averageLine';
+import LegendTouchTargetsPlugin from './plugins/legendTouchTargets';
 import { getCSSVariable } from './series';
 import { ChartControls, useChartTooltipKeyboard } from './chartControls';
 import { NoResults } from '../components/NoResults';
@@ -56,9 +58,13 @@ interface VelocityChartProps {
   chartData:string;
 }
 
-// Long sprint names push the bars apart until the axis reads as a row of ellipses, so the axis
-// shortens a name and leaves the whole of it to the data table below the chart.
-export const MAX_LABEL_LENGTH = 15;
+// A name longer than the room its tick has is shortened to that room, and the whole of it is left to
+// the data table below the chart. The room is the axis' own width divided among the ticks it draws,
+// measured in the font those ticks are drawn in rather than counted in characters: a name the axis has
+// room for stays whole however long it is, and one that runs past its room is shortened until it fits
+// instead of overflowing into the label beside it.
+const AVERAGE_GLYPH_WIDTH = 7;
+const ELLIPSIS = '…';
 
 // Committed, then completed: the order the datasets arrive in, and so the order their colors and
 // their legend entries appear in.
@@ -72,15 +78,57 @@ export const MIN_BAR_HEIGHT_FOR_INNER_LABEL = 24;
 
 // Handed to the one chart rather than registered globally: made global, the datalabels plugin
 // would relabel every other chart on the page, and the average line would be drawn twice over the
-// Angular charts, which bring their own copy of the same plugin.
-const CHART_PLUGINS:Plugin<'bar'>[] = [ChartDataLabels, AverageLinePlugin];
+// Angular charts, which bring their own copy of the same plugin. The legend's hit boxes are widened
+// here for the same reason: this chart does not go through the hook that registers it for the others.
+const CHART_PLUGINS:Plugin<'bar'>[] = [ChartDataLabels, AverageLinePlugin, LegendTouchTargetsPlugin];
 
 // react-chartjs-2 registers only the controller of the chart type it draws, leaving this chart to
 // supply the scales, elements, legend and tooltip it also needs.
 Chart.register(...registerables);
 
-function truncateLabel(label:string):string {
-  return label.length > MAX_LABEL_LENGTH ? `${label.slice(0, MAX_LABEL_LENGTH - 1).trimEnd()}…` : label;
+// The room one tick's label has: the axis divides its own width among the ticks it draws.
+function tickBudget(scale:Scale):number {
+  return scale.width / Math.max(scale.ticks.length, 1);
+}
+
+// How wide the label is drawn, measured in the chart's own context with the ticks' own font set on it.
+// The tick font is the scale's own over the chart's, resolved the way chart.js resolves it, so a label
+// is measured in the typeface it will be drawn in. The tick font these charts write is a plain object;
+// one a caller scripted is not resolved here, and falls back to the chart's own base font through
+// `toFont`. A context that cannot measure text -- one with no 2d implementation behind it, which
+// answers no width at all -- is stood in for by an average glyph width, which turns the same room into
+// a count of characters.
+function labelWidth(scale:Scale, label:string):number {
+  const { ctx } = scale.chart;
+  const tickOptions = (scale.options as CartesianScaleOptions).ticks;
+  const font = toFont(tickOptions.font as Partial<FontSpec>, scale.chart.options.font).string;
+
+  ctx.save();
+  ctx.font = font;
+  const { width } = ctx.measureText(label);
+  ctx.restore();
+
+  return width > 0 ? width : label.length * AVERAGE_GLYPH_WIDTH;
+}
+
+// A sprint's name as the axis can draw it: whole where it fits the room its tick has, and otherwise
+// shortened by as little as it takes, with the ellipsis standing for the rest.
+export function fitTickLabel(scale:Scale, label:string):string {
+  const budget = tickBudget(scale);
+
+  if (labelWidth(scale, label) <= budget) {
+    return label;
+  }
+
+  for (let length = label.length - 1; length > 0; length -= 1) {
+    const shortened = `${label.slice(0, length).trimEnd()}${ELLIPSIS}`;
+
+    if (labelWidth(scale, shortened) <= budget) {
+      return shortened;
+    }
+  }
+
+  return ELLIPSIS;
 }
 
 interface ChartIds {
@@ -252,6 +300,10 @@ function buildChartOptions(
   const gridColor = getCSSVariable('--borderColor-muted');
   const averageColor = getCSSVariable('--fgColor-muted');
 
+  // The average the line reports, written the way the line's own label writes it: the payload's word
+  // for the line and one fraction digit, so the tooltip and the drawing spell it the same.
+  const averageReading = average === null ? undefined : average.toLocaleString(locale, { maximumFractionDigits: 1 });
+
   const averageLegendItems = (chart:Chart):LegendItem[] => (average === null ? [] : [{
     text: averageLabel,
     hidden: !isAverageLineVisible(chart),
@@ -266,13 +318,19 @@ function buildChartOptions(
     responsive: true,
     maintainAspectRatio: false,
     color: fontColor,
+    // A bar the sprint counted nothing in has no height to be hit, and the reading of a zero bar is
+    // exactly the reading a reader needs. The whole slot of a sprint is therefore reported -- every
+    // dataset at that label, whether or not the cursor is over a bar -- as the burndown reports the
+    // instant its cursor is nearest to.
+    interaction: { mode: 'index', intersect: false },
+    hover: { mode: 'index', intersect: false },
     scales: {
       x: {
         grid: { offset: true, color: gridColor },
         ticks: {
           color: fontColor,
           callback(value) {
-            return truncateLabel(this.getLabelForValue(value as number));
+            return fitTickLabel(this, this.getLabelForValue(value as number));
           },
         },
       },
@@ -324,9 +382,22 @@ function buildChartOptions(
         color: fontColor,
         font: { weight: 'bold' },
       },
+      tooltip: {
+        callbacks: {
+          // The average line is a plugin's fact rather than a dataset's, so no tooltip item can report
+          // it: its reading is added to the body of the tooltip instead, while the line is drawn.
+          afterBody() {
+            if (averageReading === undefined || !isAverageLineVisible(this.chart)) {
+              return [];
+            }
+
+            return [`${averageLabel}: ${averageReading}`];
+          },
+        },
+      },
       averageLine: average === null ? {} : {
         value: average,
-        label: average.toLocaleString(locale, { maximumFractionDigits: 1 }),
+        label: averageReading,
         color: averageColor,
         labelColor: fontColor,
       },
@@ -334,13 +405,28 @@ function buildChartOptions(
   };
 }
 
+// The name the chart gives itself, which is what names its canvas: the payload's own labels for the
+// series it counts, in the order the legend draws them. It is the same convention the created-resolved
+// chart names itself by, and it is deliberately not the summary: the summary is a sentence, and a
+// sentence read as an image's name is announced in full before the reader reaches the drawing it
+// describes -- which is what the description is for. The words are the payload's, Rails having
+// translated them into it, so nothing is translated here and no key is added: no `js.*` key names this
+// chart. A payload carrying no dataset has no series to be named after, and falls back to the title of
+// the axis, which is the unit the chart is counted in.
+function chartNameOf(datasets:VelocityChartData['datasets'], fallback:string):string {
+  const labels = datasets.map((dataset) => dataset.label);
+
+  return labels.length === 0 ? fallback : labels.join(' / ');
+}
+
 /**
  * One sprint report's velocity, drawn where the Angular chart drew it.
  *
- * The drawing is never the only reading: the canvas is named by the summary and described by a
- * table of the same values, both of which carry the payload's own words rather than a translation
- * of this component's, and both of which are hidden from sight. The legend the drawing offers is
- * pictures too, so the same series are on offer as controls beside it.
+ * The drawing is never the only reading: the canvas is named for the series it counts and described by
+ * the summary sentence, and the payload's own values are on offer beside it as a table. All three carry
+ * the payload's own words rather than a translation of this component's, and the summary and the table
+ * are hidden from sight. The legend the drawing offers is pictures too, so the same series are on offer
+ * as controls beside it.
  */
 export function VelocityChart({ chartData }:VelocityChartProps) {
   const { locale } = useI18n();
@@ -426,8 +512,12 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
   }
 
   const {
-    labels, datasets, summary, sprintColumnTitle, average, averageLabel,
+    labels, datasets, summary, sprintColumnTitle, average, averageLabel, yAxisTitle,
   } = parsed.data;
+
+  // The words that name the drawing and the words that describe it are two different readings of one
+  // payload: the name is the series, and the description is the sentence the server wrote about them.
+  const chartName = chartNameOf(datasets, yAxisTitle);
 
   // One control per entry the legend draws, in the order it draws them: the payload's datasets as it
   // lists them, then the average line where the payload carries one. The average line is not a
@@ -456,12 +546,22 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
           options={barChartOptions}
           plugins={CHART_PLUGINS}
           role="img"
-          aria-labelledby={summaryId}
-          aria-describedby={tableId}
+          aria-label={chartName}
+          aria-describedby={summaryId}
+          // The canvas fills the box the container has already sized -- its height is the 320px above --
+          // so the first painted frame draws in the widget's own box instead of in the 300 by 150 canvas
+          // the browser gives one that carries no size. `maintainAspectRatio: false` leaves the drawing
+          // itself as it was.
+          style={{ width: '100%', height: '100%', display: 'block' }}
           {...keyboard}
         />
       </div>
-      <ChartControls label={summary} toggles={toggles} />
+      {/* The controls are named the way the canvas is, so the group a reader lands in and the drawing it
+          acts on are called the same thing -- a sentence names neither. */}
+      <ChartControls label={chartName} toggles={toggles} />
+      {/* The sentence the canvas describes itself with, and the values it can only spell out: the table
+          is the linear reading of the drawing, so it stays in the DOM for a reader walking the page
+          rather than being reached through the canvas' description. */}
       <p id={summaryId} className="sr-only">{summary}</p>
       <table id={tableId} className="sr-only">
         <thead>

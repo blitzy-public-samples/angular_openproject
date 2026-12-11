@@ -37,10 +37,10 @@
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { createElement } from 'react';
 import { Chart } from 'chart.js';
-import type { LegendItem } from 'chart.js';
+import type { LegendItem, Scale } from 'chart.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
-import { MAX_LABEL_LENGTH, VelocityChart } from './VelocityChart';
+import { VelocityChart, fitTickLabel } from './VelocityChart';
 import AverageLinePlugin, { AVERAGE_LINE_DASH, isAverageLineVisible } from './plugins/averageLine';
 
 // The payload's own words, written by the server: this component translates nothing it draws, and no
@@ -87,15 +87,27 @@ const NO_VALUES = ready({
   datasets: VELOCITY_DATA.datasets.map((dataset) => ({ ...dataset, data: [] })),
 });
 
+// A sprint report in which nothing was committed and nothing completed: every bar is zero, which is
+// the payload whose bars a cursor has nothing to find.
+const ZERO_VALUES = ready({
+  datasets: VELOCITY_DATA.datasets.map((dataset) => ({ ...dataset, data: [0, 0] })),
+});
+
 // Two payloads this chart cannot draw, each for a reason of its own.
 const NOT_JSON = '{"labels":[';
 const LABELS_NOT_TEXT = ready({ labels: SPRINT_COLUMN_TITLE });
 
-// The three shapes the x axis meets: a short sprint name, one of exactly the greatest length the
-// axis shows whole, and one that runs past it.
-const SHORT_LABEL = 'Sprint 1';
-const EXACT_LENGTH_LABEL = 'Fifteen chars!!';
-const LONG_LABEL = 'A sprint with a very long name';
+// The names the x axis meets, and the room a case gives it: the axis divides its own width among the
+// ticks it draws, so a label's slot is that width over the ticks. Both are fixed by the case rather
+// than read off the test page, so an outcome depends neither on how wide that page is nor on the
+// font it happens to resolve: one axis is wide enough for any of these names and one is narrower than
+// any of them.
+const WIDE_AXIS = 2000;
+const NARROW_AXIS = 100;
+const FITTING_LABEL = 'QA Single Sprint';
+const LONG_LABEL = 'A sprint whose name runs well past the room its tick has';
+const VERY_LONG_LABEL = 'A sprint whose name is longer than any axis could ever draw in the room one '
+  + 'tick of it has, and which therefore has to be shortened to what the room holds before it is drawn';
 
 // A payload whose words look like markup, written the way a work package subject or a meeting title
 // could arrive. The handler is inert: nothing here calls it, and the flag it would set is the proof
@@ -110,6 +122,12 @@ function hostileFlag():unknown {
   return (window as unknown as Record<string, unknown>)[HOSTILE_FLAG];
 }
 
+/**
+ * The names the canvas draws itself with, which are the payload's own labels for the series it counts:
+ * the drawing is named by the series rather than by the sentence that describes them.
+ */
+const CHART_NAME = 'Committed / Completed';
+
 function canvasOf(container:HTMLElement):HTMLCanvasElement {
   const canvas = container.querySelector<HTMLCanvasElement>('canvas');
 
@@ -118,6 +136,20 @@ function canvasOf(container:HTMLElement):HTMLCanvasElement {
   }
 
   return canvas;
+}
+
+/**
+ * The table of the payload's own values, which stands beside the canvas as the linear reading of it
+ * rather than as the canvas' description.
+ */
+function tableOf(container:HTMLElement):HTMLElement {
+  const table = container.querySelector<HTMLElement>('table');
+
+  if (table === null) {
+    throw new Error('the chart drew no table of its values');
+  }
+
+  return table;
 }
 
 /** The element the canvas names with the given `aria-*` attribute, resolved the way a reader does. */
@@ -186,6 +218,18 @@ function pluginOptionsOf(chart:Chart):Record<string, Record<string, unknown>> {
   return chart.options.plugins as Record<string, Record<string, unknown>>;
 }
 
+type AfterBody = (this:{ chart:Chart }, items:never[]) => string[];
+
+/**
+ * The tooltip's callback that reports the average line, called the way chart.js calls it: on the
+ * tooltip model, which is where the chart it drew is.
+ */
+function afterBodyOf(chart:Chart):(items:never[]) => string[] {
+  const { callbacks } = pluginOptionsOf(chart).tooltip as { callbacks:{ afterBody:AfterBody } };
+
+  return (items) => callbacks.afterBody.call({ chart }, items);
+}
+
 /** One of the chart's axes, as the plain option object chart.js resolved it to. */
 function scaleOf(chart:Chart, axis:'x' | 'y'):Record<string, unknown> {
   return (chart.options.scales as unknown as Record<string, Record<string, unknown>>)[axis];
@@ -230,11 +274,25 @@ function clickLegendEntry(chart:Chart, index:number):void {
 
 type TickFormatter = (this:{ getLabelForValue:(value:number) => string }, value:number) => string;
 
+/**
+ * The x axis as its tick formatter reads it: the axis' own ticks and options, a width the case fixes
+ * so that a label's slot is the same in every run, and the label chart.js would be asked about.
+ */
+function tickScale(chart:Chart, label:string, width:number):Scale {
+  return {
+    width,
+    ticks: chart.scales.x.ticks,
+    chart,
+    options: chart.scales.x.options,
+    getLabelForValue: () => label,
+  } as unknown as Scale;
+}
+
 /** The x axis's tick formatter, asked for a label the way chart.js asks it. */
-function tickLabelOf(chart:Chart, label:string):string {
+function tickLabelOf(chart:Chart, label:string, width:number):string {
   const { callback } = scaleOf(chart, 'x').ticks as { callback:TickFormatter };
 
-  return callback.call({ getLabelForValue: () => label }, 0);
+  return callback.call(tickScale(chart, label, width), 0);
 }
 
 let consoleErrorSpy:MockInstance<typeof console.error> | undefined;
@@ -273,23 +331,43 @@ describe('a payload the chart can draw', () => {
     expect(Chart.getChart(canvasOf(container))).toBeDefined();
   });
 
-  it('exposes the canvas as an image named by the summary the payload carries', () => {
+  // The size the canvas is given before anything is drawn on it is the box the container has already
+  // sized, which is what the browser paints the first frame in: chart.js writes the pixels it measures
+  // over it, and gives it back when it releases the canvas. Read off the inline style rather than the
+  // computed one, which is the box either way.
+  it('gives the canvas the size of the box it is drawn in before the chart measures it', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const canvas = canvasOf(container);
+
+    Chart.getChart(canvas)?.destroy();
+
+    expect(canvas.style.width).toBe('100%');
+    expect(canvas.style.height).toBe('100%');
+    expect(canvas.style.display).toBe('block');
+  });
+
+  it('exposes the canvas as an image named for the series it counts, and described by the summary', () => {
     silence();
 
     const { container } = render(createElement(VelocityChart, { chartData: ready() }));
-    const summary = referenced(canvasOf(container), 'aria-labelledby');
+    const description = referenced(canvasOf(container), 'aria-describedby');
 
     expect(canvasOf(container)).toHaveAttribute('role', 'img');
-    expect(summary.tagName).toBe('P');
-    expect(summary).toHaveClass('sr-only');
-    expect(summary).toHaveTextContent(SUMMARY);
+    // A short name, and the payload's own words for it: the same convention the created-resolved chart
+    // is named by, so a reader meets both charts the same way.
+    expect(canvasOf(container)).toHaveAttribute('aria-label', CHART_NAME);
+    // The sentence the server wrote about the values is the description rather than the name: read as a
+    // name, it would be announced in full before the reader reached the drawing.
+    expect(description.tagName).toBe('P');
+    expect(description).toHaveClass('sr-only');
+    expect(description).toHaveTextContent(SUMMARY);
     // A payload the chart drew reports nothing.
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
-  it('describes the canvas with a table of the payload\'s own values', () => {
+  it('keeps the values of the payload in a table beside the canvas, read in the order they are drawn', () => {
     const { container } = render(createElement(VelocityChart, { chartData: ready() }));
-    const table = referenced(canvasOf(container), 'aria-describedby');
+    const table = tableOf(container);
 
     expect(table.tagName).toBe('TABLE');
     expect(table).toHaveClass('sr-only');
@@ -304,7 +382,7 @@ describe('a payload the chart can draw', () => {
     const single = ready({ datasets: [{ label: 'Committed', data: [21, 13] }] });
     const { container } = render(createElement(VelocityChart, { chartData: single }));
 
-    expect(rowsOf(referenced(canvasOf(container), 'aria-describedby'))).toEqual([
+    expect(rowsOf(tableOf(container))).toEqual([
       [SPRINT_COLUMN_TITLE, 'Committed'],
       ['Sprint 1', '21'],
       ['A sprint with a very long name', '13'],
@@ -313,7 +391,7 @@ describe('a payload the chart can draw', () => {
 
   it('marks the table\'s header cells up as column and row headers', () => {
     const { container } = render(createElement(VelocityChart, { chartData: ready() }));
-    const table = referenced(canvasOf(container), 'aria-describedby');
+    const table = tableOf(container);
 
     expect(Array.from(table.querySelectorAll('thead th')).map((cell) => cell.getAttribute('scope')))
       .toEqual(['col', 'col', 'col']);
@@ -325,12 +403,12 @@ describe('a payload the chart can draw', () => {
     const first = render(createElement(VelocityChart, { chartData: ready() }));
     const second = render(createElement(VelocityChart, { chartData: ready() }));
     const ids = [first, second].flatMap(({ container }) => [
-      canvasOf(container).getAttribute('aria-labelledby'),
       canvasOf(container).getAttribute('aria-describedby'),
+      tableOf(container).getAttribute('id'),
     ]);
 
     // Four ids, each naming one element: a pair shared between the two charts would leave one canvas
-    // naming the other chart's summary or its table.
+    // described with the other chart's summary, or one table standing in for the other's values.
     expect(ids).not.toContain(null);
     expect(new Set(ids).size).toBe(ids.length);
   });
@@ -394,6 +472,44 @@ describe('a payload the chart can draw', () => {
     expect(pluginOptionsOf(chartOf(container)).averageLine).toEqual({});
   });
 
+  // A sprint counting nothing draws bars of no height, which a cursor cannot be over: what a reader
+  // points at is reported for the whole sprint instead, every series at that label, whether or not
+  // there is a bar under the cursor.
+  it('reports the sprint a reader points at rather than only the bars they are over', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ZERO_VALUES }));
+    const chart = chartOf(container);
+
+    expect(chart.options.interaction).toEqual(expect.objectContaining({ mode: 'index', intersect: false }));
+    expect(chart.options.hover).toEqual(expect.objectContaining({ mode: 'index', intersect: false }));
+    expect(afterBodyOf(chart)).toBeTypeOf('function');
+  });
+
+  // The average line is drawn by a plugin rather than held as a dataset, so the tooltip has no item to
+  // report it with: its reading is added to the body of the tooltip, in the payload's own word for it.
+  it('reports the average line in the tooltip while the line is drawn', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const chart = chartOf(container);
+
+    expect(afterBodyOf(chart)([])).toEqual([`${AVERAGE_LABEL}: 14.5`]);
+  });
+
+  it('leaves the average line out of the tooltip once it is switched off', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const chart = chartOf(container);
+
+    clickLegendEntry(chart, 2);
+
+    expect(isAverageLineVisible(chart)).toBe(false);
+    expect(afterBodyOf(chart)([])).toEqual([]);
+  });
+
+  it('reports no average for a payload that carries none', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready({ average: null }) }));
+    const chart = chartOf(container);
+
+    expect(afterBodyOf(chart)([])).toEqual([]);
+  });
+
   it('titles the y axis with the payload\'s own title', () => {
     const { container } = render(createElement(VelocityChart, { chartData: ready() }));
 
@@ -407,14 +523,55 @@ describe('a payload the chart can draw', () => {
     expect(scaleOf(chartOf(container), 'y').ticks).toEqual(expect.objectContaining({ maxTicksLimit: 3 }));
   });
 
-  it.each<[string, string]>([
-    [SHORT_LABEL, SHORT_LABEL],
-    [EXACT_LENGTH_LABEL, EXACT_LENGTH_LABEL],
-    [LONG_LABEL, 'A sprint with…'],
-  ])(`keeps the sprint name %s on the x axis as %s, shortening only what runs past ${MAX_LABEL_LENGTH} characters`, (label, expected) => {
+  // The room a label has is the axis' width divided among the ticks it draws, measured rather than
+  // counted in characters: a sixteen-character sprint name in an axis with room for it used to be cut
+  // to fourteen characters, and this is the case that says it is drawn whole instead.
+  it('leaves a sprint name whole when it fits the room its tick has', () => {
     const { container } = render(createElement(VelocityChart, { chartData: ready() }));
 
-    expect(tickLabelOf(chartOf(container), label)).toBe(expected);
+    expect(tickLabelOf(chartOf(container), FITTING_LABEL, WIDE_AXIS)).toBe(FITTING_LABEL);
+  });
+
+  it('shortens a sprint name that runs past the room its tick has', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const chart = chartOf(container);
+    const fitted = tickLabelOf(chart, LONG_LABEL, NARROW_AXIS);
+
+    expect(fitted).not.toBe(LONG_LABEL);
+    expect(fitted.endsWith('…')).toBe(true);
+    // What is left is the beginning of the name, with nothing taken out of the middle.
+    expect(LONG_LABEL.startsWith(fitted.slice(0, -1).trimEnd())).toBe(true);
+    // Shortening it again changes nothing, which is what says it fits: the label that comes back is one
+    // the same room holds, so no tick runs past its slot and into the label beside it.
+    expect(fitTickLabel(tickScale(chart, fitted, NARROW_AXIS), fitted)).toBe(fitted);
+  });
+
+  it('shortens a name of a hundred-odd characters to a fraction of itself', () => {
+    const { container } = render(createElement(VelocityChart, { chartData: ready() }));
+    const chart = chartOf(container);
+    const fitted = tickLabelOf(chart, VERY_LONG_LABEL, NARROW_AXIS);
+
+    expect(VERY_LONG_LABEL.length).toBeGreaterThan(100);
+    expect(fitted.endsWith('…')).toBe(true);
+    expect(fitted.length).toBeLessThan(VERY_LONG_LABEL.length / 4);
+    expect(fitTickLabel(tickScale(chart, fitted, NARROW_AXIS), fitted)).toBe(fitted);
+  });
+
+  // A context that measures nothing -- one with no 2d implementation behind it -- is stood in for by an
+  // average glyph width, so the axis shortens a name to its room either way rather than drawing all of
+  // them whole: fifty pixels of room over one tick holds seven glyphs of seven pixels.
+  it('measures by an average glyph width where the context cannot measure text', () => {
+    const measuringNothing = {
+      width: 50,
+      ticks: [{}],
+      options: { ticks: {} },
+      chart: {
+        ctx: { save: () => undefined, restore: () => undefined, measureText: () => ({ width: 0 }) },
+        options: {},
+      },
+    } as unknown as Scale;
+
+    expect(fitTickLabel(measuringNothing, 'Sprint name')).toBe('Sprint…');
   });
 
   describe('the legend', () => {
@@ -486,9 +643,9 @@ describe('the controls standing beside the canvas', () => {
     const { container } = render(createElement(VelocityChart, { chartData: ready() }));
     const group = controlsOf(container);
 
-    // The chart's own accessible name names the group too: this chart is named by the payload's
-    // summary, which is what a reader hears the drawing called.
-    expect(group).toHaveAttribute('aria-label', SUMMARY);
+    // The chart's own accessible name names the group too, so what a reader lands in and what it acts
+    // on are called the same thing: the payload's labels for the series it counts.
+    expect(group).toHaveAttribute('aria-label', CHART_NAME);
     expect(buttonsOf(group).map((button) => button.textContent)).toEqual(['Committed', 'Completed', AVERAGE_LABEL]);
     expect(buttonsOf(group).map((button) => button.getAttribute('aria-pressed'))).toEqual(['true', 'true', 'true']);
   });
@@ -568,11 +725,11 @@ describe('the controls standing beside the canvas', () => {
     const chart = chartOf(container);
 
     // The keys are an addition to the drawing rather than a change of it: the canvas stays the image
-    // it was, named by the summary and described by the table.
+    // it was, named for its series and described by the summary.
     expect(canvas.tabIndex).toBe(0);
     expect(canvas).toHaveAttribute('role', 'img');
-    expect(referenced(canvas, 'aria-labelledby')).toHaveTextContent(SUMMARY);
-    expect(referenced(canvas, 'aria-describedby').tagName).toBe('TABLE');
+    expect(canvas).toHaveAttribute('aria-label', CHART_NAME);
+    expect(referenced(canvas, 'aria-describedby')).toHaveTextContent(SUMMARY);
     // Nothing is reported until a key is pressed: the walk starts where the key points.
     expect(activePointsOf(chart)).toEqual([]);
 
@@ -680,8 +837,11 @@ describe('a payload whose text looks like markup', () => {
     expect(hostileFlag()).toBeUndefined();
     expect(container.querySelector('img')).toBeNull();
     expect(container.querySelector('b')).toBeNull();
-    expect(referenced(canvasOf(container), 'aria-labelledby')).toHaveTextContent(HOSTILE_TEXT);
-    expect(rowsOf(referenced(canvasOf(container), 'aria-describedby'))).toEqual([
+    // The chart's name and its description are the payload's text, read as text: the name carries it as
+    // the words of the series, the description as the sentence that was written about them.
+    expect(canvasOf(container)).toHaveAttribute('aria-label', HOSTILE_TEXT);
+    expect(referenced(canvasOf(container), 'aria-describedby')).toHaveTextContent(HOSTILE_TEXT);
+    expect(rowsOf(tableOf(container))).toEqual([
       [HOSTILE_TEXT, HOSTILE_TEXT],
       [HOSTILE_TEXT, '7'],
     ]);

@@ -74,10 +74,13 @@ function matchingBraceIndex(css:string, openIndex:number):number {
  *
  * The compiled sheets nest no rule inside another, so each `{` opens either a media block or a rule and
  * the prelude in front of it says which. A media block is recursed into, because what its rules have to
- * satisfy is the same scope requirement as the top-level ones.
+ * satisfy is the same scope requirement as the top-level ones. Comments are removed first: a comment in
+ * front of a rule would otherwise be read as part of that rule's prelude, since the rules are found by
+ * their braces.
  */
-function styleRules(css:string, inMediaBlock = false):StyleRule[] {
+function styleRules(source:string, inMediaBlock = false):StyleRule[] {
   const rules:StyleRule[] = [];
+  const css = source.replace(/\/\*[\s\S]*?\*\//g, '');
   let index = 0;
 
   while (index < css.length) {
@@ -135,7 +138,7 @@ describe('calendar layout stylesheet', () => {
   it('scopes every top-level rule to the React calendar element', () => {
     const topLevel = rules.filter((rule) => !rule.inMediaBlock);
 
-    expect(topLevel.length).toBe(20);
+    expect(topLevel.length).toBe(22);
     expect(unscopedSelectorsOf(topLevel)).toEqual([]);
   });
 
@@ -145,6 +148,15 @@ describe('calendar layout stylesheet', () => {
     // The page container's narrow-screen rules are the reason the sheet carries media blocks at all.
     expect(inMedia.length).toBe(4);
     expect(unscopedSelectorsOf(inMedia)).toEqual([]);
+  });
+
+  it('draws the focus ring of an event outside the event, on the day cell behind it', () => {
+    const ring = declarationsFor('op-react-calendar-view .fc-event:focus-visible');
+
+    // The shared `:focus-visible` rule supplies the outline itself; only the offset that moves it off the
+    // event's own fill is this sheet's, so the ring is never stated twice with two different colours.
+    expect(ring).toMatch(/outline-offset:\s*2px/);
+    expect(ring).not.toMatch(/outline-color|outline:/);
   });
 
   it('names neither the Angular calendar element nor any other opce- element', () => {
@@ -181,6 +193,27 @@ describe('calendar layout stylesheet', () => {
     expect(container).toMatch(/grid-template-rows:\s*auto auto auto minmax\(200px, 1fr\)/);
   });
 
+  it('takes the loading skeleton out of the column flow so the grid does not jump when data arrives', () => {
+    const skeleton = declarationsFor(`${HOST_TAG} .op-planning-loading-skeleton`);
+
+    // The skeleton is rendered above the calendar area and removed when the load ends; in flow its rows
+    // held the grid down and the grid jumped up by their height once the data arrived.
+    expect(skeleton).toMatch(/position:\s*absolute/);
+    expect(skeleton).toMatch(/inset:\s*0/);
+
+    // The box it is sized against is the content column, which the sheet makes a containing block.
+    expect(declarationsFor(`${HOST_TAG} .work-packages-partitioned-page--content-left`))
+      .toMatch(/position:\s*relative/);
+
+    // The grid's own `.fc-view-harness` is positioned, so the overlay has to be painted above it rather
+    // than under it for the loading look to stay the one the page had.
+    expect(skeleton).toMatch(/z-index:\s*1/);
+
+    // Nothing else on the sheet writes to the skeleton, and no rule for it leaves the calendar element.
+    expect(rules.map((rule) => rule.selector).filter((selector) => selector.includes('op-planning-loading-skeleton')))
+      .toEqual([`${HOST_TAG} .op-planning-loading-skeleton`]);
+  });
+
   it('applies those declarations to a mounted element in this browser', () => {
     // The point of installing the sheet rather than shipping it globally is that the rules reach a
     // custom element the browser knows nothing about, so the last case of this file measures the
@@ -210,6 +243,52 @@ describe('calendar layout stylesheet', () => {
       // The state the missing rules produced: the calendar box measures zero and FullCalendar draws
       // nothing. Here it has a height to measure whatever the page above it resolves to.
       expect(Number.parseFloat(getComputedStyle(calendar).height)).toBeGreaterThanOrEqual(200);
+    } finally {
+      host.remove();
+      style.remove();
+    }
+  });
+
+  it('leaves a mounted grid in place while the loading skeleton is rendered above it', () => {
+    // The first-load state: the skeleton and the grid are both rendered, the grid inside the content
+    // column the skeleton overlays. What the case measures is that the skeleton holds no space of its
+    // own, so the grid sits at the top of the column rather than below the skeleton's rows.
+    const style = document.createElement('style');
+    const host = document.createElement(HOST_TAG);
+    const mountNode = document.createElement('div');
+    const column = document.createElement('div');
+    const skeleton = document.createElement('div');
+    const skeletonRow = document.createElement('div');
+    const calendar = document.createElement('div');
+    const grid = document.createElement('div');
+
+    style.id = CALENDAR_LAYOUT_STYLE_ID;
+    style.textContent = CALENDAR_LAYOUT_CSS;
+    column.className = 'work-packages-partitioned-page--content-left';
+    skeleton.className = 'op-planning-loading-skeleton';
+    skeletonRow.style.height = '150px';
+    calendar.className = 'op-wp-calendar';
+    grid.className = 'fc';
+    skeleton.append(skeletonRow);
+    calendar.append(grid);
+    column.append(skeleton, calendar);
+    mountNode.append(column);
+    host.append(mountNode);
+
+    document.head.append(style);
+    document.body.append(host);
+
+    try {
+      const skeletonStyle = getComputedStyle(skeleton);
+
+      expect(skeletonStyle.position).toBe('absolute');
+      expect(skeletonStyle.zIndex).toBe('1');
+
+      // Out of flow: the grid starts at the column's own top edge, and the skeleton's rows no longer
+      // stand between the two. The defect was the grid starting 332px lower.
+      expect(calendar.offsetTop).toBe(0);
+      expect(skeleton.offsetTop).toBe(0);
+      expect(skeleton.offsetHeight).toBeGreaterThanOrEqual(calendar.offsetHeight);
     } finally {
       host.remove();
       style.remove();
