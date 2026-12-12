@@ -116,6 +116,12 @@ export interface FilterValueProps {
   onRemove:() => void;
   /** Focuses the value editor of a row that was just added. */
   shouldFocus?:boolean;
+  /**
+   * Reports that the row has taken the keyboard, which spends the `shouldFocus` request. The row of a filter
+   * the user has just added takes the focus once: every later mount of its editor — the panel re-reading the
+   * query form remounts it, and so does a restored URL — leaves the keyboard where the user has it.
+   */
+  onFocusTaken?:(id:string) => void;
 }
 
 /** One entry of the operator select, and of an inline allowed-values collection. */
@@ -191,12 +197,26 @@ const VALUE_SEPARATOR = '\u0000';
  * the panel renders these rows as its items and owns nothing of the row's own markup.
  */
 export function FilterValue({
-  filter, schema: publishedSchema, onChange, onRemove, shouldFocus = false,
+  filter, schema: publishedSchema, onChange, onRemove, shouldFocus = false, onFocusTaken,
 }:FilterValueProps):ReactElement {
   const { t } = useI18n();
   const toast = useToast();
 
   const instance = useMemo(() => readFilterInstance(filter), [filter]);
+
+  /**
+   * Spends the focus request the moment the row holds the keyboard.
+   *
+   * The row asks its editor for the focus when the user adds the filter, and that ask is worth one focus: an
+   * editor that mounts again later — the panel drops the schemas it holds while it re-reads the form the query
+   * names, and the editor comes back when that read settles — would otherwise move the keyboard out of
+   * whatever the user is typing in, which is a field of the toolbar as often as not.
+   */
+  const claimFocus = useCallback(() => {
+    if (shouldFocus) {
+      onFocusTaken?.(instance.id);
+    }
+  }, [instance.id, onFocusTaken, shouldFocus]);
 
   // The operator is drafted locally: the select has to answer the user immediately, and the view
   // that owns the query answers asynchronously whenever a change needs a round trip.
@@ -350,7 +370,14 @@ export function FilterValue({
   }
 
   return (
-    <li id={`filter_${instance.id}`} className="advanced-filters--filter op-query-filter">
+    <li
+      id={`filter_${instance.id}`}
+      className="advanced-filters--filter op-query-filter"
+      // Focus does not bubble, `focusin` does, and React hands this handler the latter: the row learns that
+      // its editor holds the keyboard whichever editor it is — a field of its own, or the ng-select input the
+      // hosted element focuses inside itself.
+      onFocus={claimFocus}
+    >
       <label
         htmlFor={`operators-${instance.id}`}
         className="advanced-filters--filter-name"

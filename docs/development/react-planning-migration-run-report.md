@@ -374,7 +374,7 @@ Two further spec files are additions this migration made to the captcha module �
 
 A fifteenth spec file differs from `084d8d62645` and is not this migration's:
 `spec/config/filter_parameter_logging_spec.rb`, +29 lines, came from the log-filtering unit merged into this branch at
-`56c8abe90e8`. Section 6's disclosure of the eight changed paths that depart from §0.2.1 as written carries it
+`56c8abe90e8`. Section 6's disclosure of the nine changed paths that depart from §0.2.1 as written carries it
 together with the initializer it covers, so the branch's whole spec delta from `084d8d62645` is reachable from this
 section:
 `git diff --name-only 084d8d62645..HEAD -- '*_spec.rb'` names 15 files, and they are these nine, the three end-to-end
@@ -640,7 +640,7 @@ Every `npm` command below is `npm -C frontend run <script>` from the repository 
 | Spec typecheck | `typecheck:spec` | 0 errors | — | exit 0 | pass |
 | Frontend lint | `lint` | 0 errors | 286 | 286, 0 new | pre-existing only |
 | Angular tree untouched | `git diff --name-status 084d8d62645 -- …` | empty | — | empty | pass |
-| Files outside §0.2.1 | `git diff --name-status 5c788efa2a7..HEAD` compared path by path against §0.2.1's rows and wildcards | no changed path outside the list | — | 175 paths; 8 depart — 7 outside the list, 1 enumerated as CREATE and updated | not met — reported in section 6 per §0.2.3, and the check cannot pass until §0.2.1 names the seven and records the eighth's mode as an update |
+| Files outside §0.2.1 | `git diff --name-status 5c788efa2a7..HEAD` compared path by path against §0.2.1's rows and wildcards | no changed path outside the list | — | 178 paths; 9 depart — 8 outside the list, 1 enumerated as CREATE and updated | not met — reported in section 6 per §0.2.3, and the check cannot pass until §0.2.1 names the eight and records the ninth's mode as an update |
 | No CSP change | `git diff 084d8d62645 -- <policy> <controller>` | empty | — | empty | pass |
 | CSP sources before and after | the `Content-Security-Policy` response header of the perform page and of a calendar page, captured at `084d8d62645` and on the switched tree and compared directive by directive with the per-request nonce normalised | identical source sets | — | identical, 15 directives each | pass |
 | No variant inline script | `grep -c nonced_javascript_tag …` | `0` — §0.11.5's pass condition, §0.9.7's proof and §0.3.1's "zero `nonced_javascript_tag` calls" | 3 | 0 | pass |
@@ -938,13 +938,13 @@ strip, the project include control and the focus ring — is kept the same way, 
 stylesheet outside that pattern is created or edited: the tree's `frontend/src/global_styles` is byte-identical to
 the one the branch started from. Section 7 records those three modules rule by rule, together with the one layout
 rule that is not in a module at all — the height reservation the three chart templates pass in their own markup.
-§0.2.1's list does not, however, hold for every path this branch writes: eight changed paths depart from it as written
-— seven of them matching no row and no wildcard it states, the eighth enumerated there only as a file this plan creates
+§0.2.1's list does not, however, hold for every path this branch writes: nine changed paths depart from it as written
+— eight of them matching no row and no wildcard it states, the ninth enumerated there only as a file this plan creates
 where this branch updated it — and none of them is left for a reader to infer.
 
-**Eight changed paths depart from §0.2.1 as written, and are reported here.** §0.2.3 asks for a need outside that list
-to be "reported rather than absorbed", and this is that report: `git diff --name-status 5c788efa2a7..HEAD` carries 175
-paths, seven of which match no row and no wildcard §0.2.1 states and one more of which §0.2.1 names only as a file this
+**Nine changed paths depart from §0.2.1 as written, and are reported here.** §0.2.3 asks for a need outside that list
+to be "reported rather than absorbed", and this is that report: `git diff --name-status 5c788efa2a7..HEAD` carries 178
+paths, eight of which match no row and no wildcard §0.2.1 states and one more of which §0.2.1 names only as a file this
 plan creates while this branch updated it.
 
 - `frontend/src/stimulus/controllers/dynamic/react/load-element-module.ts`, its colocated
@@ -963,6 +963,18 @@ plan creates while this branch updated it.
   follows the loaded query document's own `update` action, and gave the file the `frozen_string_literal` magic comment
   it lacked. It is test support for the enumerated calendar feature specs, it changes no application behaviour, and
   section 6 records the assertion it serves.
+- `modules/team_planner/spec/support/pages/team_planner.rb`. §0.2.1 enumerates
+  `modules/team_planner/spec/features/**/*_spec.rb` and no support file, so the team planner page object is outside it.
+  Its one change is a wait. `Pages::TeamPlanner#open_add_user_input` now clicks the add-assignee affordance until the
+  lane it opens is on the page, retrying the click because a click the page has not taken is otherwise waited out, and
+  then waits up to 60 s for the search field that lane renders only after the planner has read its candidate principals
+  (`AddAssignee.tsx:686-687` returns nothing while that read is in flight). The pre-change helper polled one fixed 30 s
+  window for the field and answered a lost click only by reloading the whole planner; the reload retry is kept as the
+  last resort. It is test support for the enumerated team planner feature specs, it changes no existing selector, no
+  expectation and no application behaviour, and it is what makes
+  `modules/team_planner/spec/features/team_planner_spec.rb:355` pass in the whole-tree gate, where it had failed with
+  `Capybara::ElementNotFound` raised from this helper although it passed alone — a wait shorter than the read
+  it was waiting for.
 - `config/initializers/filter_parameter_logging.rb`, `spec/config/filter_parameter_logging_spec.rb` and
   `config/environments/development.rb`. Not enumerated anywhere. They landed on this branch from the log-filtering unit
   (`56c8abe90e8`), not from either workstream of this plan. The initializer adds `g-recaptcha-response` and
@@ -978,13 +990,15 @@ assertion that the filter holds; `config/environments/development.rb` arrived wi
 with its change rather than being split off from it;
 `frontend/src/stimulus/controllers/dynamic/react/load-element-module.ts` is the shared module all five enumerated
 loaders import and its colocated `load-element-module.spec.ts` and the folder-level `element-loaders.spec.ts` are that
-folder's own coverage; `modules/calendar/spec/support/pages/calendar.rb` is the page object the enumerated calendar
-spec drives; and `modules/team_planner/spec/features/query_handling_spec.rb` is an enumerated path whose only departure
-is the mode this report records. No in-scope change removes any of those six — one is the other unit's landed change,
-three are files inside a folder the plan creates, one is support for an enumerated path, and one is an enumerated path
-whose only departure is the mode — so §0.10.1 constraint 3's mechanical check cannot pass on this branch until the plan's
-owner names the seven in §0.2.1 and records the eighth's mode as an update. That check is the "Files outside §0.2.1" row
-of section 5, and this report is the "reported rather than absorbed" record §0.2.3 asks for.
+folder's own coverage; `modules/calendar/spec/support/pages/calendar.rb` and
+`modules/team_planner/spec/support/pages/team_planner.rb` are the page objects the enumerated calendar and team planner
+feature specs drive; and `modules/team_planner/spec/features/query_handling_spec.rb` is an enumerated path whose only
+departure is the mode this report records. No in-scope change removes any of those nine — three arrived with the
+log-filtering unit, three are files inside a folder the plan creates, two are page objects supporting enumerated specs,
+and one is an enumerated path whose only departure is the mode — so §0.10.1 constraint 3's mechanical check cannot pass
+on this branch until the plan's owner names the eight in §0.2.1 and records the ninth's mode as an update. That check is
+the "Files outside §0.2.1" row of section 5, and this report is the "reported rather than absorbed" record §0.2.3 asks
+for.
 
 **Two builders no shipped code called are removed from the inventory.** `usersPath` (the add-assignee pane searches
 `principalsPath`, the resource the replaced Angular component searched) and `configurationPath` (no code in the React

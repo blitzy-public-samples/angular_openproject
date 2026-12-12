@@ -37,6 +37,7 @@ import AverageLinePlugin, {
 } from './plugins/averageLine';
 import LegendTouchTargetsPlugin from './plugins/legendTouchTargets';
 import { getCSSVariable } from './series';
+import { useChartResize } from './useChartResize';
 import { ChartControls, useChartTooltipKeyboard } from './chartControls';
 import { NoResults } from '../components/NoResults';
 import { useI18n } from '../i18n/useI18n';
@@ -392,6 +393,7 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
 
   // A reading handle rather than an owner: `react-chartjs-2` creates and releases the chart.
   const chartRef = useRef<Chart<'bar'>|null>(null);
+  const resizeBox = useChartResize(chartRef);
   const keyboard = useChartTooltipKeyboard(chartRef);
 
   // Settled once rather than per render: an id that moved would leave the canvas pointing at nothing.
@@ -472,7 +474,7 @@ export function VelocityChart({ chartData }:VelocityChartProps) {
 
   return (
     <>
-      <div className="position-relative" style={{ height: '320px' }}>
+      <div className="position-relative" style={{ height: '320px' }} ref={resizeBox}>
         <Bar
           ref={chartRef}
           data={barChartData}

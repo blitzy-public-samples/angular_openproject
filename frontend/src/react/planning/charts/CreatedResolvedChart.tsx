@@ -40,6 +40,7 @@ import {
 import { nonWorkingDaysColor } from './plugins/nonWorkingDays';
 import { useSeriesChart } from './useSeriesChart';
 import type { UseSeriesChartOptions } from './useSeriesChart';
+import { useChartResize } from './useChartResize';
 import { ChartControls, useChartTooltipKeyboard } from './chartControls';
 import { NoResults } from '../components/NoResults';
 import { useI18n } from '../i18n/useI18n';
@@ -156,6 +157,11 @@ export function CreatedResolvedChart({ chartData, dateFormat, timeFormat }:Creat
 
   // A reading handle rather than an owner: `react-chartjs-2` creates and releases the chart.
   const chartRef = useRef<Chart<'line'>|null>(null);
+
+  // The box the canvas fills: a chart measured for the box it was created in is measured again for this one,
+  // so a view that comes back draws at the width it has rather than at the width it was measured with.
+  const resizeBox = useChartResize(chartRef);
+
   const keyboard = useChartTooltipKeyboard(chartRef);
 
   // A payload this chart cannot read and one holding nothing to draw leave the reader in the same place,
@@ -178,7 +184,7 @@ export function CreatedResolvedChart({ chartData, dateFormat, timeFormat }:Creat
 
   return (
     <>
-      <div className="position-relative mx-auto op-sprint-chart--canvas">
+      <div className="position-relative mx-auto op-sprint-chart--canvas" ref={resizeBox}>
         <Line
           // A reading handle: `react-chartjs-2` types the slot as holding `undefined` between charts,
           // which is reconciled here rather than by changing what either promises.

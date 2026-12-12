@@ -52,14 +52,13 @@ const BOUNDARY_LOG_LABEL = 'React planning view failed to render';
 const CHILD_TEXT = 'child content';
 const HANDLED_FAILURE_TEXT = 'The query could not be loaded.';
 const HOSTILE_MESSAGE = '<img src=x onerror="window.pwned = true">';
-const RAW_THROWN_TEXT = 'render failed';
 
 /**
- * The key the default fallback reads, and whatever the translator answers it. The assertions compare
- * against the stub's answer rather than against a translation, which no spec asserts.
+ * The existing key the default fallback shows in place of the exception's own message. The locale is
+ * stubbed to echo the key it is handed, so what is asserted here is the key the boundary read rather than
+ * a sentence a locale file happens to hold.
  */
-const ERROR_MESSAGE_KEY = 'js.error.internal';
-const TRANSLATED_MESSAGE = 'translated-placeholder';
+const INTERNAL_ERROR_KEY = 'js.error.internal';
 
 type BoundaryOptions = Omit<ErrorBoundaryProps, 'children'>;
 
@@ -113,8 +112,6 @@ function mountBoundary(children:ReactNode, options:BoundaryOptions = {}) {
 describe('ErrorBoundary', () => {
   let consoleErrorSpy:MockInstance<typeof console.error>;
 
-  const translateMock = vi.fn();
-
   const boundaryLogCalls = () => consoleErrorSpy.mock.calls
     .filter(([first]) => first === BOUNDARY_LOG_LABEL);
 
@@ -124,13 +121,9 @@ describe('ErrorBoundary', () => {
       // `onCaughtError` as well. Silencing keeps the spec output readable; the
       // assertions below count only the entries the boundary itself writes.
     });
-
-    // The fallback reads its message through the global translator, as every
-    // view does, so the expected text comes from the stub rather than from a
-    // translation this spec would have to spell out.
-    translateMock.mockReset();
-    translateMock.mockReturnValue(TRANSLATED_MESSAGE);
-    vi.stubGlobal('I18n', { t: translateMock, locale: 'en' });
+    // The boundary reads its message through the i18n seam, whose `t` is the page's: echoing the key is what
+    // makes a case prove the key was read rather than which words the locale happens to hold for it.
+    vi.stubGlobal('I18n', { locale: 'en', t: (key:string) => key });
   });
 
   afterEach(() => {
@@ -147,24 +140,25 @@ describe('ErrorBoundary', () => {
     expect(boundaryLogCalls()).toHaveLength(0);
   });
 
-  it('replaces the view with the plain default fallback and logs once when a child throws during render', () => {
+  it('replaces the view with the default fallback and logs once when a child throws during render', () => {
     const { container, queryByText } = mountBoundary(
-      createElement(ChildView, { shouldThrow: true, message: RAW_THROWN_TEXT }),
+      createElement(ChildView, { shouldThrow: true, message: 'render failed' }),
     );
 
     const fallback = container.querySelector('[role="alert"]');
 
     expect(fallback).toHaveClass('op-planning-error');
-    expect(fallback).toHaveTextContent(TRANSLATED_MESSAGE);
-    expect(translateMock).toHaveBeenCalledWith(ERROR_MESSAGE_KEY, {});
-    // The exception's own text is for the log: the user is shown a plain message.
-    expect(container).not.toHaveTextContent(RAW_THROWN_TEXT);
+    // The reader is given the locale's plain sentence; the exception's own message carries the engine's
+    // wording and the build's identifiers, and belongs in the boundary's log alone.
+    expect(fallback).toHaveTextContent(INTERNAL_ERROR_KEY);
+    expect(fallback).not.toHaveTextContent('render failed');
     expect(queryByText(CHILD_TEXT)).toBeNull();
 
     const boundaryLogs = boundaryLogCalls();
 
     expect(boundaryLogs).toHaveLength(1);
     expect(boundaryLogs[0][1]).toBeInstanceOf(Error);
+    expect(boundaryLogs[0][1]).toHaveProperty('message', 'render failed');
   });
 
   it('renders a supplied fallback verbatim instead of the default one', () => {
@@ -180,12 +174,12 @@ describe('ErrorBoundary', () => {
     expect(container).not.toHaveTextContent(CHILD_TEXT);
   });
 
-  it('keeps a thrown markup message out of the view instead of rendering it as text', () => {
+  it('shows the plain message rather than the markup the caught message carries', () => {
     const { container } = mountBoundary(
       createElement(ChildView, { shouldThrow: true, message: '<b>bold</b>' }),
     );
 
-    expect(container.querySelector('.op-planning-error')).toHaveTextContent(TRANSLATED_MESSAGE);
+    expect(container.querySelector('.op-planning-error')).toHaveTextContent(INTERNAL_ERROR_KEY);
     expect(container).not.toHaveTextContent('<b>bold</b>');
     expect(container.querySelector('b')).toBeNull();
   });
@@ -201,13 +195,13 @@ describe('ErrorBoundary', () => {
     expect(boundaryLogCalls()).toHaveLength(0);
   });
 
-  it('never shows a hostile thrown message, so it can create no markup', () => {
-    const { container, queryByText } = mountBoundary(
+  it('renders the plain message rather than a hostile one, creating no markup from it', () => {
+    const { container, getByText } = mountBoundary(
       createElement(ChildView, { shouldThrow: true, message: HOSTILE_MESSAGE }),
     );
 
-    expect(container.querySelector('.op-planning-error')).toHaveTextContent(TRANSLATED_MESSAGE);
-    expect(queryByText(HOSTILE_MESSAGE)).toBeNull();
+    expect(getByText(INTERNAL_ERROR_KEY)).toHaveTextContent(INTERNAL_ERROR_KEY);
+    expect(container).not.toHaveTextContent(HOSTILE_MESSAGE);
     expect(container.querySelector('img')).toBeNull();
     expect((window as unknown as Record<string, unknown>).pwned).toBeUndefined();
   });
@@ -227,9 +221,9 @@ describe('ErrorBoundary', () => {
   });
 
   /**
-   * A component can throw any value, `null` included, and the boundary must
-   * contain every one of them. The thrown value is logged once and never read
-   * for the message, so each of these renders the same plain one.
+   * A component can throw any value, `null` included, and the boundary must contain every one of them. The
+   * object case carries a `message` property without being an `Error`, which the fallback would have shown
+   * had it still been reading the thrown value rather than the locale's own sentence.
    */
   it.each<[string, unknown]>([
     ['a thrown string', 'boom'],
@@ -237,7 +231,7 @@ describe('ErrorBoundary', () => {
     ['a thrown undefined', undefined],
     ['a thrown number', 42],
     ['a thrown plain object with a message property', { message: 'not an error' }],
-  ])('contains %s and renders the plain default fallback', (_thrownKind, thrownValue) => {
+  ])('contains %s and shows the plain message', (_thrownKind, thrownValue) => {
     const ThrowingView = ():ReactNode => {
       throw thrownValue;
     };
@@ -247,12 +241,104 @@ describe('ErrorBoundary', () => {
     const fallback = container.querySelector('[role="alert"]');
 
     expect(fallback).toHaveClass('op-planning-error');
-    expect(fallback).toHaveTextContent(TRANSLATED_MESSAGE);
+    expect(fallback?.textContent).toBe(INTERNAL_ERROR_KEY);
     expect(queryByText(CHILD_TEXT)).toBeNull();
 
     const boundaryLogs = boundaryLogCalls();
 
     expect(boundaryLogs).toHaveLength(1);
     expect(boundaryLogs[0][1]).toBe(thrownValue);
+  });
+
+  /**
+   * The boundary is the page's last line of defence, so its own fallback cannot depend on the locale having
+   * been initialised: a page whose `window.I18n` is missing, or whose `t` is not a function or throws, is
+   * shown an empty message rather than a second exception raised from inside the fallback.
+   */
+  it.each<[string, () => void]>([
+    ['the page carries no window.I18n at all', () => vi.stubGlobal('I18n', undefined)],
+    ['window.I18n carries no t at all', () => vi.stubGlobal('I18n', { locale: 'en' })],
+    ['window.I18n carries a t that is not a function', () => vi.stubGlobal('I18n', { locale: 'en', t: 'no function' })],
+    ['window.I18n carries a t that throws', () => vi.stubGlobal('I18n', {
+      locale: 'en',
+      t: () => {
+        throw new Error('no locale loaded');
+      },
+    })],
+  ])('shows an empty message rather than throwing when %s', (_name, breakI18n) => {
+    breakI18n();
+
+    const { container } = mountBoundary(createElement(ChildView, { shouldThrow: true }));
+
+    const fallback = container.querySelector('[role="alert"]');
+
+    expect(fallback).toHaveClass('op-planning-error');
+    expect(fallback?.textContent).toBe('');
+    expect(boundaryLogCalls()).toHaveLength(1);
+  });
+
+  /**
+   * The boundary holds the error it caught for the life of the mount unless it is told the view is drawn
+   * from something else, which is what `resetKey` says: a payload written after a failed render is a new
+   * input, and the view it builds deserves its own render.
+   */
+  it('clears the error it latched and renders the view again when its resetKey changes', () => {
+    const { container, getByText, rerender } = mountBoundary(
+      createElement(ChildView, { shouldThrow: true }),
+      { resetKey: 'first payload' },
+    );
+
+    expect(container.querySelector('.op-planning-error')).not.toBeNull();
+    expect(boundaryLogCalls()).toHaveLength(1);
+
+    rerender(createElement(
+      ErrorBoundary,
+      { resetKey: 'second payload', children: createElement(ChildView) },
+    ));
+
+    expect(getByText(CHILD_TEXT)).toBeInTheDocument();
+    expect(container.querySelector('.op-planning-error')).toBeNull();
+    // The view that replaced the failed one threw nothing, so there is nothing more to report.
+    expect(boundaryLogCalls()).toHaveLength(1);
+  });
+
+  it('reports the exception again when the view drawn for the new resetKey throws as well', () => {
+    const { container, rerender } = mountBoundary(
+      createElement(ChildView, { shouldThrow: true, message: 'first payload' }),
+      { resetKey: 'first payload' },
+    );
+
+    rerender(createElement(
+      ErrorBoundary,
+      {
+        resetKey: 'second payload',
+        children: createElement(ChildView, { shouldThrow: true, message: 'second payload' }),
+      },
+    ));
+
+    expect(container.querySelector('[role="alert"]')).toHaveTextContent(INTERNAL_ERROR_KEY);
+
+    const boundaryLogs = boundaryLogCalls();
+
+    // One entry per exception: a view that throws again is a new failure rather than the one already told.
+    expect(boundaryLogs).toHaveLength(2);
+    expect(boundaryLogs[1][1]).toHaveProperty('message', 'second payload');
+  });
+
+  /**
+   * Without a key the boundary behaves as it always has: one latch for the life of the mount, and no render
+   * of the children it replaced. A key that is handed over unchanged says the same thing about the input.
+   */
+  it.each<[string, BoundaryOptions, BoundaryOptions]>([
+    ['the boundary is given no resetKey at all', {}, {}],
+    ['the resetKey it is given does not change', { resetKey: 'same payload' }, { resetKey: 'same payload' }],
+  ])('keeps the error it latched when %s', (_name, firstMount, secondMount) => {
+    const { container, rerender } = mountBoundary(createElement(ChildView, { shouldThrow: true }), firstMount);
+
+    rerender(createElement(ErrorBoundary, { ...secondMount, children: createElement(ChildView) }));
+
+    expect(container.querySelector('[role="alert"]')).toHaveClass('op-planning-error');
+    expect(container).not.toHaveTextContent(CHILD_TEXT);
+    expect(boundaryLogCalls()).toHaveLength(1);
   });
 });

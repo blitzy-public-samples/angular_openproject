@@ -62,6 +62,7 @@ import {
   nonWorkingDatasetIndex,
   parseSeriesChartData,
   seriesHasData,
+  seriesStyleFor,
   seriesWithNonWorkingDays,
   spokenDays,
   spokenSummary,
@@ -188,6 +189,19 @@ function parsed<Key extends string>(
 function seriesFor<Key extends string>(data:SeriesChartData<Key>):ChartSeries<Key|NonWorkingKey>[] {
   return seriesWithNonWorkingDays(data, NON_WORKING_LABEL);
 }
+
+// A series id no chart declares a style for: the payload reads as a chart's own, and there is nothing the
+// chart can draw the series with. The parser types every id it reads as one of the chart's own, which is
+// how such an id reaches the style lookup at runtime.
+const UNLISTED_SERIES_ID = 's1';
+
+function unlistedSeries():ChartSeries<SeriesKey>[] {
+  return parsed<SeriesKey>([
+    { id: UNLISTED_SERIES_ID, label: 'Unknown series', data: [point('2026-10-12T09:00:00.000Z', 3)] },
+  ]).series;
+}
+
+const unlistedSeriesMessage = (id:string) => `The chart data holds the series "${id}", which this chart does not draw.`;
 
 function optionsFor(
   data:SeriesChartData<SeriesKey>,
@@ -324,6 +338,25 @@ describe('yAxisMaximum', () => {
   });
 });
 
+describe('seriesStyleFor', () => {
+  it.each<SeriesKey|NonWorkingKey>(['created', 'resolved', NON_WORKING_KEY])(
+    'returns the style the chart declares for the id "%s"',
+    (id) => {
+      expect(seriesStyleFor(SERIES_STYLE, id)).toBe(SERIES_STYLE[id]);
+    },
+  );
+
+  // The style map is a constant of the chart, so an id the payload carries and the chart does not draw has
+  // nothing to be drawn with: it is the payload that is malformed, and naming the id is what lets the chart
+  // report it as such rather than fail on a value that was never there.
+  it('reports an id the chart does not declare as malformed data rather than returning nothing', () => {
+    const [entry] = unlistedSeries();
+
+    expect(() => seriesStyleFor(SERIES_STYLE, entry.id)).toThrow(MalformedChartDataError);
+    expect(() => seriesStyleFor(SERIES_STYLE, entry.id)).toThrow(unlistedSeriesMessage(UNLISTED_SERIES_ID));
+  });
+});
+
 describe('buildDatasets', () => {
   const datasetsOf = (
     series:unknown[],
@@ -432,6 +465,14 @@ describe('buildDatasets', () => {
 
     expect(resolved.fill).toBe(false);
   });
+
+  // The datasets were the first place a series the chart declares no style for turned into a `TypeError`
+  // read out of an `undefined` style, which is what surfaced the engine's own words to the reader: the
+  // lookup now names the id, so the chart can report the payload as the malformed thing it is.
+  it('reports a series the chart declares no style for rather than failing on undefined', () => {
+    expect(() => buildDatasets(unlistedSeries(), SERIES_STYLE)).toThrow(MalformedChartDataError);
+    expect(() => buildDatasets(unlistedSeries(), SERIES_STYLE)).toThrow(unlistedSeriesMessage(UNLISTED_SERIES_ID));
+  });
 });
 
 describe('legendLabels', () => {
@@ -456,10 +497,10 @@ describe('legendLabels', () => {
     return document.body.appendChild(document.adoptNode(parsedDocument.querySelector('canvas')!));
   }
 
-  function labelsOf(
+  function chartFor(
     data:SeriesChartData<SeriesKey>,
     style:Record<SeriesKey|NonWorkingKey, SeriesStyle<SeriesKey>> = SERIES_STYLE,
-  ):LegendItem[] {
+  ):{ chart:Chart; series:ChartSeries<SeriesKey|NonWorkingKey>[] } {
     const series = seriesFor(data);
     const canvas = canvasForChart();
     // Chart.js types the instance by the points it holds, while the module takes the ambient `Chart`
@@ -472,6 +513,15 @@ describe('legendLabels', () => {
 
     liveCharts.push(chart);
     liveCanvases.push(canvas);
+
+    return { chart, series };
+  }
+
+  function labelsOf(
+    data:SeriesChartData<SeriesKey>,
+    style:Record<SeriesKey|NonWorkingKey, SeriesStyle<SeriesKey>> = SERIES_STYLE,
+  ):LegendItem[] {
+    const { chart, series } = chartFor(data, style);
 
     return legendLabels(chart, series, style);
   }
@@ -502,6 +552,17 @@ describe('legendLabels', () => {
     // style replaces.
     expect(created).toMatchObject({ pointStyle: 'rect', lineDash: [], lineWidth: 1 });
     expect(resolved).toMatchObject({ pointStyle: 'line', lineDash: [6, 4], lineWidth: 2 });
+  });
+
+  // Each label's swatch is read through the same lookup the datasets are built with, and the series it is
+  // read against are the caller's rather than the chart's own: an id the chart declares no style for is
+  // reported here as well, instead of destructuring a swatch off a value that is not there.
+  it('reports a series the chart declares no style for rather than reading a swatch off undefined', () => {
+    const { chart } = chartFor(parsed<SeriesKey>(bothSeries()));
+
+    expect(() => legendLabels(chart, unlistedSeries(), SERIES_STYLE)).toThrow(MalformedChartDataError);
+    expect(() => legendLabels(chart, unlistedSeries(), SERIES_STYLE))
+      .toThrow(unlistedSeriesMessage(UNLISTED_SERIES_ID));
   });
 });
 

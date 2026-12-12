@@ -103,6 +103,8 @@ interface CandidateEntry {
   operator:string;
   /** The operator whose values the row offers an editor for; absent leaves the row's value cell empty. */
   valuesFor?:string;
+  /** The `values.type` those values carry, which is the editor the row renders for them. */
+  valueType?:string;
 }
 
 function filterLink(id:string, title:string) {
@@ -135,7 +137,7 @@ function queryOf(entries:FilterEntry[], formHref:string|null = FORM_HREF) {
 }
 
 /** The per-operator schemas of a filter: the values schema of the operator a row offers them for. */
-function valuesDependency(valuesFor:string|undefined):Record<string, unknown> {
+function valuesDependency(valuesFor:string|undefined, valueType = '[1]Status'):Record<string, unknown> {
   if (valuesFor === undefined) {
     return {};
   }
@@ -143,7 +145,7 @@ function valuesDependency(valuesFor:string|undefined):Record<string, unknown> {
   return {
     [valuesFor]: {
       values: {
-        type: '[1]Status',
+        type: valueType,
         _links: { allowedValues: [{ href: '/api/v3/statuses/1', title: 'New' }] },
       },
     },
@@ -153,13 +155,15 @@ function valuesDependency(valuesFor:string|undefined):Record<string, unknown> {
 interface InstanceSchemaOptions {
   /** The operator href whose values the row should offer an editor for. */
   valuesFor?:string;
+  /** The `values.type` those values carry. */
+  valueType?:string;
 }
 
 /**
  * The schema of one applied filter, in the form-embedded shape that carries its allowed operators and
  * the values they take. It answers the read a row issues when the query form published none for it.
  */
-function instanceSchemaOf({ valuesFor }:InstanceSchemaOptions = {}) {
+function instanceSchemaOf({ valuesFor, valueType }:InstanceSchemaOptions = {}) {
   return {
     operator: {
       _links: {
@@ -169,7 +173,7 @@ function instanceSchemaOf({ valuesFor }:InstanceSchemaOptions = {}) {
         ],
       },
     },
-    _dependencies: [{ dependencies: valuesDependency(valuesFor) }],
+    _dependencies: [{ dependencies: valuesDependency(valuesFor, valueType) }],
   };
 }
 
@@ -207,7 +211,11 @@ function publishedSchemaOf(entry:CandidateEntry) {
         ],
       },
     },
-    _dependencies: [{ _type: 'SchemaDependency', on: 'operator', dependencies: valuesDependency(entry.valuesFor) }],
+    _dependencies: [{
+      _type: 'SchemaDependency',
+      on: 'operator',
+      dependencies: valuesDependency(entry.valuesFor, entry.valueType),
+    }],
     _links: { self: { href: `${INSTANCE_SCHEMA_PREFIX}${entry.id}` } },
   };
 }
@@ -247,6 +255,11 @@ interface Responses {
    * document arriving and the schemas it publishes settling.
    */
   formHeldUntil?:Promise<void>;
+  /**
+   * The row schemas' answer, held back the same way, so a case can read a row that the panel's own re-read
+   * has taken the schema of, before that row reads the one its own relation names.
+   */
+  rowHeldUntil?:Promise<void>;
 }
 
 /**
@@ -272,7 +285,12 @@ const outsideInventory:string[] = [];
 
 /** Answers the API reads the panel and its rows make, and fails them when asked to. */
 function respondWith({
-  schema = formOf([]), row = instanceSchemaOf(), failing = false, formFails = false, formHeldUntil,
+  schema = formOf([]),
+  row = instanceSchemaOf(),
+  failing = false,
+  formFails = false,
+  formHeldUntil,
+  rowHeldUntil,
 }:Responses = {}) {
   const mock = vi.fn((url:string, init?:RequestInit):Promise<Response> => {
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -300,6 +318,10 @@ function respondWith({
 
     if (formHeldUntil !== undefined && url.startsWith(FORM_HREF)) {
       return formHeldUntil.then(() => halResponse(schema));
+    }
+
+    if (rowHeldUntil !== undefined && !url.startsWith(FORM_HREF)) {
+      return rowHeldUntil.then(() => halResponse(row));
     }
 
     return Promise.resolve(halResponse(url.startsWith(FORM_HREF) ? schema : row));
@@ -1031,6 +1053,174 @@ describe('FilterContainer', () => {
         .toBe('true');
     });
     expect(container.querySelector('#filter_status opce-autocompleter')).toBeNull();
+  });
+
+  it('takes the focus for the row just added, and leaves it where the user has it when that row renders again', async () => {
+    const { container, rerender } = await mountContainer({
+      query: queryOf([{ id: 'status' }]),
+      // The form publishes the filter the case adds, and its value is a whole number, so the row it renders
+      // after the selection is the one the recorded flow adds: a number field the user types into.
+      schema: formOf([
+        { id: 'status', name: 'Status', operator: STATUS_OPERATOR },
+        {
+          id: 'percentageDone',
+          name: '% Complete',
+          operator: IS_OPERATOR,
+          valuesFor: IS_OPERATOR,
+          valueType: '[1]Integer',
+        },
+      ]),
+    });
+
+    await waitFor(() => {
+      expect(offeredFilters(container)).toHaveLength(1);
+    });
+    selectOfferedFilter(container, 'percentageDone');
+
+    const numberField = await waitFor(() => {
+      const field = container.querySelector<HTMLInputElement>('input#values-percentageDone');
+
+      if (field === null) {
+        throw new Error('the row of the added filter has rendered no value editor yet');
+      }
+
+      return field;
+    });
+
+    // The filter just added is ready to type in: that focus is the whole point of the request the panel makes.
+    expect(document.activeElement).toBe(numberField);
+
+    // The view answers with the query carrying the filter, and the user moves on to the toolbar to rename the
+    // view, leaving the keyboard in the toolbar's field.
+    await rerender({
+      query: queryOf([{ id: 'status' }, { id: 'percentageDone', operator: IS_OPERATOR, values: ['25'] }]),
+    });
+    const toolbarField = document.createElement('input');
+    document.body.append(toolbarField);
+    toolbarField.focus();
+    expect(document.activeElement).toBe(toolbarField);
+
+    // Saving the view replaces the query document the panel reads, so the panel asks the form the new document
+    // names for its schemas again: it drops the ones it holds, which takes every row's value editor off the page,
+    // and the editors come back when the form answers. That second mount is what moved the keyboard out of the
+    // toolbar's field and dropped the characters typed into it.
+    const form = heldAnswer();
+    const row = heldAnswer();
+    respondWith({
+      schema: formOf([
+        { id: 'status', name: 'Status', operator: STATUS_OPERATOR },
+        {
+          id: 'percentageDone',
+          name: '% Complete',
+          operator: IS_OPERATOR,
+          valuesFor: IS_OPERATOR,
+          valueType: '[1]Integer',
+        },
+      ]),
+      row: instanceSchemaOf({ valuesFor: IS_OPERATOR, valueType: '[1]Integer' }),
+      formHeldUntil: form.answer,
+      rowHeldUntil: row.answer,
+    });
+    await rerender({
+      query: queryOf(
+        [{ id: 'status' }, { id: 'percentageDone', operator: IS_OPERATOR, values: ['25'] }],
+        `${FORM_HREF}?afterSavingTheView=true`,
+      ),
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector('input#values-percentageDone')).toBeNull();
+    });
+
+    await act(async () => {
+      row.release();
+      await row.answer;
+    });
+
+    // The editor is back on the row — this mount is the one that used to take the keyboard — and the focus
+    // stayed exactly where the user left it.
+    await waitFor(() => {
+      expect(container.querySelector('input#values-percentageDone')).not.toBeNull();
+    });
+    expect(document.activeElement).toBe(toolbarField);
+
+    await act(async () => {
+      form.release();
+      await form.answer;
+    });
+
+    // The form's own answer replaces the schema the row read for itself without remounting the editor, so the
+    // keyboard is still the user's.
+    expect(container.querySelector('input#values-percentageDone')).not.toBeNull();
+    expect(document.activeElement).toBe(toolbarField);
+
+    toolbarField.remove();
+  });
+
+  it('keeps the value editor the user is typing in when the query reloads under it', async () => {
+    const { container, rerender } = await mountContainer({
+      query: queryOf([{ id: 'status' }]),
+      // The form publishes the filter the case adds, with the value the recorded flow types into it: the
+      // `% Complete` filter's whole number.
+      schema: formOf([
+        { id: 'status', name: 'Status', operator: STATUS_OPERATOR },
+        {
+          id: 'percentageDone',
+          name: '% Complete',
+          operator: IS_OPERATOR,
+          valuesFor: IS_OPERATOR,
+          valueType: '[1]Integer',
+        },
+      ]),
+    });
+
+    await waitFor(() => {
+      expect(offeredFilters(container)).toHaveLength(1);
+    });
+    selectOfferedFilter(container, 'percentageDone');
+
+    const numberField = await waitFor(() => {
+      const field = container.querySelector<HTMLInputElement>('input#values-percentageDone');
+
+      if (field === null) {
+        throw new Error('the row of the added filter has rendered no value editor yet');
+      }
+
+      return field;
+    });
+
+    act(() => {
+      numberField.focus();
+      fireEvent.change(numberField, { target: { value: '2' } });
+    });
+
+    /** The number of times the panel asked the query form for the filter schemas. */
+    const formReads = ():number => vi.mocked(globalThis.fetch).mock.calls
+      .filter((call) => {
+        const [address, init] = call as [string, RequestInit];
+
+        return address.startsWith(FORM_HREF) && (init?.method ?? 'GET').toUpperCase() === 'POST';
+      }).length;
+
+    const readsBeforeTyping = formReads();
+
+    // The view reloads the query the edit produced, which is what every keystroke does: the document is gone
+    // for the length of the read, and the one that answers it names the same form under the same name.
+    await rerender({ query: undefined });
+    await rerender({
+      query: queryOf([{ id: 'status' }, { id: 'percentageDone', operator: IS_OPERATOR, values: ['2'] }]),
+    });
+
+    // The field the user is typing in is the field the row still shows, holding the character they typed:
+    // the schemas the panel holds describe the form the reloaded query names, so nothing had to read them
+    // again, and no editor went away with the answer.
+    expect(container.querySelector('input#values-percentageDone')).toBe(numberField);
+    expect(numberField.isConnected).toBe(true);
+    expect(numberField.value).toBe('2');
+    expect(document.activeElement).toBe(numberField);
+
+    // The reload asked the form nothing: the schemas it would have answered are the ones the panel already had.
+    expect(formReads()).toBe(readsBeforeTyping);
   });
 
   it('offers no close control unless the view can close the panel', async () => {

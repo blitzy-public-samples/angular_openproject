@@ -37,6 +37,7 @@ import type { ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { ErrorBoundary } from '../react/planning/components/ErrorBoundary';
+import type { ErrorBoundaryProps } from '../react/planning/components/ErrorBoundary';
 import { PageContextProvider, readPageContext } from '../react/planning/context/pageContext';
 import type { PageContext } from '../react/planning/context/pageContext';
 import { QueryProvider, createQueryClient, teardownQueryClient } from '../react/planning/state/QueryProvider';
@@ -304,6 +305,19 @@ export function defineReactElement<Props>(definition:ReactElementDefinition<Prop
     }
 
     /**
+     * A fingerprint of the values the observed attributes hold now: one string that changes exactly when the
+     * payload the view is built from changes. The boundary above the view is handed it as its `resetKey`, so a
+     * payload written after a render that failed is drawn, while the mount, the root it holds and the query
+     * client stay as they are — no remount, and no key on the subtree below the boundary.
+     *
+     * An element observing no attribute has one constant fingerprint, which therefore never clears an error
+     * the boundary caught, and neither does a payload whose value is rewritten unchanged.
+     */
+    private attributeFingerprint():string {
+      return observedAttributeNames.map((name) => this.getAttribute(name) ?? '').join('\u0000');
+    }
+
+    /**
      * Render into the root the element already holds: one path for the mount and for every re-render an observed attribute
      * change causes, so a new payload replaces the view's props without emptying the cache.
      */
@@ -316,21 +330,22 @@ export function defineReactElement<Props>(definition:ReactElementDefinition<Prop
         return;
       }
 
-      root.render(
-        createElement(
-          ErrorBoundary,
-          null,
+      // The boundary latches the exception it caught, and this mount outlives every payload it draws: without
+      // the fingerprint, one payload that failed would keep the fallback until the page was reloaded.
+      const boundaryProps:ErrorBoundaryProps = {
+        resetKey: this.attributeFingerprint(),
+        children: createElement(
+          QueryProvider,
+          { client: queryClient },
           createElement(
-            QueryProvider,
-            { client: queryClient },
-            createElement(
-              PageContextProvider,
-              { value: pageContext },
-              definition.render(definition.readProps(this), { queryClient, pageContext }),
-            ),
+            PageContextProvider,
+            { value: pageContext },
+            definition.render(definition.readProps(this), { queryClient, pageContext }),
           ),
         ),
-      );
+      };
+
+      root.render(createElement(ErrorBoundary, boundaryProps));
     }
 
     /**

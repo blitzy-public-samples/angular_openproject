@@ -281,6 +281,24 @@ export function yAxisMaximum<Key extends string>(series:ChartSeries<Key|NonWorki
 // A lone sample has no segment to be read from, so a radius of zero would paint nothing at all.
 export const SINGLE_POINT_RADIUS = 3;
 
+/**
+ * The style one series is drawn in. A chart declares its series as a constant map, so an id the payload
+ * carries and the chart does not draw has no style at all: naming it here reports the payload as
+ * malformed, where reading the lookup's `undefined` would throw a `TypeError` out of a render instead.
+ */
+export function seriesStyleFor<Key extends string>(
+  style:Record<Key|NonWorkingKey, SeriesStyle<Key>>,
+  id:Key|NonWorkingKey,
+):SeriesStyle<Key> {
+  const declared:SeriesStyle<Key>|undefined = style[id];
+
+  if (declared === undefined) {
+    throw new MalformedChartDataError(`The chart data holds the series "${id}", which this chart does not draw.`);
+  }
+
+  return declared;
+}
+
 export function buildDatasets<Key extends string>(
   series:ChartSeries<Key|NonWorkingKey>[],
   style:Record<Key|NonWorkingKey, SeriesStyle<Key>>,
@@ -288,7 +306,7 @@ export function buildDatasets<Key extends string>(
   return series.map((entry) => {
     const {
       swatch: _swatch, color, band, ...dataset
-    } = style[entry.id];
+    } = seriesStyleFor(style, entry.id);
     const datasetColor = color?.();
 
     const built:ChartDataset<'line', SeriesPoint[]> = {
@@ -425,7 +443,7 @@ function legendStyle<Key extends string>(
     return {};
   }
 
-  const { swatch, borderDash, borderWidth } = style[key];
+  const { swatch, borderDash, borderWidth } = seriesStyleFor(style, key);
 
   return { pointStyle: swatch, lineDash: borderDash ?? [], lineWidth: borderWidth };
 }

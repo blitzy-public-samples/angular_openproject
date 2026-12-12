@@ -38,6 +38,7 @@ import { nonWorkingDaysColor } from './plugins/nonWorkingDays';
 // Registered by this import for its side effect: the `series-at-x` mode and the ordering plugin.
 import './interaction.seriesAtX';
 import { useSeriesChart } from './useSeriesChart';
+import { useChartResize } from './useChartResize';
 import { ChartControls, useChartTooltipKeyboard } from './chartControls';
 import { NoResults } from '../components/NoResults';
 import { useI18n } from '../i18n/useI18n';
@@ -137,6 +138,10 @@ export function BurndownChart({ chartData, dateFormat, timeFormat }:BurndownChar
   // A reading handle rather than an owner: `react-chartjs-2` creates and releases the chart.
   const chartRef = useRef<Chart<'line'>|null>(null);
 
+  // The box the canvas fills: a chart measured for the box it was created in is measured again for this one,
+  // so a view that comes back draws at the width it has rather than at the width it was measured with.
+  const resizeBox = useChartResize(chartRef);
+
   // Spoken a day at a time, however finely sampled: each day reported by the value it closed at.
   const describe = useCallback(
     (series:ChartSeries<BurndownKey|NonWorkingKey>[], translate:Translator, locale:string):string => spokenSummary(
@@ -196,7 +201,7 @@ export function BurndownChart({ chartData, dateFormat, timeFormat }:BurndownChar
 
   return (
     <>
-      <div className="position-relative mx-auto op-sprint-chart--canvas">
+      <div className="position-relative mx-auto op-sprint-chart--canvas" ref={resizeBox}>
         <Line
           ref={chartRef as unknown as RefObject<Chart<'line', SeriesPoint[]>|undefined>}
           data={data}

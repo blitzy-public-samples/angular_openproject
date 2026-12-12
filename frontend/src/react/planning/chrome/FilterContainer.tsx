@@ -316,9 +316,15 @@ export function FilterContainer({
     [candidates, hidden, used],
   );
 
-  // The row that was just added takes the focus, and stays marked until another filter is added, which is
-  // what lets the row's own editor decide when to move it.
+  // The row that was just added takes the focus once. The request is spent the moment that row holds the
+  // keyboard, so a row rendered again later — the query save round trip, a view switch, the panel re-reading
+  // the query form a reloaded query names — leaves the keyboard where the user has it, rather than pulling it
+  // out of a field of the toolbar the user is typing in.
   const [focused, setFocused] = useState<string|null>(null);
+
+  const spendFocus = useCallback((id:string) => {
+    setFocused((current) => (current === id ? null : current));
+  }, []);
 
   const emit = useCallback((filters:QueryPropsFilter[]) => {
     onFiltersChange({ ...queryProps, f: filters });
@@ -474,6 +480,7 @@ export function FilterContainer({
                   filter={entry.document}
                   schema={byFilter.get(entry.id)}
                   shouldFocus={focused === entry.id}
+                  onFocusTaken={spendFocus}
                   onChange={(change:FilterValueChange) => changeFilter(entry.id, change)}
                   onRemove={() => removeFilter(entry.id)}
                 />
@@ -626,13 +633,15 @@ function useCustomElementEvent<T extends HTMLElement>(
 }
 
 /**
- * The schemas of the filters the query form publishes, read once per query document.
+ * The schemas of the filters the query form publishes, read once per form the query names.
  *
  * The form is the only document that carries them usefully: the API inlines the operators a filter allows and
  * the source of its values only while it renders a form's schema — `SchemaRepresenter` sets `allowed_values`
  * and `allowed_values_href` under `form_embedded`, while both schema endpoints answer `form_embedded: false`.
  * The address is the form the query document links to, and a request in flight when the document changes is
- * aborted rather than resolving into a panel that no longer shows that query. A failed read is reported once
+ * aborted rather than resolving into a panel that no longer shows that query. The schemas held are the answer
+ * read for one form, name and project, and a query document that names the same three — a reload of the query
+ * an edit of the panel caused — keeps them rather than reading them again. A failed read is reported once
  * through the view's toast, and only while it is the current one.
  */
 function useFilterSchemas(query?:HalResourceShape):FilterSchemas {
@@ -645,12 +654,28 @@ function useFilterSchemas(query?:HalResourceShape):FilterSchemas {
   // A query with no name of its own is asked about under the placeholder, so the API answers a document
   // it considers valid rather than one it reports a missing name for.
   const name = queryName === undefined || queryName === '' ? FORM_PLACEHOLDER_NAME : queryName;
+  /**
+   * The form the schemas held were read for, as the address, name and project the read asked about. Those
+   * three are the whole of what the request says, so a later read of the same three can only answer the
+   * schemas the panel already holds.
+   */
+  const readOf = useRef<string|null>(null);
 
   useEffect(() => {
     if (address === null) {
       // A document that is momentarily gone is a reload in flight, not another form: the schemas of the
       // last form still describe the rows the panel shows, and dropping them would take the value editors
       // off the rows the user is editing.
+      return undefined;
+    }
+
+    const read = JSON.stringify([address, name, projectHref]);
+
+    if (readOf.current === read) {
+      // The same form, under the same name, for the same project, asked again because the view reloaded the
+      // query: the answer is the one the panel holds. Asking anyway would take the schemas away for the
+      // length of the request, and a row is a value editor only while they are there — every edit reloads
+      // the query, so a field the user is typing in would lose its input under the keystrokes.
       return undefined;
     }
 
@@ -670,6 +695,7 @@ function useFilterSchemas(query?:HalResourceShape):FilterSchemas {
     apiPost<unknown>(target, formBody(name, projectHref), { signal: controller.signal })
       .then((document) => {
         if (active) {
+          readOf.current = read;
           setSchemas(readFilterSchemas(document));
         }
       })

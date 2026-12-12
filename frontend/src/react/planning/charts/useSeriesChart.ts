@@ -42,7 +42,7 @@ import { ChartStep, instantFormatter } from './options.timeChart';
 import {
   ChartSeries, NonWorkingKey, SeriesChartData, SeriesPoint, SeriesStyle, Translator,
   buildDatasets, buildLineChartOptions, defaultTooltipTitle, parseSeriesChartData, seriesHasData,
-  seriesInReadingOrder, seriesWithNonWorkingDays,
+  seriesInReadingOrder, seriesStyleFor, seriesWithNonWorkingDays,
 } from './series';
 import { usePageContext } from '../context/pageContext';
 import { useI18n } from '../i18n/useI18n';
@@ -169,11 +169,20 @@ export function useSeriesChart<Key extends string>({
     }
 
     try {
-      return { data: parseSeriesChartData<Key>(chartData), error: null };
+      const data = parseSeriesChartData<Key>(chartData);
+
+      // Every id the payload carries must be one the chart declares a style for. It is a constant of the
+      // chart rather than of the payload, so it is checked here: an id the chart does not draw then takes
+      // the malformed-payload path below, instead of throwing out of a render and reaching the boundary.
+      data.series.forEach((entry) => {
+        seriesStyleFor(seriesStyle, entry.id);
+      });
+
+      return { data, error: null };
     } catch (error) {
       return { data: null, error };
     }
-  }, [chartData]);
+  }, [chartData, seriesStyle]);
 
   const parsed = parse.data;
 

@@ -105,6 +105,12 @@ const SERIES_WITHOUT_POINTS = [
   { id: 'resolved', label: 'Resolved', data: [] },
 ];
 
+// A chart's envelope in every other respect, naming a series id the chart declares no style for: there is
+// nothing it could draw that series with, which is the malformed case rather than the empty one.
+const UNKNOWN_SERIES = [
+  { id: 's1', label: 'Unknown series', data: [{ x: '2026-10-12T09:00:00.000Z', y: 3 }] },
+];
+
 const WEEKEND = [{ from: '2026-10-17', to: '2026-10-18' }];
 
 const NOT_JSON = '{"step":"day",';
@@ -607,6 +613,31 @@ describe('a payload the hook cannot draw', () => {
     expect(description).toBe('');
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
     expect(consoleErrorSpy.mock.calls[0][0]).toContain('The chart data cannot be drawn');
+  });
+
+  // The styles are the chart's own constant, so a series id the payload names and the chart does not draw
+  // has nothing to be drawn with. It is captured here, as the payload's own defect: read where the styles
+  // were used, that lookup threw out of a render and reached the error boundary instead.
+  it('reports a series id the chart does not draw once, as a payload it cannot draw', () => {
+    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Intentionally empty: the diagnostic is what this case asserts.
+    });
+
+    const chart = mountChart({ chartData: payload(UNKNOWN_SERIES, WEEKEND), describe: () => SPOKEN_SUMMARY });
+    const {
+      data, options, malformed, hasChartData, description,
+    } = chart.result();
+
+    expect(malformed).toBe(true);
+    expect(data).toBeNull();
+    expect(options).toBeNull();
+    expect(hasChartData).toBe(false);
+    expect(description).toBe('');
+    // One line per payload, naming the series the chart cannot draw: the chart is shown the diagnostic
+    // rather than a canvas, and the reader is shown the no-results state rather than a broken view.
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+    expect(consoleErrorSpy.mock.calls[0][0]).toContain('The chart data cannot be drawn');
+    expect(consoleErrorSpy.mock.calls[0][0]).toContain('s1');
   });
 
   it('holds the report to one line per payload, whatever re-renders it goes through', () => {

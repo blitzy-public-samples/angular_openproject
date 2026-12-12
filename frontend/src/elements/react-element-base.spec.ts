@@ -53,6 +53,17 @@ const THROWING_TAG = 'op-test-planning-throwing-view';
 const GUARD_TAG = 'op-test-planning-guarded-view';
 const QUERY_TAG = 'op-test-planning-query-view';
 const STYLE_SHEET_TAG = 'op-test-planning-stylesheet-view';
+const FLAKY_TAG = 'op-test-planning-flaky-view';
+
+/**
+ * The existing key the error boundary shows in place of the exception's own message: the locale is stubbed
+ * to echo the key it is handed, so a case asserts the key that was read rather than a sentence.
+ */
+const INTERNAL_ERROR_KEY = 'js.error.internal';
+
+/** The two payloads {@link FLAKY_TAG} observes: the one its view throws on, and the one it draws. */
+const BROKEN_PAYLOAD = 'broken payload';
+const DRAWABLE_PAYLOAD = 'drawable payload';
 
 const STYLE_SHEET_ID = 'op-test-planning-stylesheet';
 const STYLE_SHEET_CSS = 'op-test-planning-stylesheet-view { display: block; height: 100%; }';
@@ -194,6 +205,19 @@ defineReactElement<void>({
   render: () => createElement('p', { className: 'op-test-probe-label' }, 'styled view'),
 });
 
+/**
+ * Draws the payload it observes, and fails to for one value of it: a widget whose attribute is rewritten
+ * with data its view cannot render, and then rewritten with data it can.
+ */
+defineReactElement<string>({
+  tag: FLAKY_TAG,
+  observedAttributes: ['data-payload'],
+  readProps: (element) => element.getAttribute('data-payload') ?? '',
+  render: (payload) => (payload === BROKEN_PAYLOAD
+    ? createElement(ThrowingView)
+    : createElement('p', { className: 'op-test-probe-label' }, `drawn ${payload}`)),
+});
+
 // Defining the same tag a second time must change nothing: the guard returns before
 // `customElements.define` is reached, so neither of these functions can ever run.
 defineReactElement<void>({
@@ -261,6 +285,10 @@ describe('react element host', () => {
     // boundary, so the output is silenced while the assertions count the entries they care about.
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
+    // The boundary reads its plain message through the i18n seam, whose `t` is the page's: echoing the key
+    // is what makes a case assert the key that was read rather than a sentence a locale file holds.
+    vi.stubGlobal('I18n', { locale: 'en', t: (key:string) => key });
+
     mounts.length = 0;
     bodyClassMounts.length = 0;
     providedContexts.length = 0;
@@ -283,6 +311,7 @@ describe('react element host', () => {
 
     removeMetaTags();
     consoleErrorSpy.mockRestore();
+    vi.unstubAllGlobals();
   });
 
   describe('mounting', () => {
@@ -743,9 +772,9 @@ describe('react element host', () => {
 
       connect(element, sibling);
 
-      // The boundary's fallback renders in place of the view, with a plain message: the exception's own
-      // text stays in the log beside it rather than in the element.
-      expect(element.querySelector('.op-planning-error')).not.toBeNull();
+      // The reader is given the locale's plain sentence, and the exception's own message is on screen
+      // nowhere: it is named in the one log entry the boundary writes below.
+      expect(element.querySelector('.op-planning-error')).toHaveTextContent(INTERNAL_ERROR_KEY);
       expect(element).not.toHaveTextContent('view exploded');
       expect(sibling).toHaveTextContent('Sibling');
       expect(queryClientOf(sibling)).toBeDefined();
@@ -755,6 +784,35 @@ describe('react element host', () => {
       // exception never reaches the console beside it.
       expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
       expect(consoleErrorSpy.mock.calls[0][0]).toBe('React planning view failed to render');
+    });
+
+    it('draws a payload written after a failed render, into the same mount and the same client', () => {
+      const element = createHost(FLAKY_TAG, { 'data-payload': BROKEN_PAYLOAD });
+
+      connect(element);
+
+      const mountNode = element.firstElementChild;
+      const client = queryClientOf(element);
+
+      expect(element.querySelector('.op-planning-error')).toHaveTextContent(INTERNAL_ERROR_KEY);
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        element.setAttribute('data-payload', DRAWABLE_PAYLOAD);
+      });
+
+      // The fingerprint of the observed attributes is the boundary's reset key, so the payload written
+      // after the failure is drawn: a latch held for the life of the mount would have kept the fallback
+      // until the page was reloaded.
+      expect(element.querySelector('.op-planning-error')).toBeNull();
+      expect(element).toHaveTextContent(`drawn ${DRAWABLE_PAYLOAD}`);
+      // The same mount node and the same client: the recovery is a render of the tree already there, not
+      // a remount of the element.
+      expect(element.children).toHaveLength(1);
+      expect(element.firstElementChild).toBe(mountNode);
+      expect(queryClientOf(element)).toBe(client);
+      // Nothing threw a second time, so the boundary had nothing more to report.
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
     });
 
     it('keeps the first definition when the same tag is defined again', () => {

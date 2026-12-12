@@ -29,7 +29,8 @@ import { Component } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
 import { translate } from '../i18n/useI18n';
 
-/** The plain message the default fallback shows: an existing key, read through the view's translator. */
+// The existing key the reader is given in place of a view that could not render. The engine's own words
+// belong in the log beside it, where they name the exception for whoever reads the console.
 const INTERNAL_ERROR_KEY = 'js.error.internal';
 
 export interface ErrorBoundaryProps {
@@ -37,27 +38,70 @@ export interface ErrorBoundaryProps {
 
   /** Rendered verbatim in place of `children` once an exception has been caught. */
   fallback?:ReactNode;
+
+  /**
+   * Tells the boundary that the view it wraps is now drawn from another input, e.g. the payload of an
+   * element whose attribute changed. A latched error is cleared when this value changes, so the view is
+   * given a render of the new input rather than the fallback for the life of the mount. Absent, the
+   * boundary holds the error it caught, which is what keeps it from re-rendering an exception on its own.
+   */
+  resetKey?:unknown;
 }
 
 interface ErrorBoundaryState {
-  error:unknown;
+  // The state records that something was thrown, not what: the fallback speaks the locale's sentence and
+  // the thrown value is named once, in the boundary's own log entry.
   hasError:boolean;
+  resetKey:unknown;
+}
+
+/**
+ * The plain sentence the fallback shows instead of the exception's own message, which carries the engine's
+ * wording and its minified identifiers. The read is guarded on both sides because the boundary is the last
+ * line of defence: a page whose `window.I18n` has not been initialised, or whose `t` is not the function
+ * this seam calls, gets an empty message rather than a fallback that throws as well.
+ */
+function internalErrorMessage():string {
+  const i18n = window.I18n as { t?:unknown }|undefined;
+
+  if (typeof i18n?.t !== 'function') {
+    return '';
+  }
+
+  try {
+    const translated:unknown = translate(INTERNAL_ERROR_KEY);
+
+    return typeof translated === 'string' ? translated.trim() : '';
+  } catch {
+    return '';
+  }
 }
 
 /**
  * Contains a render-time exception to the view it happened in, so the server-rendered page around it keeps
- * its header, toolbar and split view. The message it shows is a plain one, because an exception's own text is
- * written for a developer and tells the user nothing: `componentDidCatch` writes the thrown value to the log,
- * which is where the exception belongs. A rejected request is not its concern: the view's own toast and empty
+ * its header, toolbar and split view. A rejected request is not its concern: the view's own toast and empty
  * states report it, so a network failure never blanks the view.
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state:ErrorBoundaryState = { error: null, hasError: false };
+  state:ErrorBoundaryState = { hasError: false, resetKey: undefined };
 
-  static getDerivedStateFromError(error:Error):ErrorBoundaryState {
+  static getDerivedStateFromError():Partial<ErrorBoundaryState> {
     // A component can throw `null`, so `hasError` records that something was thrown: the value alone
     // cannot tell a thrown `null` from nothing having been thrown.
-    return { error, hasError: true };
+    return { hasError: true };
+  }
+
+  static getDerivedStateFromProps(
+    props:ErrorBoundaryProps,
+    state:ErrorBoundaryState,
+  ):Partial<ErrorBoundaryState>|null {
+    // `Object.is` treats an absent key and an `undefined` one as the same, so a boundary given no
+    // `resetKey` never clears itself.
+    if (Object.is(props.resetKey, state.resetKey)) {
+      return null;
+    }
+
+    return { hasError: false, resetKey: props.resetKey };
   }
 
   componentDidCatch(error:Error, _errorInfo:ErrorInfo):void {
@@ -78,9 +122,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   private renderDefaultFallback():ReactNode {
+    const message = internalErrorMessage();
+
     return (
       <div className={'op-planning-error'} role="alert">
-        {translate(INTERNAL_ERROR_KEY)}
+        {message || null}
       </div>
     );
   }

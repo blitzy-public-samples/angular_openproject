@@ -329,6 +329,63 @@ describe('ToolbarTitle', () => {
     expect(saveSpy).not.toHaveBeenCalled();
   });
 
+  it('takes the keyboard back when a widget behind the toolbar takes it from the field a menu entry opened', () => {
+    const { container } = renderToolbarTitle();
+    const field = fieldOf(container);
+    const elsewhere = document.createElement('input');
+    document.body.appendChild(elsewhere);
+
+    fireEvent(titleContainerOf(container), new CustomEvent(TRIGGER_EDITING_EVENT, { bubbles: true }));
+
+    expect(document.activeElement).toBe(field);
+
+    // A filter widget that initialises behind the toolbar moves the keyboard to itself a moment after
+    // the entry's click, without the user pressing or typing anything. The request still stands, so the
+    // field takes the keyboard back rather than the emptied name it left behind being reported as a
+    // rename the user made.
+    elsewhere.focus();
+
+    expect(document.activeElement).toBe(field);
+    expect(saveSpy).not.toHaveBeenCalled();
+    expect(emptySubmitSpy).not.toHaveBeenCalled();
+
+    elsewhere.remove();
+  });
+
+  it('hands the keyboard over once a field a running write disabled can hold it', () => {
+    const { container, rerender } = renderToolbarTitle({ inFlight: true });
+
+    fireEvent(titleContainerOf(container), new CustomEvent(TRIGGER_EDITING_EVENT, { bubbles: true }));
+
+    expect(fieldOf(container).disabled).toBe(true);
+    expect(document.activeElement).not.toBe(fieldOf(container));
+
+    rerender(createElement(ToolbarTitle, propsOf({ inFlight: false })));
+
+    expect(document.activeElement).toBe(fieldOf(container));
+    expect(saveSpy).not.toHaveBeenCalled();
+    expect(emptySubmitSpy).not.toHaveBeenCalled();
+  });
+
+  it('lets the keyboard go when the user presses outside the title', () => {
+    const { container } = renderToolbarTitle();
+    const elsewhere = document.createElement('input');
+    document.body.appendChild(elsewhere);
+
+    fireEvent(titleContainerOf(container), new CustomEvent(TRIGGER_EDITING_EVENT, { bubbles: true }));
+
+    // A press outside the title is the user choosing another control: the request ends there, and the
+    // emptied field they left commits the way it does for any user who leaves it empty. A field that
+    // kept the keyboard for itself instead would report nothing at all.
+    fireEvent.pointerDown(elsewhere);
+    elsewhere.focus();
+
+    expect(emptySubmitSpy).toHaveBeenCalledTimes(1);
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    elsewhere.remove();
+  });
+
   it('renders a hostile title as literal text', () => {
     const fixed = renderToolbarTitle({ title: HOSTILE_TITLE, editable: false });
     const label = mustFind<HTMLElement>(fixed.container, '.editable-toolbar-title--fixed');

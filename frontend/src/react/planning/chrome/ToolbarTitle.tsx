@@ -124,6 +124,22 @@ const SHIM_TRAILING_SPACES = '\u00A0\u00A0';
 const RELEASE_GUARD_MS = 100;
 
 /**
+ * Move the keyboard into the field if it can take it, and report whether it did.
+ *
+ * A field the caller has disabled ignores `focus()` — the page disables this one for the whole of a
+ * write it is running — so a request that arrives then has nothing to land on yet.
+ */
+function focusField(field:HTMLInputElement|null):boolean {
+  if (field === null || field.disabled) {
+    return false;
+  }
+
+  field.focus();
+
+  return document.activeElement === field;
+}
+
+/**
  * Title of the page's view: an editable field with a save button, or the plain label the
  * calendar shows when the user may not rename the view.
  *
@@ -148,6 +164,17 @@ export function ToolbarTitle({
   const inputRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
   const releaseTimerRef = useRef<number | undefined>(undefined);
+  /**
+   * Whether a "Rename view" request is still waiting for the keyboard.
+   *
+   * The entry that asks empties the field and hands it the keyboard in one click that also takes the
+   * entry off the page, and the field cannot always keep the focus that click gives it: the page
+   * disables the field for the whole of a write it is running, and a widget that initialises behind
+   * the toolbar moves the keyboard to itself a moment later. Nothing the user pressed did either. The
+   * flag says the keyboard is still owed, so it is handed over as soon as the field can hold it, and
+   * a blur it did not ask for is not read as the user finishing an edit they never started.
+   */
+  const focusRequestedRef = useRef(false);
 
   // The prop is the server's value, so a change to it replaces what the field shows — the
   // save round trip, a switch to another view, or a reload of the query all arrive this way.
@@ -162,6 +189,9 @@ export function ToolbarTitle({
   const save = (value:string, force = false):void => {
     const trimmed = value.trim();
     setCurrent(trimmed);
+    // A commit answers the rename request, whether the user made it by pressing Enter, by leaving the
+    // field, or with the save button.
+    focusRequestedRef.current = false;
 
     // Avoid double saving. The guard stands in front of the empty branch too: emptying the field is a
     // write of the caller's, and the field is disabled while that write runs, so the focus leaving the
@@ -196,11 +226,16 @@ export function ToolbarTitle({
   };
 
   const reset = ():void => {
+    focusRequestedRef.current = false;
     setEmptySubmitted(false);
     setCurrent(title);
   };
 
   const handleKeyDown = (event:KeyboardEvent<HTMLInputElement>):void => {
+    // A key in the field is the user claiming the keyboard the "Rename view" entry asked for, so the
+    // request ends here: a field they then leave is one they chose to leave.
+    focusRequestedRef.current = false;
+
     if (event.key === 'Enter') {
       event.preventDefault();
       save(event.currentTarget.value);
@@ -218,6 +253,16 @@ export function ToolbarTitle({
       return;
     }
 
+    // The keyboard left a field that a menu entry has just opened, without the user pressing or typing
+    // anywhere. The entry's own click does that when the browser hands focus back after the entry
+    // leaves the page, and so does a widget that initialises behind the toolbar. The request still
+    // stands, so the keyboard is put back rather than the emptied name it left behind being written:
+    // a rename the user has not made yet is not one to store. It falls through to the commit when the
+    // field cannot take the focus, which is the caller's own write disabling it.
+    if (focusRequestedRef.current && focusField(inputRef.current)) {
+      return;
+    }
+
     save(current);
   };
 
@@ -229,11 +274,13 @@ export function ToolbarTitle({
     }
 
     const triggerEditing = (event:Event):void => {
+      focusRequestedRef.current = true;
       setEmptySubmitted(false);
       setCurrent((event as CustomEvent<string | undefined>).detail ?? '');
-      // Focused synchronously: nothing this handler renders gates the field, and a deferred
-      // focus would race the "Rename view" spec that asserts focus straight afterwards.
-      inputRef.current?.focus();
+      // Focused here and now: this handler renders nothing that gates the field, so the keyboard is in
+      // it before the entry that asked leaves the page. The request outlives the attempt, because a
+      // field the page is mid-write on cannot take the focus at all.
+      focusField(inputRef.current);
       event.stopPropagation();
     };
 
@@ -244,6 +291,45 @@ export function ToolbarTitle({
     };
     // Re-attached when the editable branch replaces the container.
   }, [editable]);
+
+  // A pending request ends the moment the user claims the keyboard elsewhere: a press or a key outside
+  // the title is a deliberate choice of another control, and the field lets the focus go with it.
+  useEffect(() => {
+    const container = containerRef.current;
+
+    if (container === null) {
+      return undefined;
+    }
+
+    const release = (event:Event):void => {
+      const { target } = event;
+
+      if (target instanceof Node && container.contains(target)) {
+        return;
+      }
+
+      focusRequestedRef.current = false;
+    };
+
+    document.addEventListener('pointerdown', release, true);
+    document.addEventListener('keydown', release, true);
+
+    return () => {
+      document.removeEventListener('pointerdown', release, true);
+      document.removeEventListener('keydown', release, true);
+    };
+  }, [editable]);
+
+  // A request that arrived while the caller's write was running had nothing to land on, because the
+  // field is disabled for that whole write. The keyboard is still owed, so it is handed over as soon
+  // as the write leaves the field enabled again.
+  useEffect(() => {
+    if (inFlight || !focusRequestedRef.current) {
+      return;
+    }
+
+    focusField(inputRef.current);
+  }, [inFlight, editable]);
 
   if (!editable) {
     // The Angular template can also mark this branch `-disabled` or `-small`. Neither caller
@@ -294,6 +380,7 @@ export function ToolbarTitle({
         value={current}
         disabled={inFlight}
         onChange={(event) => {
+          focusRequestedRef.current = false;
           setCurrent(event.currentTarget.value);
           setEmptySubmitted(false);
         }}
