@@ -34,6 +34,16 @@ module Pages
   class TeamPlanner < ::Pages::WorkPackageCards
     include ::Components::Autocompleter::NgSelectAutocompleteHelpers
 
+    # The lane the add-assignee affordance opens, by the resource id the planner gives it.
+    ADD_USER_LANE_SELECTOR = '.fc-timeline-lane[data-resource-id="NEW"]'
+    # How long the affordance is given to react to a click. It opens the lane in well under a second, so this
+    # covers a click the page has not taken yet rather than a slow page.
+    ADD_USER_LANE_TIMEOUT = 20
+    # How long the open lane is given to render its search field. The field is rendered only once the planner
+    # has read its candidate principals, so this wait covers a network round trip whose length the test cannot
+    # bound: a loaded CI host has been measured taking tens of seconds for that read alone.
+    ADD_USER_FIELD_TIMEOUT = 60
+
     attr_reader :filters
 
     def initialize(project)
@@ -296,11 +306,8 @@ module Pages
     def open_add_user_input(input_selector, button_selector, already_added, retry_after_reload: true)
       return if assignee_present?(already_added) || page.has_selector?(input_selector, wait: 0)
 
-      page.first(button_selector, minimum: 1, wait: 20).click
-
-      page.document.synchronize(30) do
-        raise Capybara::ElementNotFound unless assignee_present?(already_added) || page.has_selector?(input_selector, wait: 0)
-      end
+      open_add_assignee_lane(button_selector, already_added)
+      wait_for_add_user_field(input_selector, already_added)
     rescue Capybara::ElementNotFound
       raise unless retry_after_reload
 
@@ -308,6 +315,31 @@ module Pages
       wait_for_loaded
       wait_for_add_user_controls([input_selector, button_selector].join(", "), already_added)
       open_add_user_input(input_selector, button_selector, already_added, retry_after_reload: false)
+    end
+
+    # Clicks the add-assignee affordance until the lane it opens is on the page. A click the page has not taken is
+    # answered by clicking again rather than by waiting longer, and both affordances are gone once the lane is open,
+    # so a click only happens while it is still closed. Each attempt is followed by a real one-second wait, written
+    # as a plain loop because a waiting Capybara matcher inside `page.document.synchronize` answers immediately and
+    # would click again within milliseconds.
+    def open_add_assignee_lane(button_selector, already_added)
+      deadline = ADD_USER_LANE_TIMEOUT.seconds.from_now
+
+      until assignee_present?(already_added) || page.has_selector?(ADD_USER_LANE_SELECTOR, wait: 0)
+        raise Capybara::ElementNotFound, "the add-assignee lane did not open" if Time.current > deadline
+
+        page.first(button_selector, minimum: 0, wait: 0)&.click
+        page.has_selector?(ADD_USER_LANE_SELECTOR, wait: 1)
+      end
+    end
+
+    # Waits for the search field the open lane renders, which arrives only after the candidates are read.
+    def wait_for_add_user_field(input_selector, already_added)
+      page.document.synchronize(ADD_USER_FIELD_TIMEOUT) do
+        unless assignee_present?(already_added) || page.has_selector?(input_selector, wait: 0)
+          raise Capybara::ElementNotFound, "the add-assignee search field did not appear"
+        end
+      end
     end
 
     def assignee_present?(name)

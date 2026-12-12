@@ -54,6 +54,6 @@ RSpec.describe "Show burndown chart", :js do
     expect(page)
       .to have_text "#{sprint.start_date.strftime('%m/%d/%Y')} – #{sprint.finish_date.strftime('%m/%d/%Y')}"
     expect(page)
-      .to have_element :"opce-burndown-chart"
+      .to have_element :"op-react-burndown-chart"
   end
 end

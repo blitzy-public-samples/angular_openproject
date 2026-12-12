@@ -58,8 +58,8 @@ RSpec.describe "Burndown chart widget", :js, with_flag: :sprint_reports do
     it "renders the burndown chart" do
       visit_sprint_report(sprint)
 
-      expect(page).to have_element(:"opce-burndown-chart")
-      canvas = find("opce-burndown-chart canvas[role='img']", wait: 20, aria: { label: "Burndown chart" })
+      expect(page).to have_element(:"op-react-burndown-chart")
+      canvas = find("op-react-burndown-chart canvas[role='img']", wait: 20, aria: { label: "Burndown chart" })
 
       description_id = canvas["aria-describedby"]
       expect(canvas.find("##{description_id}", visible: :all).text(:all)).to include("Burndown chart data")
@@ -78,7 +78,7 @@ RSpec.describe "Burndown chart widget", :js, with_flag: :sprint_reports do
     it "renders a blankslate instead of the chart" do
       visit_sprint_report(sprint)
 
-      expect(page).to have_no_element(:"opce-burndown-chart")
+      expect(page).to have_no_element(:"op-react-burndown-chart")
       expect(page).to have_text("No burndown data available")
     end
   end
@@ -98,7 +98,7 @@ RSpec.describe "Burndown chart widget", :js, with_flag: :sprint_reports do
     it "does not render the burndown chart widget" do
       visit_sprint_report(sprint)
 
-      expect(page).to have_no_element(:"opce-burndown-chart")
+      expect(page).to have_no_element(:"op-react-burndown-chart")
     end
   end
 end

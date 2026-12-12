@@ -45,7 +45,15 @@ See COPYRIGHT and LICENSE files for more details.
         <% end %>
       <% end %>
       <% body.with_row do %>
-        <%= helpers.angular_component_tag "opce-velocity-chart", "chart-data": chart_data, class: "d-block" %>
+        <%#
+          Reserves the height the chart's canvas fills, so the row does not grow when the lazily loaded
+          element arrives and push the cards below it down.
+        %>
+        <%= helpers.react_component_tag "op-react-velocity-chart",
+                                        controls: "react--velocity-chart",
+                                        "chart-data": chart_data,
+                                        class: "d-block",
+                                        style: "min-height: 320px" %>
       <% end %>
     <% end %>
   <% end %>

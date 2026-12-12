@@ -42,4 +42,33 @@ RSpec.describe "filter_parameter_logging" do # rubocop:disable RSpec/DescribeCla
   it "keeps parameters that only contain key" do
     expect(filtered["keyword"]).to eq("visible")
   end
+
+  # The captcha view renders these hidden fields and each carries the vendor's response token. Plain
+  # filter entries match as case-insensitive substrings, so a field name has to be listed to be filtered.
+  context "with captcha response parameters" do
+    let(:captcha_parameters) do
+      {
+        "g-recaptcha-response" => "placeholder token",
+        "g-recaptcha-response-data[login]" => "placeholder token",
+        "turnstile-response" => "placeholder token",
+        "subject" => "visible"
+      }
+    end
+
+    let(:captcha_filtered) do
+      ActiveSupport::ParameterFilter.new(Rails.application.config.filter_parameters).filter(captcha_parameters)
+    end
+
+    it "filters every captcha response field name" do
+      expect(captcha_filtered).to include(
+        "g-recaptcha-response" => "[FILTERED]",
+        "g-recaptcha-response-data[login]" => "[FILTERED]",
+        "turnstile-response" => "[FILTERED]"
+      )
+    end
+
+    it "keeps parameters that are not captcha fields" do
+      expect(captcha_filtered["subject"]).to eq("visible")
+    end
+  end
 end

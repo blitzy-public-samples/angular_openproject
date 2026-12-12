@@ -29,6 +29,16 @@
 
 require "active_support/core_ext/integer/time"
 
+# Prefixes every development log line with its severity, so the level of a
+# message can be read and filtered per line. ActiveSupport::Logger's default
+# formatter prints the message alone, and Logger::Formatter, which production
+# uses, prints the level in the middle of the line.
+class DevelopmentLogFormatter < Logger::Formatter
+  def call(severity, time, _progname, message)
+    "#{severity.ljust(5)} #{format_datetime(time)} #{msg2str(message)}\n"
+  end
+end
+
 Rails.application.configure do
   # Settings specified here will take precedence over those in config/application.rb.
 
@@ -87,12 +97,20 @@ Rails.application.configure do
   # Highlight code that triggered database queries in logs.
   config.active_record.verbose_query_logs = true
 
-  # Rotate the development log so the disk is never filled
-  if ENV["RAILS_LOG_TO_STDOUT"].blank?
-    config.logger = ActiveSupport::TaggedLogging.new(
-      ActiveSupport::Logger.new(Rails.root.join("log/development.log"), 3, 150.megabytes)
-    )
-  end
+  # Log to STDOUT when asked to, and rotate the development log file otherwise so
+  # the disk is never filled
+  development_logger = if ENV["RAILS_LOG_TO_STDOUT"].blank?
+                         ActiveSupport::Logger.new(Rails.root.join("log/development.log"), 3, 150.megabytes)
+                       else
+                         ActiveSupport::Logger.new($stdout)
+                       end
+
+  # Tag every line with the request id the response carries, so a request can be
+  # followed from its response into the log, and give it the severity-first
+  # formatter above.
+  development_logger.formatter = DevelopmentLogFormatter.new
+  config.log_tags = [:request_id]
+  config.logger = ActiveSupport::TaggedLogging.new(development_logger)
 
   # Highlight code that enqueued background job in logs.
   config.active_job.verbose_enqueue_logs = true

@@ -26,11 +26,17 @@ See COPYRIGHT and LICENSE files for more details.
 
 ++#%>
 
+<%# Reserves the height the chart's canvas fills (.op-sprint-chart--canvas), so the widget's
+    box does not grow when the lazily loaded element arrives and push the cards below it down. %>
 <%=
   widget_wrapper do |container|
     if burndown.present?
       container.with_body do
-        helpers.angular_component_tag "opce-burndown-chart", "chart-data": chart_data, class: "d-block"
+        helpers.react_component_tag "op-react-burndown-chart",
+                                    controls: "react--burndown-chart",
+                                    "chart-data": chart_data,
+                                    class: "d-block",
+                                    style: "min-height: 400px"
       end
     else
       container.with_body do

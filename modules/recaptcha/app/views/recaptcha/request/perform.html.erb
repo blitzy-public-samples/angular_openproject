@@ -1,66 +1,45 @@
 <% html_title t("recaptcha.label_recaptcha") %>
+<% captcha_type = recaptcha_settings["recaptcha_type"] %>
+<% website_key = recaptcha_settings["website_key"] %>
+<%# The gem's helpers interpolate the site key into the tag and script markup they build, so the value
+    they receive is escaped: a key is data, and a value carrying markup must render as text, not as
+    elements. The Stimulus value below stays as the setting holds it; Rails escapes that attribute. %>
+<% widget_site_key = website_key && ERB::Util.html_escape(website_key) %>
 <div id="login-form" class="form -bordered">
   <h2 class="mb-3"><%= t "recaptcha.verify_account" %></h2>
-  <%= styled_form_tag({ action: :verify }, { autocomplete: "off", id: "submit_captcha" }) do %>
-    <% if [OpenProject::Recaptcha::TYPE_V2, OpenProject::Recaptcha::TYPE_HCAPTCHA].include?(recaptcha_settings['recaptcha_type']) %>
+  <%= styled_form_tag({ action: :verify }, { autocomplete: "off", id: "submit_captcha", data: { controller: "recaptcha--perform", "recaptcha--perform-site-key-value": website_key, "recaptcha--perform-captcha-type-value": captcha_type } }) do %>
+    <% if [OpenProject::Recaptcha::TYPE_V2, OpenProject::Recaptcha::TYPE_HCAPTCHA].include?(captcha_type) %>
       <% input_name = "g-recaptcha-response" %>
       <input type="hidden" name="<%= input_name %>">
       <%= recaptcha_tags(
             nonce: content_security_policy_nonce,
             callback: "submitRecaptchaForm",
-            site_key: recaptcha_settings["website_key"]
+            site_key: widget_site_key
           ) %>
 
-      <%= nonced_javascript_tag do %>
-        function submitRecaptchaForm(val) {
-          var input = document.getElementById('<%= input_name %>');
-
-          if (!input) { // hcaptcha uses name, not ID
-            var inputs = document.getElementsByName('<%= input_name %>');
-
-            if (inputs.length > 0) {
-              input = inputs[0];
-            }
-          }
-
-          input.value = val;
-          document.getElementById('submit_captcha').submit();
-        }
-      <% end %>
-    <% elsif recaptcha_settings['recaptcha_type'] == ::OpenProject::Recaptcha::TYPE_V3 %>
+    <% elsif captcha_type == ::OpenProject::Recaptcha::TYPE_V3 %>
       <%= recaptcha_v3 action: "login",
                        nonce: content_security_policy_nonce,
                        callback: "submitRecaptchaForm",
-                       site_key: recaptcha_settings["website_key"] %>
+                       site_key: widget_site_key %>
 
       <p><%= t("recaptcha.button_please_wait") %></p>
-      <%= nonced_javascript_tag do %>
-        function submitRecaptchaForm(id, val) {
-          document.getElementById(id).value = val;
-          document.getElementById('submit_captcha').submit();
-        }
-      <% end %>
-    <% elsif recaptcha_settings['recaptcha_type'] == ::OpenProject::Recaptcha::TYPE_TURNSTILE %>
+    <% elsif captcha_type == ::OpenProject::Recaptcha::TYPE_TURNSTILE %>
       <% input_name = "turnstile-response" %>
       <input type="hidden" name="<%= input_name %>">
-      <%= nonced_javascript_include_tag "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback" %>
+      <%# The challenge page's script-src admits this third-party loader by nonce alone: challenges.cloudflare.com
+          is never a script source. The early-hint Link header a plain include adds carries no nonce, so the
+          browser blocks that preload and reports a CSP violation on every load. Suppress the hint and keep the
+          nonce on the element that does execute. The include carries no onload hint either: the loader runs
+          while the page parses, before the controller Stimulus loads on demand has defined a callback, so a name
+          handed to the vendor here would be looked up before it can exist. That controller initialises the
+          widget from the loader's own load event instead. %>
+      <%= nonced_javascript_include_tag(
+            "https://challenges.cloudflare.com/turnstile/v0/api.js",
+            preload_links_header: false
+          ) %>
 
       <div id="turnstile-container"></div>
-      <%= nonced_javascript_tag do %>
-        function submitTurnstileForm(token) {
-          var input = document.getElementsByName('<%= input_name %>')[0];
-
-          input.value = token;
-          document.getElementById('submit_captcha').submit();
-        }
-
-        window.onloadTurnstileCallback = function () {
-          turnstile.render('#turnstile-container', {
-            sitekey: '<%= recaptcha_settings["website_key"] %>',
-            callback: submitTurnstileForm,
-          });
-        };
-      <% end %>
     <% end %>
   <% end %>
 </div>
